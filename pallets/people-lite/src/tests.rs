@@ -1686,6 +1686,26 @@ fn signing_context_constant_is_the_context_the_pallet_verifies() {
 	);
 }
 
+#[test]
+fn metadata_lists_every_extra_constant() {
+	new_test_ext().execute_with(|| {
+		let names = crate::Pallet::<Test>::pallet_constants_metadata()
+			.into_iter()
+			.map(|constant| constant.name)
+			.collect::<Vec<_>>();
+
+		// FRAME keeps only the last `extra_constants` block, so a second block drops these.
+		for name in [
+			"lite_people_pot_id",
+			"auth_context",
+			"account_setup_block_tolerance",
+			"SigningContext",
+		] {
+			assert!(names.contains(&name), "{name} is missing from the metadata");
+		}
+	});
+}
+
 mod paid_registration_throttling {
 	use super::*;
 	use crate::{
@@ -2058,6 +2078,31 @@ mod lite_people_cap {
 			MaxLitePeople::set(&1);
 			assert_ok!(try_register_with_fee(10, 1));
 			assert_eq!(LitePeople::<Test>::count(), 1);
+		});
+	}
+}
+
+mod view_functions {
+	use super::*;
+	use crate::mock::{
+		MaxLitePeople, PaidRegistrationPeriod, PaidRegistrationThreshold,
+		PaidRegistrationsPerPeriod,
+	};
+
+	#[test]
+	fn parameter_view_functions_follow_their_parameters() {
+		new_test_ext().execute_with(|| {
+			LitePersonRegistrationFee::set(&11);
+			MaxLitePeople::set(&12);
+			PaidRegistrationThreshold::set(&13);
+			PaidRegistrationPeriod::set(&14);
+			PaidRegistrationsPerPeriod::set(&15);
+
+			assert_eq!(PeopleLitePallet::<Test>::get_registration_fee(), 11);
+			assert_eq!(PeopleLitePallet::<Test>::get_max_lite_people(), 12);
+			assert_eq!(PeopleLitePallet::<Test>::get_paid_registration_threshold(), 13);
+			assert_eq!(PeopleLitePallet::<Test>::get_paid_registration_period(), 14);
+			assert_eq!(PeopleLitePallet::<Test>::get_paid_registrations_per_period(), 15);
 		});
 	}
 }

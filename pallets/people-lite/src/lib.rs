@@ -301,6 +301,14 @@ pub mod pallet {
 		pub fn account_setup_block_tolerance() -> BlockNumberFor<T> {
 			600u32.into()
 		}
+
+		/// The personhood signing context on this network. An account signs this context
+		/// followed by the message when it signs a message that is not a transaction; see
+		/// [`Pallet::account_signing_payload`].
+		#[pallet::constant_name(SigningContext)]
+		pub fn signing_context() -> Context {
+			indiv_support::context::signing_context(personhood::PRODUCT_NAME, &T::Suffix::get())
+		}
 	}
 
 	#[pallet::error]
@@ -677,14 +685,31 @@ pub mod pallet {
 		}
 	}
 
-	#[pallet::extra_constants]
+	#[pallet::view_functions]
 	impl<T: Config> Pallet<T> {
-		/// The personhood signing context on this network. An account signs this context
-		/// followed by the message when it signs a message that is not a transaction; see
-		/// [`Pallet::account_signing_payload`].
-		#[pallet::constant_name(SigningContext)]
-		pub fn signing_context() -> Context {
-			indiv_support::context::signing_context(personhood::PRODUCT_NAME, &T::Suffix::get())
+		/// Returns the current value of [`Config::RegistrationFee`].
+		pub fn get_registration_fee() -> BalanceOf<T> {
+			T::RegistrationFee::get()
+		}
+
+		/// Returns the current value of [`Config::MaxLitePeople`].
+		pub fn get_max_lite_people() -> u32 {
+			T::MaxLitePeople::get()
+		}
+
+		/// Returns the current value of [`Config::PaidRegistrationThreshold`].
+		pub fn get_paid_registration_threshold() -> u32 {
+			T::PaidRegistrationThreshold::get()
+		}
+
+		/// Returns the current value of [`Config::PaidRegistrationPeriod`].
+		pub fn get_paid_registration_period() -> u32 {
+			T::PaidRegistrationPeriod::get()
+		}
+
+		/// Returns the current value of [`Config::PaidRegistrationsPerPeriod`].
+		pub fn get_paid_registrations_per_period() -> u32 {
+			T::PaidRegistrationsPerPeriod::get()
 		}
 	}
 
