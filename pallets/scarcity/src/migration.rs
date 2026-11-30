@@ -186,8 +186,8 @@ pub mod v2 {
 /// Changes every [`Instances`] entry from a holder to a [`Location`].
 ///
 /// A [`Location`] names the map that holds the instance and, for a contract, the collection that
-/// keys [`ContractNfts`](crate::ContractNfts). An entry written before the change holds only the
-/// holder, and it no longer decodes under the current type.
+/// keys [`ContractNfts`]. An entry written before the change holds only the holder, and it no
+/// longer decodes under the current type.
 ///
 /// The migration runs in `pallet-migrations` and translates one entry per step, so it spans as
 /// many blocks as the instance count needs. Schedule it in the runtime's multi-block migrations,
