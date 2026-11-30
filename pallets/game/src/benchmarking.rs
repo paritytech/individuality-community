@@ -149,19 +149,41 @@ pub mod benches {
 			.expect("n is bounded by MAX_GAME_AIRDROPS")
 	}
 
+	/// Returns the play time of a game whose registration starts at `registration_start`.
+	///
+	/// The result follows the configured phase durations, so that a benchmark sets up a valid game
+	/// whatever durations the runtime configures.
+	fn bench_play_time<T: Config>(registration_start: u32) -> u32 {
+		let phases = crate::types::configured_phases::<T>();
+		registration_start + phases.registration + phases.shuffle + phases.post_shuffle_margin
+	}
+
+	/// Returns the earliest play time that the pallet accepts for a new game.
+	///
+	/// The registration of that game starts after the current time. It also starts no earlier than
+	/// the end of the ongoing game.
+	fn bench_next_play_time<T: Config>() -> u32 {
+		let now = <T as Config>::UnixTime::now().as_secs() as u32;
+		let ongoing_game_end =
+			Game::<T>::get().map_or(0, |game| GameTimes::<T>::player_process_end(&game));
+		bench_play_time::<T>(ongoing_game_end.max(now + 1))
+	}
+
 	/// `n` schedules that follow each other, each with the maximum airdrops.
 	fn bench_schedules<T: Config>(n: u32) -> Vec<GameScheduleOf<T>> {
-		let mut prev_game_end = 2000u32;
+		let mut game_play_time = bench_next_play_time::<T>();
 		(0..n)
 			.map(|_| {
 				let schedule = GameScheduleOf::<T> {
-					game_play_time: prev_game_end + 1000,
+					game_play_time,
 					rounds: T::MaxRounds::get() as u8,
 					max_group_size: T::MaxGroupSize::get(),
 					airdrops: bench_airdrops::<T>(MAX_GAME_AIRDROPS.into()),
 					tenure_claim_window: 0,
 				};
-				prev_game_end = GameTimes::<T>::player_process_end(&schedule);
+				// The registration of the next game starts when this game ends.
+				game_play_time =
+					bench_play_time::<T>(GameTimes::<T>::player_process_end(&schedule));
 				schedule
 			})
 			.collect::<Vec<_>>()
@@ -336,7 +358,7 @@ pub mod benches {
 	fn bench_game_with_airdrops<T: Config>(n: u32) -> GameScheduleOf<T> {
 		<T as Config>::BenchmarkHelper::set_valid_time();
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MinGroupSize::get() + 1,
 			airdrops: bench_airdrops::<T>(n),
@@ -481,7 +503,7 @@ pub mod benches {
 
 		// One game exists
 		let schedule = crate::types::GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds,
 			max_group_size: T::MinGroupSize::get() + 1,
 			airdrops: bench_airdrops::<T>(1),
@@ -561,7 +583,7 @@ pub mod benches {
 
 		// One game exists
 		let schedule = crate::types::GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds,
 			max_group_size: T::MinGroupSize::get() + 1,
 			airdrops: bench_airdrops::<T>(1),
@@ -682,7 +704,7 @@ pub mod benches {
 
 		// One game exists with `max_group_size = group_size`.
 		let schedule = crate::types::GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds,
 			max_group_size: group_size,
 			airdrops: bench_airdrops::<T>(1),
@@ -1176,7 +1198,7 @@ pub mod benches {
 
 		// One game exists
 		let schedule = crate::types::GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(1),
@@ -1271,7 +1293,7 @@ pub mod benches {
 
 		// A game exists and it's in registration state
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
@@ -1307,7 +1329,7 @@ pub mod benches {
 
 		// A game exists and it's in registration state
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
@@ -1343,7 +1365,7 @@ pub mod benches {
 
 		// A game exists and it's in registration state
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
@@ -1413,7 +1435,7 @@ pub mod benches {
 
 		// A game exists and it's in registration state
 		let game_schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
@@ -1486,7 +1508,7 @@ pub mod benches {
 
 		// A game exists and it's in registration state
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
@@ -1563,7 +1585,7 @@ pub mod benches {
 
 		// A game exists
 		let game_schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: rounds as u8,
 			max_group_size,
 			airdrops: bench_airdrops::<T>(1),
@@ -1986,7 +2008,7 @@ pub mod benches {
 
 		// One ongoing game
 		let game_schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(1),
@@ -2052,7 +2074,7 @@ pub mod benches {
 
 		// A game exists and it's in registration state
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
@@ -2176,7 +2198,7 @@ pub mod benches {
 		<T as Config>::BenchmarkHelper::set_valid_time();
 		bench_setup_airdrop_funds::<T>();
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(MAX_GAME_AIRDROPS.into()),
@@ -2216,7 +2238,7 @@ pub mod benches {
 		<T as Config>::BenchmarkHelper::set_valid_time();
 		bench_setup_airdrop_funds::<T>();
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(1),
@@ -2251,7 +2273,7 @@ pub mod benches {
 		bench_setup_airdrop_funds::<T>();
 
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
@@ -2292,7 +2314,7 @@ pub mod benches {
 
 		// Stand up a game so the airdrop event for `game.index` is scheduled in airdrop.
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(1),
