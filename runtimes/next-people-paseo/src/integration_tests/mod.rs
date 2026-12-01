@@ -17,10 +17,7 @@
 //! Integration-style tests for the next-people-paseo runtime.
 
 use crate::{
-	people::{
-		ExternalAssetLocation, FungibleExternalAsset, GameAirdropSource, PlayDepositDefault,
-		COINAGE_ASSET_UNIT,
-	},
+	people::{ExternalAssetLocation, FungibleExternalAsset, GameAirdropSource, COINAGE_ASSET_UNIT},
 	Address, Balances, Executive, Runtime, RuntimeCall, TxExtensionOtherVersions, TxExtensionV1,
 	UncheckedExtrinsic, *,
 };
@@ -86,8 +83,8 @@ mod network_suffix;
 mod nft_credits_integrity;
 mod parameters;
 mod people_airdrops_flow;
-mod score_game_deposit_flow;
-mod score_game_invitation_flow;
+mod score_game_account_flow;
+mod score_game_lite_invite_flow;
 mod score_game_person_flow;
 mod statement_allowance;
 mod transaction_era;
@@ -381,7 +378,7 @@ fn base_tx_ext(_call: RuntimeCall) -> TxExtensionV1 {
 			indiv_pallet_people::extension::AsPerson::<Runtime>::new(None),
 			indiv_pallet_proof_of_ink::extension::AsProofOfInkParticipant::<Runtime>::new(None),
 			indiv_pallet_score::ScoreAsParticipant::<Runtime>::new(None),
-			indiv_pallet_game::GameAsInvited::<Runtime>::new(None),
+			indiv_pallet_game::GameAsInvited::<Runtime>::new(),
 			indiv_pallet_people_lite::extension::PeopleLiteAuth::<Runtime>::new(None),
 			indiv_pallet_members::extension::AsMember::<Runtime>::new(None),
 			indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(None),
@@ -1060,92 +1057,6 @@ fn exec_signed(who: &sr25519::Pair, call: RuntimeCall) {
 		.expect("dispatch succeeds");
 }
 
-fn build_signed_game_invited_ext(
-	who: &sr25519::Pair,
-	ticket: &sr25519::Pair,
-	call: RuntimeCall,
-) -> UncheckedExtrinsic {
-	let mut tx_ext = base_tx_ext(call.clone());
-
-	let who_account = pair_to_account_id(who);
-	let nonce = frame_system::Pallet::<Runtime>::account_nonce(&who_account);
-
-	// update CheckNonce (although unnecessary)
-	{
-		tx_ext.0 .7 = frame_system::CheckNonce::<Runtime>::from(nonce);
-	}
-
-	// update GameAsInvited
-	{
-		let inviter = Sr25519Keyring::Alice.to_account_id();
-		let ticket_account = pair_to_account_id(ticket);
-		let signature = ticket.sign(&who_account.encode()[..]).into();
-
-		tx_ext.0 .0 .5 = indiv_pallet_game::GameAsInvited::<Runtime>::new(Some(
-			indiv_pallet_game::GameAsInvitedData {
-				nonce,
-				inviter,
-				ticket: ticket_account,
-				signature,
-			},
-		));
-	}
-
-	// update VerifySignature
-	{
-		let rest_ext = (
-			(
-				tx_ext.0 .0 .2.clone(),
-				tx_ext.0 .0 .3.clone(),
-				tx_ext.0 .0 .4.clone(),
-				tx_ext.0 .0 .5.clone(),
-				tx_ext.0 .0 .6.clone(),
-				tx_ext.0 .0 .7.clone(),
-				tx_ext.0 .0 .8.clone(),
-				tx_ext.0 .0 .9.clone(),
-				tx_ext.0 .0 .10.clone(),
-			),
-			tx_ext.0 .1.clone(),
-			tx_ext.0 .2.clone(),
-			tx_ext.0 .3.clone(),
-			tx_ext.0 .4.clone(),
-			tx_ext.0 .5.clone(),
-			tx_ext.0 .6.clone(),
-			tx_ext.0 .7.clone(),
-			tx_ext.0 .8.clone(),
-			tx_ext.0 .9.clone(),
-			tx_ext.0 .10.clone(),
-		);
-
-		let msg = {
-			let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
-			let implication_explicit = &rest_ext;
-			let implication_implicit = &rest_ext.implicit().unwrap();
-			let encoded_implications =
-				(implication_base, implication_explicit, implication_implicit).encode();
-			sp_io::hashing::blake2_256(&encoded_implications)
-		};
-
-		// Sign the message with the sr25519 key.
-		let raw_sig = who.sign(&msg);
-
-		tx_ext.0 .0 .1 = pallet_verify_signature::VerifySignature::<Runtime>::new_with_signature(
-			MultiSignature::from(raw_sig),
-			who_account,
-		);
-	}
-
-	finalize_uxt(call, tx_ext)
-}
-
-#[track_caller]
-fn exec_signed_game_invited(who: &sr25519::Pair, ticket: &sr25519::Pair, call: RuntimeCall) {
-	let uxt = build_signed_game_invited_ext(who, ticket, call);
-	Executive::apply_extrinsic(uxt)
-		.expect("transaction is valid")
-		.expect("dispatch succeeds");
-}
-
 /// Build a transaction dispatching `call` from the lite alias of `lite_secret` in `context`, with
 /// a fresh membership proof of the lite people collection and no signer.
 fn build_as_lite_alias_with_proof_ext(
@@ -1205,6 +1116,45 @@ fn build_as_lite_alias_with_proof_ext(
 	));
 
 	finalize_uxt(call, tx_ext)
+}
+
+/// Attests the account of `lite_pair` as a lite person and binds the account of `player` to their
+/// alias in the score context. `player` then signs up with [`exec_lite_invite`].
+///
+/// A test calls it once: the attestation fills one onboarding batch with fixed accounts.
+fn set_up_lite_inviter(lite_pair: &sr25519::Pair, player: &sr25519::Pair) {
+	let lite_secret = register_lite_person_for_integration(lite_pair);
+	let set_alias = indiv_pallet_people_lite::Call::<Runtime>::set_alias_account {
+		account: pair_to_account_id(player),
+		valid_at_block: frame_system::Pallet::<Runtime>::block_number(),
+	};
+	let uxt = build_as_lite_alias_with_proof_ext(&lite_secret, score_context(), set_alias.into());
+	Executive::apply_extrinsic(uxt)
+		.expect("the alias setup transaction is valid")
+		.expect("the alias setup dispatch succeeds");
+}
+
+/// Signs the account of `player` up for the current game with the invite of the lite person that
+/// [`set_up_lite_inviter`] bound it to.
+#[track_caller]
+fn exec_lite_invite(
+	player: &sr25519::Pair,
+	identifier_key: [u8; 65],
+	airdrops: Option<indiv_pallet_game::AirdropVrfs<indiv_pallet_game::AirdropProofOf<Runtime>>>,
+) {
+	let lite_invite = indiv_pallet_game::Call::<Runtime>::sign_up_with_account_lite_invite {
+		account: pair_to_account_id(player),
+		identifier_key,
+		airdrops,
+	};
+	let uxt = build_people_lite_auth_ext(
+		player,
+		indiv_pallet_people_lite::PeopleLiteAuthData::AsLiteAliasWithAccount,
+		lite_invite.into(),
+	);
+	Executive::apply_extrinsic(uxt)
+		.expect("the lite invite transaction is valid")
+		.expect("the lite invite dispatch succeeds");
 }
 
 /// Build a transaction dispatching `call` through the `PeopleLiteAuth` extension with `auth_data`,

@@ -36,7 +36,9 @@ use super::{
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use frame_support::{
 	assert_ok, derive_impl,
-	dispatch::{DispatchClass, DispatchErrorWithPostInfo, GetDispatchInfo},
+	dispatch::{
+		DispatchClass, DispatchErrorWithPostInfo, DispatchResultWithPostInfo, GetDispatchInfo,
+	},
 	pallet_prelude::{Get, ValidTransaction},
 	parameter_types,
 	storage::with_transaction,
@@ -60,7 +62,6 @@ use sp_runtime::{
 		testing::{PoolState, TestOffchainExt, TestTransactionPoolExt},
 		OffchainDbExt, OffchainWorkerExt, TransactionPoolExt,
 	},
-	testing::TestSignature,
 	traits::{
 		Applyable, BlakeTwo256, Checkable, DispatchInfoOf, IdentifyAccount, IdentityLookup,
 		TransactionExtension as TransactionExtensionTrait, ValidateResult, Verify,
@@ -169,90 +170,6 @@ impl Verify for StatementSignature {
 	}
 }
 
-/// A simple mock pallet that implements some mock deposit.
-#[frame_support::pallet]
-pub mod deposit {
-	use frame_support::{pallet_prelude::*, traits::Consideration, DefaultNoBound};
-	use sp_runtime::AccountId32;
-
-	#[pallet::pallet]
-	pub struct Pallet<T>(_);
-
-	#[derive(
-		Encode,
-		Decode,
-		MaxEncodedLen,
-		TypeInfo,
-		Clone,
-		Debug,
-		Eq,
-		PartialEq,
-		DecodeWithMemTracking,
-		DefaultNoBound,
-	)]
-	pub struct Deposit<AccountId> {
-		pub counter: u64,
-		pub active: BoundedVec<(AccountId, MockConsideration), ConstU32<100_000>>,
-		pub dropped: BoundedVec<MockConsideration, ConstU32<1000>>,
-		pub burned: BoundedVec<MockConsideration, ConstU32<100_000>>,
-	}
-	#[pallet::storage]
-	pub type DepositStorage<T: Config> = StorageValue<_, Deposit<T::AccountId>, ValueQuery>;
-
-	#[pallet::config]
-	pub trait Config: frame_system::Config {}
-
-	#[derive(
-		Encode,
-		Decode,
-		MaxEncodedLen,
-		TypeInfo,
-		Clone,
-		Copy,
-		Debug,
-		Eq,
-		PartialEq,
-		DecodeWithMemTracking,
-		Default,
-	)]
-	pub struct MockConsideration(pub u64);
-	impl Consideration<AccountId32, u64> for MockConsideration {
-		fn new(who: &AccountId32, _new: u64) -> Result<Self, DispatchError> {
-			DepositStorage::<super::Test>::mutate(|deposit| {
-				let id = MockConsideration(deposit.counter);
-				deposit.counter += 1;
-				deposit.active.try_push((who.clone(), id)).unwrap();
-				Ok(id)
-			})
-		}
-		fn update(self, _who: &AccountId32, _new: u64) -> Result<Self, DispatchError> {
-			DepositStorage::<super::Test>::mutate(|deposit| {
-				deposit.active.iter().position(|(_, u)| *u == self).ok_or("not found")?;
-				Ok(self)
-			})
-		}
-		fn drop(self, _who: &AccountId32) -> Result<(), DispatchError> {
-			DepositStorage::<super::Test>::mutate(|deposit| {
-				let index =
-					deposit.active.iter().position(|(_, u)| *u == self).ok_or("not found")?;
-				let (_, id) = deposit.active.remove(index);
-				deposit.dropped.try_push(id).unwrap();
-
-				Ok(())
-			})
-		}
-		fn burn(self, _: &AccountId32) {
-			DepositStorage::<super::Test>::mutate(|deposit| {
-				let index = deposit.active.iter().position(|(_, u)| *u == self).expect("not found");
-				let (_, id) = deposit.active.remove(index);
-				deposit.burned.try_push(id).unwrap();
-			});
-		}
-		#[cfg(feature = "runtime-benchmarks")]
-		fn ensure_successful(_who: &AccountId32, _amount: u64) {}
-	}
-}
-
 pub const NOT_FUNDED_ACCOUNT: AccountId32 = AccountId32::new(*b"4321                            ");
 
 #[derive(Clone, Eq, PartialEq, Encode, Decode, TypeInfo, DecodeWithMemTracking, Debug)]
@@ -299,7 +216,6 @@ impl TransactionExtensionTrait<RuntimeCall> for DenyNotFundedAccount {
 
 pub type TransactionExtension = (
 	frame_system::AuthorizeCall<Test>,
-	GameAsInvited<Test>,
 	indiv_pallet_score::ScoreAsParticipant<Test>,
 	DenyNotFundedAccount,
 );
@@ -350,7 +266,6 @@ where
 	fn create_extension() -> Self::Extension {
 		(
 			frame_system::AuthorizeCall::<Test>::new(),
-			GameAsInvited::new(None),
 			indiv_pallet_score::ScoreAsParticipant::new(None),
 			DenyNotFundedAccount,
 		)
@@ -495,14 +410,9 @@ impl WeightInfo for MockWeightInfo {
 		Weight::from_parts(10, 10)
 	}
 
-	fn sign_up_with_invite(n: u32) -> Weight {
-		Weight::from_parts(50, 50)
-			.saturating_add(Weight::from_parts(10, 10).saturating_mul(n as u64))
-	}
-
 	// Distinct base values and non-zero per-`n` slopes so the per-branch, count-based
 	// pre-dispatch charge is observable in tests.
-	fn sign_up_with_account_new(n: u32) -> Weight {
+	fn sign_up_with_account_not_recognized(n: u32) -> Weight {
 		Weight::from_parts(100, 100)
 			.saturating_add(Weight::from_parts(10, 10).saturating_mul(n as u64))
 	}
@@ -542,39 +452,12 @@ impl WeightInfo for MockWeightInfo {
 		Weight::zero()
 	}
 
-	fn grant_invites() -> Weight {
-		Weight::zero()
-	}
-
-	fn remove_available_and_pending_invites(_n: u32) -> Weight {
-		Weight::zero()
-	}
-
-	fn set_invite_ticket() -> Weight {
-		Weight::zero()
-	}
-
-	fn cancel_invite_ticket() -> Weight {
-		Weight::zero()
-	}
-
 	fn schedule_games(_n: u32) -> Weight {
 		Weight::zero()
 	}
 
 	fn remove_scheduled_game() -> Weight {
 		Weight::zero()
-	}
-
-	fn set_play_deposit() -> Weight {
-		Weight::zero()
-	}
-
-	// Distinct non-zero per-`n` values so the extension's count-based charge is observable in
-	// tests.
-	fn as_invited_tx_ext(n: u32) -> Weight {
-		Weight::from_parts(30, 30)
-			.saturating_add(Weight::from_parts(10, 10).saturating_mul(n as u64))
 	}
 
 	fn start_game() -> Weight {
@@ -635,7 +518,6 @@ parameter_types! {
 	pub storage PeopleVoteWeight: u8 = 1;
 	pub storage CandidateVoteWeight: u8 = 1;
 	pub storage MinGroupSize: u32 = 2;
-	pub const PlayDepositDefault: u64 = 2;
 	pub const MaxTenureThresholds: u32 = 4;
 	/// Zero, one and two games.
 	pub DefaultTenureThresholds: indiv_pallet_game::TenureThresholdsOf<Test> =
@@ -929,14 +811,8 @@ pub struct BenchHelper {}
 use frame_benchmarking::account;
 
 #[cfg(feature = "runtime-benchmarks")]
-impl
-	indiv_pallet_game::benchmarking::BenchmarkHelper<
-		StatementSignature,
-		TestSignature,
-		u64,
-		AccountId32,
-		u32,
-	> for BenchHelper
+impl indiv_pallet_game::benchmarking::BenchmarkHelper<StatementSignature, AccountId32, u32>
+	for BenchHelper
 {
 	fn create_account(seed: u64) -> AccountId32 {
 		account("acc", 0, seed as u32)
@@ -944,14 +820,6 @@ impl
 
 	fn sign_account(seed: u64, _msg: &[u8]) -> StatementSignature {
 		StatementSignature(Self::create_account(seed))
-	}
-
-	fn create_ticket(seed: u64) -> u64 {
-		seed
-	}
-
-	fn sign_ticket(seed: u64, msg: &[u8]) -> TestSignature {
-		TestSignature(seed, msg.to_vec())
 	}
 
 	fn set_valid_time() {
@@ -997,8 +865,6 @@ impl Get<PhaseDurationValues> for GamePhaseDurations {
 		}
 	}
 }
-
-impl deposit::Config for Test {}
 
 impl indiv_pallet_people::Config for Test {
 	type WeightInfo = ();
@@ -1371,27 +1237,6 @@ pub fn exec_bare_tx(call: impl Into<RuntimeCall>) -> Result<(), TransactionExecu
 	exec_tx(x, TransactionSource::External)
 }
 
-/// Execute a signed extrinsic with the invited transaction extension and the given call.
-pub fn exec_invited_tx(
-	account: AccountId32,
-	tx_ext: GameAsInvitedData<Test>,
-	call: impl Into<RuntimeCall>,
-) -> Result<(), TransactionExecutionError> {
-	let x = Extrinsic::new_signed(
-		call.into(),
-		account.clone(),
-		AccountAuthority(account),
-		(
-			frame_system::AuthorizeCall::<Test>::new(),
-			GameAsInvited::<Test>::new(Some(tx_ext)),
-			indiv_pallet_score::ScoreAsParticipant::<Test>::new(None),
-			DenyNotFundedAccount,
-		),
-	);
-
-	exec_tx(x, TransactionSource::External)
-}
-
 /// Execute a signed extrinsic with the given call.
 pub fn exec_signed_tx(
 	account: AccountId32,
@@ -1403,7 +1248,6 @@ pub fn exec_signed_tx(
 		AccountAuthority(account),
 		(
 			frame_system::AuthorizeCall::<Test>::new(),
-			GameAsInvited::<Test>::new(None),
 			indiv_pallet_score::ScoreAsParticipant::<Test>::new(None),
 			DenyNotFundedAccount,
 		),
@@ -1424,7 +1268,6 @@ pub fn exec_participant_tx(
 		AccountAuthority(account),
 		(
 			frame_system::AuthorizeCall::<Test>::new(),
-			GameAsInvited::<Test>::new(None),
 			indiv_pallet_score::ScoreAsParticipant::<Test>::new(Some(
 				indiv_pallet_score::ScoreAsParticipantData { nonce },
 			)),
@@ -1449,11 +1292,7 @@ pub fn run_game_scenario<F>(
 			for p in players {
 				match p {
 					AccountOrPerson::Account(acc) => {
-						assert_ok!(Game::sign_up_with_account(
-							RuntimeOrigin::signed(acc.clone()),
-							DEFAULT_IDENTIFIER_KEY,
-							None,
-						));
+						assert_ok!(sign_up_account(acc.clone()));
 					},
 					AccountOrPerson::Person(alias) => {
 						let account = AccountId32::new(*alias);
@@ -1595,11 +1434,7 @@ pub fn run_game_scenario_with_hooks<F>(
 	for p in players {
 		match p {
 			AccountOrPerson::Account(acc) => {
-				assert_ok!(Game::sign_up_with_account(
-					RuntimeOrigin::signed(acc.clone()),
-					DEFAULT_IDENTIFIER_KEY,
-					None,
-				));
+				assert_ok!(sign_up_account(acc.clone()));
 			},
 			AccountOrPerson::Person(alias) => {
 				let account = AccountId32::new(*alias);
@@ -1667,6 +1502,40 @@ pub fn runtime_origin_for_lite_alias(alias: &Alias) -> RuntimeOrigin {
 	runtime_origin_for_lite_alias_in_context(alias, &score_context())
 }
 
+/// The alias of the lite person that invites `account` in [`sign_up_with_lite_invite`].
+pub fn lite_alias_for_account(account: &AccountId32) -> Alias {
+	sp_io::hashing::blake2_256(&(b"lite-inviter", account).encode())
+}
+
+/// Sign up the new or archived `account` for the current game with the invite of a lite person
+/// of its own.
+pub fn sign_up_with_lite_invite(account: AccountId32) -> DispatchResultWithPostInfo {
+	sign_up_with_lite_invite_and_airdrops(account, None)
+}
+
+/// [`sign_up_with_lite_invite`], with `airdrops` as the airdrop entries of the sign-up.
+pub fn sign_up_with_lite_invite_and_airdrops(
+	account: AccountId32,
+	airdrops: Option<AirdropVrfs<AirdropProofOf<Test>>>,
+) -> DispatchResultWithPostInfo {
+	Game::sign_up_with_account_lite_invite(
+		runtime_origin_for_lite_alias(&lite_alias_for_account(&account)),
+		account,
+		DEFAULT_IDENTIFIER_KEY,
+		airdrops,
+	)
+}
+
+/// Sign up `account` for the current game: an active player signs up with
+/// `sign_up_with_account`, a new or archived account with [`sign_up_with_lite_invite`].
+pub fn sign_up_account(account: AccountId32) -> DispatchResultWithPostInfo {
+	if Players::<Test>::contains_key(AccountOrPerson::Account(account.clone())) {
+		Game::sign_up_with_account(RuntimeOrigin::signed(account), DEFAULT_IDENTIFIER_KEY, None)
+	} else {
+		sign_up_with_lite_invite(account)
+	}
+}
+
 /// Create a valid runtime origin as a personal alias in the score context.
 pub fn runtime_origin_for_alias(alias: &Alias) -> RuntimeOrigin {
 	PersonalAlias(RevisedContextualAlias {
@@ -1700,17 +1569,12 @@ impl indiv_pallet_game::Config for Test {
 	type MaxGroupSize = ConstUint<10>;
 	type MinGroupSize = MinGroupSize;
 	type ManagerOrigin = EnsureRoot<Self::AccountId>;
-	type InviteIssuer = EnsureRoot<Self::AccountId>;
 	type EnsureLiteAlias = indiv_pallet_people_lite::EnsureLiteAliasInContext<Test>;
 	type NonPlayingKickoutTime = ConstUint<1000>;
-	type NativeFungible = Balances;
-	type PlayDeposit = deposit::MockConsideration;
-	type DefaultPlayDeposit = PlayDepositDefault;
 	type DefaultPhaseDurations = GamePhaseDurations;
 	type MinStepPhaseDuration = ConstUint<2>;
 	type MaxGameSchedules = ConstUint<5>;
 	type MaxAttendanceHistoryDepth = ConstUint<2>;
-	type TicketSignature = TestSignature;
 	type PlayerStatementLimit = PlayerStatementLimit;
 	type AccountSignature = StatementSignature;
 	type PeopleVoteWeight = PeopleVoteWeight;

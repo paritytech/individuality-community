@@ -52,7 +52,6 @@ import {
   reportAlone,
   scheduleGames,
   setPhases,
-  setPlayDeposit,
   setTenureThresholds,
   signUp,
 } from "./drive.ts";
@@ -109,7 +108,6 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("a credit earned in a game mints an NFT on
     expect(existing, "a game is already running; wait for it to finish or cancel it").toBe(undefined);
 
     await setPhases(people.api, sudo, await readMinStepPhaseDuration(people.api));
-    await setPlayDeposit(people.api, sudo);
 
     previousThresholds = ((await people.api.query.Game.TenureThresholds.getValue()) as number[]).map(Number);
     await setTenureThresholds(people.api, sudo, TENURE_THRESHOLDS);

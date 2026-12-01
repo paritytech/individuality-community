@@ -56,7 +56,6 @@ frame_support::construct_runtime!(
 		Airdrop: indiv_pallet_airdrop,
 		People: indiv_pallet_people,
 		PeopleLite: indiv_pallet_people_lite,
-		Deposit: deposit,
 	}
 );
 

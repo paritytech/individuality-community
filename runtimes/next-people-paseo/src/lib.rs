@@ -896,7 +896,7 @@ fn stmt_store_replacement_fee() -> Balance {
 			indiv_pallet_people::extension::AsPerson::<Runtime>::new(None),
 			indiv_pallet_proof_of_ink::extension::AsProofOfInkParticipant::<Runtime>::new(None),
 			indiv_pallet_score::ScoreAsParticipant::<Runtime>::new(None),
-			indiv_pallet_game::GameAsInvited::<Runtime>::new(None),
+			indiv_pallet_game::GameAsInvited::<Runtime>::new(),
 			indiv_pallet_people_lite::extension::PeopleLiteAuth::<Runtime>::new(None),
 			indiv_pallet_members::extension::AsMember::<Runtime>::new(None),
 			indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(None),
@@ -1741,12 +1741,8 @@ impl_runtime_apis! {
 		}
 	}
 
-	#[api_version(2)]
-	impl indiv_pallet_game::runtime_api::PalletGameApi<Block, Balance, AccountId> for Runtime {
-		fn play_deposit() -> Balance {
-			indiv_pallet_game::PlayDepositAmount::<Runtime>::get()
-		}
-
+	#[api_version(3)]
+	impl indiv_pallet_game::runtime_api::PalletGameApi<Block, AccountId> for Runtime {
 		fn tenure_credits(
 			player: indiv_support::identity::AccountOrPerson<AccountId>,
 		) -> Result<u32, sp_runtime::DispatchError> {

@@ -19,7 +19,6 @@
 //! `sign_up_with_account_lite_invite`, without holding any funds.
 
 use super::*;
-use crate::people::PlayDepositReason;
 use frame_support::assert_ok;
 use indiv_support::traits::ContextualAlias;
 
@@ -95,7 +94,7 @@ fn lite_person_plays_the_game_for_free_with_a_product_key() {
 		// ─────────────────────────────────────
 		// The product key, acting as the lite alias, names itself as the playing account. The
 		// transaction is free: the lite alias origin holds an allowance in
-		// pallet-origin-restriction, and the sign-up takes no deposit.
+		// pallet-origin-restriction.
 		// ─────────────────────────────────────
 		let lite_invite = indiv_pallet_game::Call::<Runtime>::sign_up_with_account_lite_invite {
 			account: product_key.clone(),
@@ -107,7 +106,6 @@ fn lite_person_plays_the_game_for_free_with_a_product_key() {
 			.expect("the lite invite transaction is valid")
 			.expect("the lite invite dispatch succeeds");
 		assert_eq!(Balances::free_balance(product_key.clone()), 0);
-		assert!(Balances::balance_on_hold(&PlayDepositReason::get(), &product_key).is_zero());
 		assert_eq!(
 			indiv_pallet_game::LiteInvites::<Runtime>::get(score_alias),
 			Some(product_key.clone())

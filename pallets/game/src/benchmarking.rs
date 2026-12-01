@@ -21,15 +21,11 @@ use super::*;
 use codec::Encode;
 use frame_benchmarking::v2::{benchmarks, *};
 
-pub trait BenchmarkHelper<AccountSignature, TicketSignature, Ticket, AccountId, AirdropAssetId> {
+pub trait BenchmarkHelper<AccountSignature, AccountId, AirdropAssetId> {
 	/// Creates an account deterministically from seed.
 	fn create_account(seed: u64) -> AccountId;
 	/// Creates a signature for a given message using an account.
 	fn sign_account(seed: u64, msg: &[u8]) -> AccountSignature;
-	/// Creates a ticket given a seed.
-	fn create_ticket(seed: u64) -> Ticket;
-	/// Creates a signature for a given ticket.
-	fn sign_ticket(seed: u64, msg: &[u8]) -> TicketSignature;
 	/// Moves in time away from the genesis block.
 	/// Depends on `UnixTime` implementation.
 	/// Needed due to the fact that pallet_timestamp::now() fails at genesis block.
@@ -63,12 +59,6 @@ pub trait BenchmarkHelper<AccountSignature, TicketSignature, Ticket, AccountId, 
 pub mod benches {
 	use super::*;
 
-	/// Sampling range for `remove_available_and_pending_invites`'s Linear
-	/// regression. `PendingInvites` is user-controlled and unbounded; the runtime
-	/// charges based on the caller-supplied `limit`, extrapolated linearly from
-	/// this fit.
-	const REMOVE_INVITES_SAMPLE_CAP: u32 = 10_000;
-
 	use alloc::vec::Vec;
 	use frame_support::{
 		assert_ok,
@@ -76,7 +66,7 @@ pub mod benches {
 		pallet_prelude::One,
 		traits::{
 			fungibles::{Create, Inspect, Mutate},
-			Authorize, Consideration, ConstU32, EnsureOrigin, EnsureOriginWithArg, UnixTime,
+			Authorize, ConstU32, EnsureOrigin, EnsureOriginWithArg, UnixTime,
 		},
 		BoundedVec,
 	};
@@ -87,9 +77,7 @@ pub mod benches {
 	use indiv_support::traits::{AddOnlyPeopleTrait, CountedMembers, PersonalId};
 	use sp_core::Get;
 	use sp_runtime::{
-		traits::{
-			AsSystemOriginSigner, AsTransactionAuthorizedOrigin, DispatchTransaction, Dispatchable,
-		},
+		traits::{AsSystemOriginSigner, AsTransactionAuthorizedOrigin, Dispatchable},
 		transaction_validity::TransactionSource,
 		Saturating,
 	};
@@ -99,6 +87,17 @@ pub mod benches {
 	type PeopleOf<T> = <T as indiv_pallet_score::Config>::People;
 
 	const DEFAULT_IDENTIFIER_KEY: CommunicationIdentifier = [42u8; 65];
+
+	/// Sign up the new account `who` for the current game, as the lite invite of a lite person
+	/// does.
+	fn bench_sign_up_account<T: Config>(who: &T::AccountId) {
+		assert_ok!(pallet::Pallet::<T>::sign_up_inner(SignUpArgs::Account {
+			who: who.clone(),
+			identifier_key: DEFAULT_IDENTIFIER_KEY,
+			kind: AccountSignUpKind::LiteInvite,
+			airdrops: None,
+		}));
+	}
 
 	/// Make `who` a `Recognized` participant backed by a real person in
 	/// [`indiv_pallet_score::Config::People`], so offboarding them exercises the personhood
@@ -359,12 +358,7 @@ pub mod benches {
 		// One group of `max_group_size - 1` players is the smallest acceptable player count.
 		for i in 0..T::MinGroupSize::get() {
 			let player: T::AccountId = account("player", i, i);
-			<T as Config>::BenchmarkHelper::fund_account(player.clone());
-			assert_ok!(pallet::Pallet::<T>::sign_up_with_account(
-				RawOrigin::Signed(player).into(),
-				DEFAULT_IDENTIFIER_KEY,
-				None
-			));
+			bench_sign_up_account::<T>(&player);
 		}
 		bench_pass_registration_end::<T>(&schedule);
 		let game_index = GameIndex::<T>::get();
@@ -431,10 +425,9 @@ pub mod benches {
 		// The overhead of a metered step call before its inner function runs.
 		#[block]
 		{
-			frame_system::ensure_authorized(<T as frame_system::Config>::RuntimeOrigin::from(
-				RawOrigin::Authorized,
-			))
-			.map_err(sp_runtime::DispatchError::from)?;
+			let origin: <T as frame_system::Config>::RuntimeOrigin =
+				RawOrigin::<T::AccountId>::Authorized.into();
+			frame_system::ensure_authorized(origin).map_err(sp_runtime::DispatchError::from)?;
 			pallet::Pallet::<T>::current_game(game_index)?;
 		}
 
@@ -493,30 +486,8 @@ pub mod benches {
 		let alice: T::AccountId = account("Alice", 0, 0);
 		let bob: T::AccountId = account("Bob", 1, 0);
 
-		<T as Config>::BenchmarkHelper::fund_account(alice.clone());
-		<T as Config>::BenchmarkHelper::fund_account(bob.clone());
-
-		let result = pallet::Pallet::<T>::sign_up_with_account(
-			RawOrigin::Signed(alice.clone()).into(),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		);
-		assert!(
-			result.is_ok(),
-			"sign_up_with_account failed for Alice: {:?}",
-			result.err().unwrap().error
-		);
-
-		let result = pallet::Pallet::<T>::sign_up_with_account(
-			RawOrigin::Signed(bob.clone()).into(),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		);
-		assert!(
-			result.is_ok(),
-			"sign_up_with_account failed for Bob: {:?}",
-			result.err().unwrap().error
-		);
+		bench_sign_up_account::<T>(&alice);
+		bench_sign_up_account::<T>(&bob);
 
 		let parent_hash = frame_system::Pallet::<T>::parent_hash();
 		let rounds = n.try_into().unwrap();
@@ -573,30 +544,8 @@ pub mod benches {
 		let alice: T::AccountId = account("Alice", 0, 0);
 		let bob: T::AccountId = account("Bob", 1, 0);
 
-		<T as Config>::BenchmarkHelper::fund_account(alice.clone());
-		<T as Config>::BenchmarkHelper::fund_account(bob.clone());
-
-		let result = pallet::Pallet::<T>::sign_up_with_account(
-			RawOrigin::Signed(alice.clone()).into(),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		);
-		assert!(
-			result.is_ok(),
-			"sign_up_with_account failed for Alice: {:?}",
-			result.err().unwrap().error
-		);
-
-		let result = pallet::Pallet::<T>::sign_up_with_account(
-			RawOrigin::Signed(bob.clone()).into(),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		);
-		assert!(
-			result.is_ok(),
-			"sign_up_with_account failed for Bob: {:?}",
-			result.err().unwrap().error
-		);
+		bench_sign_up_account::<T>(&alice);
+		bench_sign_up_account::<T>(&bob);
 
 		let parent_hash = frame_system::Pallet::<T>::parent_hash();
 		let rounds = n.try_into().unwrap();
@@ -693,17 +642,7 @@ pub mod benches {
 		// Sign up `2 * group_size` players so the resulting two groups are both full.
 		for i in 0..player_count {
 			let player: T::AccountId = account("player", i, i);
-			<T as Config>::BenchmarkHelper::fund_account(player.clone());
-			let result = pallet::Pallet::<T>::sign_up_with_account(
-				RawOrigin::Signed(player.clone()).into(),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			);
-			assert!(
-				result.is_ok(),
-				"sign_up_with_account failed for player {i}: {:?}",
-				result.err().unwrap().error
-			);
+			bench_sign_up_account::<T>(&player);
 		}
 
 		// Run Step1 to insert every player into the per-round shuffle storages.
@@ -883,8 +822,7 @@ pub mod benches {
 	// Per-player worst case: the target is freshly decided as Attended. The
 	// iteration runs `apply_attendance` (including score payout writes), rotates a
 	// full attendance history, awards all attendance NFT claim credits, pays a tenure claim of
-	// `MaxTenureThresholds` credits, promotes all staged candidates, and drops a deposit after
-	// the target reaches personhood.
+	// `MaxTenureThresholds` credits, and promotes all staged candidates.
 	//
 	// The block's credit buffer is one award short of full, so the awards fill it and spill into
 	// the next block's buffer. That reads the most keys the awards can.
@@ -901,7 +839,6 @@ pub mod benches {
 		let target_account: T::AccountId = account("target", 0, 0);
 		let target_player = AccountOrPerson::Account(target_account.clone());
 		<T as Config>::BenchmarkHelper::fund_account(target_account.clone());
-		T::PlayDeposit::ensure_successful(&target_account, pallet::PlayDepositAmount::<T>::get());
 
 		let mut game: GameInfo<T::AccountId> = GameInfo {
 			index: game_index,
@@ -933,10 +870,7 @@ pub mod benches {
 			};
 			let account_or_person = if i == 0 {
 				indiv_pallet_score::Pallet::<T>::onboard_for_recognition(&target_account)?;
-				player.credibility = PlayerCredibility::Deposit(T::PlayDeposit::new(
-					&target_account,
-					pallet::PlayDepositAmount::<T>::get(),
-				)?);
+				player.credibility = PlayerCredibility::Invited;
 				target_player.clone()
 			} else {
 				let mut alias = [0u8; 32];
@@ -1023,7 +957,6 @@ pub mod benches {
 			.expect("attended player should remain in Players, not registered");
 		assert_eq!(stored.registration, PlayerRegistration::NotRegistered);
 		assert!(<ArchivedPlayers<T>>::get(&target_player).is_none());
-		assert!(matches!(stored.credibility, PlayerCredibility::Recognized));
 		let attendance = PlayerAttendanceHistory::<T>::get(&target_player);
 		assert_eq!(attendance.len() as u32, T::MaxAttendanceHistoryDepth::get());
 		assert_eq!(attendance.last(), Some(&game_index));
@@ -1258,12 +1191,11 @@ pub mod benches {
 		Ok(())
 	}
 
-	// Invites are for brand-new players, so they're never recognized — only the
-	// `AirdropVrf::Account` variant is possible here.
-	// `n` is the number of scheduled airdrop events the sign-up registers into; zero skips
-	// airdrop registration entirely.
+	// Not recognized, currently-playing account signing up: onboarding is skipped and the only
+	// possible airdrop variant is `AirdropVrf::Account`. At zero airdrops VRF verification and
+	// airdrop registration are skipped entirely.
 	#[benchmark]
-	fn sign_up_with_invite(
+	fn sign_up_with_account_not_recognized(
 		n: Linear<0, { MAX_GAME_AIRDROPS as u32 }>,
 	) -> Result<(), BenchmarkError> {
 		<T as Config>::BenchmarkHelper::set_valid_time();
@@ -1281,54 +1213,32 @@ pub mod benches {
 		let game_index = Game::<T>::get().expect("game exists").index;
 
 		let (caller, vrfs) = bench_account_vrfs::<T>(game_index, n);
+		let account_or_person = AccountOrPerson::Account(caller.clone());
 
-		#[extrinsic_call]
-		_(Origin::Invited(caller.clone()), DEFAULT_IDENTIFIER_KEY, Some(vrfs));
-
-		// The caller becomes a registered player
-		let account_or_person: AccountOrPerson<T::AccountId> = AccountOrPerson::Account(caller);
-		let player = <Players<T>>::get(account_or_person);
-		assert!(player.is_some());
-		assert!(player.unwrap().is_registered());
-
-		Ok(())
-	}
-
-	// New (not playing, not archived) account signing up: `sign_up_inner` calls
-	// `onboard_for_recognition` and takes a `PlayDeposit`. The account is `NotRecognized`
-	// after onboarding, so the only possible airdrop variant is `AirdropVrf::Account`. At zero
-	// airdrops VRF verification and airdrop registration are skipped entirely.
-	#[benchmark]
-	fn sign_up_with_account_new(
-		n: Linear<0, { MAX_GAME_AIRDROPS as u32 }>,
-	) -> Result<(), BenchmarkError> {
-		<T as Config>::BenchmarkHelper::set_valid_time();
-		bench_setup_airdrop_funds::<T>();
-
-		// A game exists and it's in registration state
-		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
-			rounds: T::MaxRounds::get() as u8,
-			max_group_size: T::MaxGroupSize::get(),
-			airdrops: bench_airdrops::<T>(n),
-			tenure_claim_window: 0,
-		};
-		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
-		let game_index = Game::<T>::get().expect("game exists").index;
-
-		let (caller, vrfs) = bench_account_vrfs::<T>(game_index, n);
-
-		// To make sure the deposit ticket creation for the game will succeed
-		T::PlayDeposit::ensure_successful(&caller, pallet::PlayDepositAmount::<T>::get());
+		// Seed the caller as a player who's already been onboarded (so the sign-up reuses the
+		// existing record) and is not recognized in pallet-score (so the account airdrop
+		// variant is the valid one).
+		indiv_pallet_score::Pallet::<T>::onboard_for_recognition(&caller)?;
+		Players::<T>::insert(
+			&account_or_person,
+			Player {
+				first_game: 0,
+				registration: PlayerRegistration::NotRegistered,
+				sent_report: false,
+				early_attendance_enactment: None,
+				yes_person: 0,
+				no_not_person: 0,
+				expected_max_vote_weight: 0,
+				vote_weight: 0,
+				credibility: PlayerCredibility::Invited,
+			},
+		);
 
 		#[extrinsic_call]
 		sign_up_with_account(RawOrigin::Signed(caller.clone()), DEFAULT_IDENTIFIER_KEY, Some(vrfs));
 
-		// New player + onboarding ran (caller wasn't in `Participants` beforehand).
-		let aop: AccountOrPerson<T::AccountId> = AccountOrPerson::Account(caller);
-		let player = <Players<T>>::get(&aop).expect("player inserted");
-		assert!(player.is_registered());
-		assert!(indiv_pallet_score::Participants::<T>::contains_key(&aop));
+		let player = <Players<T>>::get(&account_or_person).expect("existing player record");
+		assert!(player.is_registered(), "existing player marked registered for this game");
 		Ok(())
 	}
 
@@ -1355,9 +1265,6 @@ pub mod benches {
 		let caller: T::AccountId = whitelisted_caller();
 		let account_or_person = AccountOrPerson::Account(caller.clone());
 
-		// Fund the caller before seeding their `PlayerCredibility::Deposit`.
-		<T as Config>::BenchmarkHelper::fund_account(caller.clone());
-
 		// Seed the caller as a player who's already been onboarded (so the sign-up reuses the
 		// existing record) and is recognized in pallet-score (so the alias airdrop variant is
 		// the valid one).
@@ -1376,7 +1283,6 @@ pub mod benches {
 				attended_games_while_recognized: 0,
 			},
 		);
-		let deposit = T::PlayDeposit::new(&caller, pallet::PlayDepositAmount::<T>::get())?;
 		Players::<T>::insert(
 			&account_or_person,
 			Player {
@@ -1388,7 +1294,7 @@ pub mod benches {
 				no_not_person: 0,
 				expected_max_vote_weight: 0,
 				vote_weight: 0,
-				credibility: PlayerCredibility::Deposit(deposit),
+				credibility: PlayerCredibility::Invited,
 			},
 		);
 
@@ -1580,23 +1486,8 @@ pub mod benches {
 			.collect::<Vec<_>>();
 		players[0] = caller.clone();
 
-		// To make sure all the accounts have enough funds to sign up
 		for player in &players {
-			<T as Config>::BenchmarkHelper::fund_account(player.clone());
-		}
-
-		for player in &players {
-			let result = Pallet::<T>::sign_up_with_account(
-				RawOrigin::Signed(player.clone()).into(),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			);
-			assert!(
-				result.is_ok(),
-				"sign_up_with_account failed for player {:?}: {:?}",
-				player,
-				result.err().unwrap().error
-			);
+			bench_sign_up_account::<T>(player);
 		}
 
 		let shuffle_time = GameTimes::<T>::registration_end(&game_schedule);
@@ -1709,8 +1600,7 @@ pub mod benches {
 		// their personhood.
 		let id = make_recognized_participant::<T>(&caller_aop)?;
 
-		let deposit = T::PlayDeposit::new(&caller, pallet::PlayDepositAmount::<T>::get())?;
-		let player: Player<<T as Config>::PlayDeposit> = Player {
+		let player = Player {
 			first_game: 0,
 			registration: PlayerRegistration::NotRegistered,
 			sent_report: false,
@@ -1719,7 +1609,7 @@ pub mod benches {
 			no_not_person: 0,
 			expected_max_vote_weight: 0,
 			vote_weight: 0,
-			credibility: PlayerCredibility::Deposit(deposit),
+			credibility: PlayerCredibility::Invited,
 		};
 
 		Players::<T>::insert(&caller_aop, player);
@@ -1766,7 +1656,7 @@ pub mod benches {
 			T::PlayerStatementLimit::get(),
 		);
 
-		let player: Player<<T as Config>::PlayDeposit> = Player {
+		let player = Player {
 			first_game: 0,
 			registration: PlayerRegistration::NotRegistered,
 			sent_report: false,
@@ -1878,105 +1768,6 @@ pub mod benches {
 	}
 
 	#[benchmark]
-	fn grant_invites() -> Result<(), BenchmarkError> {
-		// Account to receive invites
-		let receiver: T::AccountId = account("receiver", 0, 0);
-
-		// Number of invites to give
-		let count: u32 = 5;
-
-		// The caller is of InviteIssuer origin, so Root should work in all cases
-		#[extrinsic_call]
-		_(RawOrigin::Root, receiver.clone(), count);
-
-		// The receiver of invites successfully has them assigned to him
-		let available_invites = AvailableInvites::<T>::get(&receiver);
-		assert_eq!(available_invites, count, "Receiver should have the given number of invites");
-
-		Ok(())
-	}
-
-	#[benchmark]
-	fn remove_available_and_pending_invites(
-		n: Linear<1, REMOVE_INVITES_SAMPLE_CAP>,
-	) -> Result<(), BenchmarkError> {
-		// The concerned account has a few available and pending invites
-		let account_with_invites: T::AccountId = account("acc", 0, 0);
-		AvailableInvites::<T>::insert(&account_with_invites, 10);
-		for i in 0..n {
-			let ticket = <T as Config>::BenchmarkHelper::create_ticket(i as u64);
-			PendingInvites::<T>::insert(&account_with_invites, ticket, ());
-		}
-
-		// The caller is of InviteIssuer origin, so Root should work in all cases
-		#[extrinsic_call]
-		_(RawOrigin::Root, account_with_invites.clone(), n);
-
-		// The concerned account no more has any available nor pending invites
-		assert!(
-			!AvailableInvites::<T>::contains_key(&account_with_invites),
-			"Available invites should be removed"
-		);
-
-		assert_eq!(
-			PendingInvites::<T>::iter_prefix(&account_with_invites).count(),
-			0,
-			"All pending invites should be removed"
-		);
-
-		Ok(())
-	}
-
-	#[benchmark]
-	fn set_invite_ticket() -> Result<(), BenchmarkError> {
-		// The caller is a signed origin with a few available tickets
-		let caller: T::AccountId = whitelisted_caller();
-
-		let initial_invites: u32 = 5;
-		AvailableInvites::<T>::insert(&caller, initial_invites);
-
-		let ticket = <T as Config>::BenchmarkHelper::create_ticket(1);
-
-		#[extrinsic_call]
-		_(RawOrigin::Signed(caller.clone()), ticket.clone());
-
-		// The ticket is added to pending invites of the caller
-		assert!(
-			PendingInvites::<T>::contains_key(&caller, &ticket),
-			"Ticket should be added to pending invites"
-		);
-
-		// The caller has less available invites now
-		let remaining_invites = AvailableInvites::<T>::get(&caller);
-		assert_eq!(
-			remaining_invites,
-			initial_invites - 1,
-			"Available invites should be decremented"
-		);
-
-		Ok(())
-	}
-
-	#[benchmark]
-	fn cancel_invite_ticket() -> Result<(), BenchmarkError> {
-		// The caller is a signed origin with one pending invite
-		let caller: T::AccountId = whitelisted_caller();
-		let ticket = <T as Config>::BenchmarkHelper::create_ticket(1);
-		PendingInvites::<T>::insert(caller.clone(), ticket.clone(), ());
-
-		#[extrinsic_call]
-		_(RawOrigin::Signed(caller.clone()), ticket.clone());
-
-		// The ticket is removed from pending tickets of the caller
-		assert!(PendingInvites::<T>::get(&caller, &ticket).is_none());
-
-		// The number of available tickets of the caller is increased
-		assert_eq!(AvailableInvites::<T>::get(&caller), 1);
-
-		Ok(())
-	}
-
-	#[benchmark]
 	fn schedule_games(n: Linear<1, { T::MaxGameSchedules::get() }>) -> Result<(), BenchmarkError> {
 		<T as Config>::BenchmarkHelper::set_valid_time();
 		bench_setup_airdrop_funds::<T>();
@@ -2028,80 +1819,6 @@ pub mod benches {
 			remaining.iter().all(|s| s.game_play_time != first_game_time),
 			"the first schedule should have been removed"
 		);
-
-		Ok(())
-	}
-
-	#[benchmark]
-	fn set_play_deposit() -> Result<(), BenchmarkError> {
-		let amount: NativeBalanceOf<T> = One::one();
-
-		#[extrinsic_call]
-		_(RawOrigin::Root, amount);
-
-		assert_eq!(PlayDepositAmount::<T>::get(), amount);
-
-		Ok(())
-	}
-
-	// `n` is the number of scheduled airdrop events the validated registration covers.
-	#[benchmark]
-	fn as_invited_tx_ext(n: Linear<0, { MAX_GAME_AIRDROPS as u32 }>) -> Result<(), BenchmarkError> {
-		<T as Config>::BenchmarkHelper::set_valid_time();
-		bench_setup_airdrop_funds::<T>();
-
-		// A game exists and it's in registration state
-		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
-			rounds: T::MaxRounds::get() as u8,
-			max_group_size: T::MaxGroupSize::get(),
-			airdrops: bench_airdrops::<T>(n),
-			tenure_claim_window: 0,
-		};
-		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
-		let game_index = Game::<T>::get().expect("game exists").index;
-
-		// A spare invitation ticket exists
-		let inviter: T::AccountId = account("inviter", 0, 0);
-		let ticket = <T as Config>::BenchmarkHelper::create_ticket(0);
-		PendingInvites::<T>::insert(&inviter, &ticket, ());
-
-		// The caller is new, it has an sr25519 keypair.
-		let (caller, vrfs) = bench_account_vrfs::<T>(game_index, n);
-		let origin = RawOrigin::Signed(caller.clone());
-
-		// The call is `sign_up_with_invite` with a valid airdrop VRF.
-		let call: <T as frame_system::Config>::RuntimeCall = Call::sign_up_with_invite {
-			identifier_key: DEFAULT_IDENTIFIER_KEY,
-			airdrops: Some(vrfs),
-		}
-		.into();
-		let len = call.encode().len();
-
-		let msg = caller.encode();
-		let signature = <T as Config>::BenchmarkHelper::sign_ticket(0, &msg[..]);
-
-		let tx_ext = crate::GameAsInvited::<T>::new(Some(crate::GameAsInvitedData {
-			nonce: 0u32.into(),
-			ticket,
-			inviter,
-			signature,
-		}));
-
-		#[block]
-		{
-			tx_ext
-				.test_run(origin.into(), &call, &Default::default(), len, 0, |new_origin| {
-					// The extension should have transformed the Signed origin into our
-					// custom Origin::Invited.
-					assert!(matches!(
-						new_origin.into_caller().try_into(),
-						Ok(crate::Origin::<T>::Invited(_))
-					));
-					Ok(Default::default())
-				})
-				.unwrap()?;
-		}
 
 		Ok(())
 	}

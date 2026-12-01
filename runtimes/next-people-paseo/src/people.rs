@@ -623,9 +623,6 @@ impl indiv_pallet_score::Config for Runtime {
 }
 
 parameter_types! {
-	pub const PlayDepositReason: RuntimeHoldReason =
-		RuntimeHoldReason::Game(indiv_pallet_game::HoldReason::PlayDeposit);
-	pub const PlayDepositDefault: Balance = 2 * UNITS;
 	pub GameAirdropSource: AccountId = PalletId(*b"pop/gads").into_account_truncating();
 	/// The player allowance before `PlayerStatementLimit` became a dynamic parameter.
 	pub PlayerStatementLimitBeforeV2: StatementAllowance = StatementAllowance {
@@ -652,19 +649,8 @@ impl indiv_pallet_game::Config for Runtime {
 	#[cfg(feature = "runtime-benchmarks")]
 	type MaxRounds = ConstU32<10>;
 	type ManagerOrigin = EnsureRoot<Self::AccountId>;
-	type InviteIssuer = EnsureRoot<Self::AccountId>;
 	type EnsureLiteAlias = indiv_pallet_people_lite::EnsureLiteAliasInContext<Runtime>;
 	type NonPlayingKickoutTime = ConstU32<{ 90 * DAYS }>;
-	type NativeFungible = Balances;
-	type PlayDeposit = HoldConsideration<
-		AccountId,
-		Balances,
-		PlayDepositReason,
-		sp_runtime::traits::Identity,
-		Balance,
-	>;
-	type DefaultPlayDeposit = PlayDepositDefault;
-	type TicketSignature = MultiSignature;
 	type MaxGameSchedules = ConstU32<12>;
 	type MaxAttendanceHistoryDepth = ConstU32<12>;
 	type NftClaimCredits = NftCredits;
@@ -1194,8 +1180,6 @@ impl GamePalletBenchmarkHelper {
 impl
 	indiv_pallet_game::BenchmarkHelper<
 		Signature,
-		MultiSignature,
-		AccountId,
 		AccountId,
 		<Runtime as pallet_assets::Config>::AssetId,
 	> for GamePalletBenchmarkHelper
@@ -1205,14 +1189,6 @@ impl
 	}
 
 	fn sign_account(seed: u64, msg: &[u8]) -> Signature {
-		Self::sign(seed, msg)
-	}
-
-	fn create_ticket(seed: u64) -> AccountId {
-		Self::create_account_id(seed)
-	}
-
-	fn sign_ticket(seed: u64, msg: &[u8]) -> MultiSignature {
 		Self::sign(seed, msg)
 	}
 

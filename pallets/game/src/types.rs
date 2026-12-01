@@ -114,11 +114,8 @@ pub enum PlayerRegistration {
 }
 
 /// The information of a player.
-///
-/// The player may hold a deposit and a sufficient ref, both must be handled when the player is
-/// removed.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Debug, DecodeWithMemTracking)]
-pub struct Player<PlayDeposit> {
+pub struct Player {
 	/// The index of the first game this player was eligible to play.
 	pub first_game: GameIdx,
 	/// The registration of the player for the current game.
@@ -144,11 +141,10 @@ pub struct Player<PlayDeposit> {
 	/// player's personhood changes mid-game (e.g. via early attendance enactment).
 	pub vote_weight: u8,
 	/// The credibility, the reason the player can play.
-	/// This is also used to know if the player is recognized or not.
-	pub credibility: PlayerCredibility<PlayDeposit>,
+	pub credibility: PlayerCredibility,
 }
 
-impl<PlayDeposit> Player<PlayDeposit> {
+impl Player {
 	/// Whether the player is registered for the current game.
 	pub fn is_registered(&self) -> bool {
 		self.registration == PlayerRegistration::Registered
@@ -288,20 +284,31 @@ pub(crate) enum SignUpArgs<AccountId, Signature, Proof> {
 	Account {
 		who: AccountId,
 		identifier_key: CommunicationIdentifier,
-		new_invited: bool,
+		kind: AccountSignUpKind,
 		airdrops: Option<AirdropVrfs<Proof>>,
 	},
 }
 
+/// How an account signs up for a game.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AccountSignUpKind {
+	/// With the invite of a lite person. The account must be new or archived.
+	LiteInvite,
+	/// As an active player. The account must be a player already.
+	ActivePlayer,
+}
+
 /// The credibility of a player.
+///
+/// The variant indices are part of the storage layout of [`Player`], so they are explicit.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Debug, DecodeWithMemTracking)]
-pub enum PlayerCredibility<PlayDeposit> {
-	/// Is playing using the invitation.
+pub enum PlayerCredibility {
+	/// An account that plays with the invite of a lite person.
+	#[codec(index = 0)]
 	Invited,
-	/// Is recognized or **has been** recognized.
+	/// A person that another DIM recognizes and that plays with their alias.
+	#[codec(index = 1)]
 	Recognized,
-	/// Is playing using a deposit.
-	Deposit(PlayDeposit),
 }
 
 /// The information for a player that has been archived, when its score is zero.
@@ -424,7 +431,7 @@ pub enum CancellingStep<AccountId: Into<sp_statement_store::AccountId>> {
 /// The steps for the player-process phase.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Debug, PartialEq)]
 pub enum PlayerProcessStep<AccountId: Into<sp_statement_store::AccountId>> {
-	/// Iterate every player to settle attendance and burn deposits.
+	/// Iterate every player to settle attendance.
 	Step1ProcessPlayers { last_iteration: Option<AccountOrPerson<AccountId>>, player_count: u32 },
 	/// Drain the per-game index <-> player maps (`IndexToPlayer` and
 	/// `PlayerToIndex`) in bounded chunks, then kill the game.
