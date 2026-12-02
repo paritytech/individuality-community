@@ -89,6 +89,7 @@ mod people_airdrops_flow;
 mod score_game_deposit_flow;
 mod score_game_invitation_flow;
 mod score_game_person_flow;
+mod score_threshold_before_first_session;
 mod statement_allowance;
 mod transaction_era;
 mod trusted_query;

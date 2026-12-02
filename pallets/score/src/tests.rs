@@ -3345,6 +3345,36 @@ fn personhood_schedule_change_is_lazy_until_next_session() {
 	});
 }
 
+/// Until the first session, `PersonhoodThreshold` is the highest threshold and a participant that
+/// never attended a game cannot register. The first session computes it from the schedule.
+#[test]
+fn register_is_refused_until_the_first_session_computes_the_threshold() {
+	new_test_ext().execute_with(|| {
+		// The mock sets a threshold. A chain has none before its first session.
+		PersonhoodThreshold::<Test>::kill();
+		assert_eq!(PersonhoodThreshold::<Test>::get(), 21);
+
+		let user = 99u64;
+		assert_ok!(PalletScore::onboard_for_recognition(&user));
+		assert_eq!(Participants::<Test>::get(AccountOrPerson::Account(user)).unwrap().score, 0);
+
+		let (key, sk) = mock_key(user);
+		let proof = {
+			let mut msg = b"pop register using".to_vec();
+			msg.extend_from_slice(&user.encode()[..]);
+			Mock::sign(&sk, &msg[..]).unwrap()
+		};
+		assert_noop!(
+			PalletScore::register(RuntimeOrigin::signed(user), Some((key, proof))),
+			Error::<Test>::HasNotReachedPersonhood
+		);
+
+		// The default curve at 100 active people yields a threshold of 1.
+		set_active_members(100);
+		assert_eq!(PersonhoodThreshold::<Test>::get(), 1);
+	});
+}
+
 /// Raising the threshold does NOT retroactively suspend an already-recognized
 /// participant whose score is now below the new bar.
 #[test]
