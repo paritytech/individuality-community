@@ -12,10 +12,28 @@ offchain worker applies every step of the game state machine: `start_game`, `end
 | 1 game | Alice signs up, the game runs registration → shuffle → reporting → player process |
 | idle | queue empty again |
 | 3 games | scheduled in one call, run back to back, Alice signs up for each |
+| 2 games | shuffle and player process at the floor (`MinStepPhaseDuration`), run back to back, Alice signs up for each |
 | 1 game | nobody signs up, so it takes the cancel path |
 | idle | queue empty, no game |
 
-About 37 minutes at the default phase durations (measured).
+About 74 minutes at the default phase durations (measured).
+
+`nft-claim.test.ts` follows one credit from the game to an NFT on Asset Hub:
+
+| step | what runs |
+|---|---|
+| People | sets the tenure thresholds to `[0]`, so every player earns one tenure credit |
+| People | schedules a game with an open tenure claim window. Alice signs up and claims |
+| People | Alice reports alone, so she attends and the attendance backfill pays her credit |
+| People | `NftCreditsApi` returns the tree block and the inclusion proof of the credit |
+| Asset Hub | waits for the tree to arrive over XCM, then Alice creates a collection and registers it |
+| Asset Hub | Charlie's claim of Alice's credit fails with `InvalidProof` |
+| Asset Hub | Alice's claim mints the NFT to a fresh purse key. A replay fails |
+
+The suite restores the tenure thresholds afterwards. It needs the People ↔ Asset Hub HRMP channel
+and the Asset Hub funding that `just bootstrap` sets up.
+
+About 15 minutes at the default phase durations (measured).
 
 ## Prerequisites
 
@@ -40,8 +58,8 @@ pnpm run test:game
 Or from this directory: `RUN_ZOMBIENET_TESTS=1 ../../node_modules/.bin/vitest run`. Without
 `RUN_ZOMBIENET_TESTS=1` every test is skipped.
 
-`PEOPLE_RPC` overrides the endpoint, which otherwise comes from
-`scripts/initial-setup/config-local.env` (`ws://localhost:10010`).
+`PEOPLE_RPC` and `ASSET_HUB_RPC` override the endpoints, which otherwise come from
+`scripts/initial-setup/config-local.env` (`ws://localhost:10010` and `ws://localhost:10020`).
 
 ## What it prints
 
@@ -71,14 +89,14 @@ worker of block N must submit before block N+1 is built.
 
 ## Notes
 
-- **Phase durations.** Defaults are 60/120/24/60/60 seconds against the runtime's 300/60/30/600/60.
-  Override per phase with `GAME_PHASE_REGISTRATION`, `GAME_PHASE_SHUFFLE`, `GAME_PHASE_MARGIN`,
-  `GAME_PHASE_REPORTING`, `GAME_PHASE_PLAYER_PROCESS`.
+- **Phase durations.** Defaults are 120/240/48/120/120 seconds against the runtime's
+  300/60/30/600/60. Override per phase with `GAME_PHASE_REGISTRATION`, `GAME_PHASE_SHUFFLE`,
+  `GAME_PHASE_MARGIN`, `GAME_PHASE_REPORTING`, `GAME_PHASE_PLAYER_PROCESS`.
 - ``offchain worker: `<step>` rejected by the transaction pool`` in that log is **normal**. A step
   is tagged `(step, game_index)`, so once a submission sits in the pool every later block's
   resubmission is rejected as a duplicate. Only a phase that stops advancing is a failure, and the
   state-transition timeouts catch that.
-- **Steps emit no events.** `advance_shuffle` and `process_players` are recognised by the change in
+- **Steps emit no events.** `advance_shuffle` and `process_players` are recognized by the change in
   `Game.Game`, not by an event, which is why the monitor fills in the blocks that finalization
   skips.
 - **One player is enough.** The People runtime sets `TESTNET`, so a single registered player is an

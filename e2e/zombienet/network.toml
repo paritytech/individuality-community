@@ -79,6 +79,8 @@ args = [
 	"--rpc-max-connections=500",
 	"--rpc-max-response-size=50",
 	"-lxcm=debug",
+	"--",
+	"--network-backend=libp2p",
 ]
 
 # ----- Asset Hub (para 1500) -----
@@ -101,6 +103,8 @@ args = [
 	"--rpc-max-connections=500",
 	"--rpc-max-response-size=50",
 	"-lxcm=debug",
+	"--",
+	"--network-backend=libp2p",
 ]
 
 # NOTE: HRMP channels are intentionally NOT declared here.

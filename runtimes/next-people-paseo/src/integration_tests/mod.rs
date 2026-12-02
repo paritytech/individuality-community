@@ -1646,9 +1646,9 @@ fn setup_people(count: u32) {
 	}
 }
 
-const GAME_PHASE_SPEEDUP: u32 = 5;
-const IN_BETWEEN_GAMES: u32 = 1_200 / GAME_PHASE_SPEEDUP; // 240 seconds
-const PAYOUT_DURATION: u32 = 300 / GAME_PHASE_SPEEDUP; // 60 blocks (120 seconds)
+const GAME_PHASE_SPEEDUP: u32 = 3;
+const IN_BETWEEN_GAMES: u32 = 1_200 / GAME_PHASE_SPEEDUP; // 400 seconds
+const PAYOUT_DURATION: u32 = 300 / GAME_PHASE_SPEEDUP; // 100 blocks (200 seconds)
 
 /// Reduce game phase durations to speed up game integration tests.
 fn reduce_game_phase_durations() {

@@ -55,7 +55,8 @@ use crate::{
 		LongTermStorageClaimsPerPeriod, LongTermStorageCleanupLimit, LongTermStorageGraceWindow,
 		LongTermStoragePeriodDuration, MaxLitePeople, NotificationAllowance,
 		NotificationPeriodDuration, NotificationSlotsPerPeriod, PeopleAirdropsPrizeSource,
-		PersonStatementLimit, StmtStoreCleanupLimit, StmtStoreGraceWindow, StmtStoreSlotsPerPeriod,
+		PersonStatementLimit, PlayerStatementLimit, StmtStoreCleanupLimit, StmtStoreGraceWindow,
+		StmtStoreSlotsPerPeriod,
 	},
 	paseo_constants::{CENTS, UNITS},
 };
@@ -625,12 +626,12 @@ parameter_types! {
 	pub const PlayDepositReason: RuntimeHoldReason =
 		RuntimeHoldReason::Game(indiv_pallet_game::HoldReason::PlayDeposit);
 	pub const PlayDepositDefault: Balance = 2 * UNITS;
-	// TODO(paritytech/individuality#1124): find a reasonable value.
-	pub PlayerStatementLimit: StatementAllowance = StatementAllowance {
+	pub GameAirdropSource: AccountId = PalletId(*b"pop/gads").into_account_truncating();
+	/// The player allowance before `PlayerStatementLimit` became a dynamic parameter.
+	pub PlayerStatementLimitBeforeV2: StatementAllowance = StatementAllowance {
 		max_size: 1_000_000,
 		max_count: 1_000_000,
 	};
-	pub GameAirdropSource: AccountId = PalletId(*b"pop/gads").into_account_truncating();
 }
 
 impl indiv_pallet_game::Config for Runtime {
@@ -670,7 +671,7 @@ impl indiv_pallet_game::Config for Runtime {
 	type MaxTenureThresholds = MaxTenureThresholds;
 	type DefaultTenureThresholds = DefaultTenureThresholds;
 	type DefaultPhaseDurations = GamePhaseDurations;
-	// Two 12-second jumps of the block timestamp. That covers the fewest steps a phase needs:
+	// Two 24-second jumps of the block timestamp. That covers the fewest steps a phase needs:
 	// `end_registration` then one `advance_shuffle` for the shuffle, `end_reporting` then two
 	// `process_players` for the player process.
 	type MinStepPhaseDuration = ConstU32<{ 2 * (SLOT_DURATION / 1_000) as u32 }>;
