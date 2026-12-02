@@ -1,6 +1,6 @@
 # all options https://taplo.tamasfe.dev/configuration/formatter-options.html
 
-exclude = ["target/**"]
+exclude = ["e2e/node_modules/**", "e2e/zombienet/.tools/**", "target/**"]
 
 # global rules
 [formatting]
@@ -22,6 +22,13 @@ reorder_arrays = false
 [[rule]]
 include = [".cargo/config.toml"]
 keys = ["build"]
+
+[rule.formatting]
+reorder_arrays = false
+
+# don't re-order order-dependent node args
+[[rule]]
+include = ["e2e/zombienet/network-snap.toml", "e2e/zombienet/network.toml"]
 
 [rule.formatting]
 reorder_arrays = false
