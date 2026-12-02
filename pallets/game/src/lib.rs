@@ -26,8 +26,8 @@
 //!    scheduled then the `start_game` step starts the new game in the registration phase. The new
 //!    game is stored in [`Game`].
 //!
-//! 3. **Registration**: Players call [`Pallet::sign_up_with_account`],
-//!    [`Pallet::sign_up_with_invite`] or [`Pallet::sign_up_with_alias`] to be part of the game. A
+//! 3. **Registration**: Players call [`Pallet::sign_up_with_account_lite_invite`],
+//!    [`Pallet::sign_up_with_account`] or [`Pallet::sign_up_with_alias`] to be part of the game. A
 //!    player who fails to register before the deadline is considered absent. A registered player
 //!    calls [`Pallet::unregister`] to leave the game before the deadline, see
 //!    [Unregistering](#unregistering).
@@ -126,67 +126,32 @@
 //!
 //! Otherwise the participant is considered absent.
 //!
-//! # Deposit/Credibility/Invitation/Archival
+//! # Credibility and archival
 //!
-//! New players can sign up for a game by proving an initial credibility.
-//! Either they are recognized by another DIM, and they use their alias to register to the games,
-//! they are considered credible. Or they use an account and need to prove their credibility by
-//! using an invite ticket, an invitation from their lite personhood, or by paying a deposit.
-//! We differentiate between players playing using an account, and players already recognized by
-//! another DIM and playing using their alias.
+//! A new player signs up for a game by proving an initial credibility, which is lite or full
+//! personhood. A person recognized by another DIM signs up with their alias, as an alias-based
+//! player. A lite person signs up an account of their own with a lite invite, as an account-based
+//! player. A player in [`Players`] is an active player.
 //!
-//! For account-based players: if after a game the player's score reach 0 then they are archived,
-//! their credibility is lost, in case of a deposit, the deposit is burned.
-//! When archived, to sign up for a game, they need to pay a new deposit.
+//! For account-based players: if after a game the player's score reach 0 then they are archived
+//! and their credibility is lost. A lite invite signs them up again.
 //! After [`Config::NonPlayingKickoutTime`] blocks, the archived account-based players can be kicked
 //! out and completely removed from indiv-pallet-game and indiv-pallet-score. If they come back,
 //! they are considered new players.
 //!
 //! For alias-based players: if absent for one game, then they are archived, they can always sign-up
-//! again for free. Their credibility being given by their alias.
+//! again. Their credibility being given by their alias.
 //! Archived alias-based players are never kicked out.
-//!
-//! # Invite process
-//!
-//! 1. The configured origin [`Config::InviteIssuer`] give some invites to some accounts with the
-//!    call `grant_invites`.
-//! 2. Those accounts distribute the invites to other accounts using `set_invite_ticket`, a ticket
-//!    is an account id, and the private key is revealed only to the invited person, as part of the
-//!    invitation.
-//! 3. The invited player sign-up with the invite by providing a proof. Given, the invited player
-//!    sign-up with account A, and the ticket is account B, the proof is the signature by B of the
-//!    message "A". Invited player pays no fees, no deposit, as long as its score is not zero. If
-//!    its score goes to zero then the invite status is revoked, and player should pay the deposit
-//!    or find a new invite to play the game.
 //!
 //! # Lite invite process
 //!
-//! A lite invite is an invitation from a lite person. Lite personhood is credible enough to play,
-//! so a lite person needs no invite ticket from an inviter, they invite an account of their own
-//! with the call `sign_up_with_account_lite_invite`:
+//! A lite invite is the invitation of a lite person to an account of their own:
 //!
 //! 1. The lite person binds the account they want to play with to their alias in
 //!    [`indiv_pallet_score::Pallet::score_context`], in indiv-pallet-people-lite.
-//! 2. That account signs up with `sign_up_with_account_lite_invite`, as a player with an invited
-//!    credibility and without paying any deposit.
-//! 3. The account signs up for later games with `sign_up_with_account`, for free. If its score
-//!    reaches zero it is archived, as any account-based player, and
-//!    `sign_up_with_account_lite_invite` signs it up again.
-//!
-//! A lite person invites one account, ever: the first account they invite is the only one they can
-//! play with.
-//!
-//! # Sign-up preconditions
-//!
-//! Three read-only helpers hold the preconditions of a sign-up: `require_open_game`,
-//! `check_sign_up_eligibility` and `check_airdrop_shape`. Dispatch and the
-//! [`extension::GameAsInvited`] transaction extension call the same helper and map its result to
-//! their own error type: a dispatch reports an [`Error`], an extension reports an
-//! `InvalidTransaction` code.
-//!
-//! The extension checks every precondition of the invite path before it consumes the invite. An
-//! invited player is a new, non-recognized account, so the remaining work in dispatch cannot fail
-//! and the invite buys a sign-up.
+//! 2. That account signs up with [`Pallet::sign_up_with_account_lite_invite`].
+//! 3. The account signs up for later games with [`Pallet::sign_up_with_account`] until it is
+//!    archived.
 //!
 //! # Unregistering
 //!
@@ -197,8 +162,8 @@
 //!
 //! To unregister is final for that game. The player stays a player and the game counts them as
 //! absent. Their airdrop entries stay in the draws, so they can neither sign up again nor
-//! `offboard` until the game ends: their deposit stays in play, as for a registered player that
-//! does not attend. The player keeps their tenure claim, see [Tenure claim](#tenure-claim).
+//! `offboard` until the game ends. The player keeps their tenure claim, see
+//! [Tenure claim](#tenure-claim).
 //!
 //! # Statement store usage
 //!
@@ -268,14 +233,10 @@
 //!
 //! Player calls:
 //!
-//! - `sign_up_with_invite`: sign up for the game using an account and an invite, the account-based
-//!   player must be new or archived, otherwise they must use `sign_up_with_account` for free.
-//! - `sign_up_with_account`: sign up for the game using an account, this is free if the player is
-//!   not new nor archived, otherwise they must pay a deposit.
+//! - `sign_up_with_account`: sign up an active account-based player for the game.
 //! - `sign_up_with_alias`: sign up for the game using an alias.
-//! - `sign_up_with_account_lite_invite`: sign up for the game without deposit as a lite person,
-//!   using the account bound to the lite person's alias in the score context. The account-based
-//!   player must be new or archived, otherwise they must use `sign_up_with_account` for free.
+//! - `sign_up_with_account_lite_invite`: sign up a new or archived account for the game with a lite
+//!   invite.
 //! - `report`: Each participant’s self-contained reporting of whether their peers are persons.
 //! - `claim_tenure_credits`: claim one credit per tenure threshold reached, before the game begins.
 //! - `unregister`: leave the current game while it accepts sign-ups.
@@ -284,17 +245,7 @@
 //! Manager origin calls: (configured origin [`Config::ManagerOrigin`])
 //!
 //! - `schedule_games`: schedule future games.
-//! - `set_play_deposit`: set the signup deposit amount for account-based players.
 //! - `set_tenure_thresholds`: set the tenures at which a tenure claim earns one more credit.
-//!
-//! Invite issuer calls: (configured origin [`Config::InviteIssuer`])
-//!
-//! - `grant_invites`: grant some number of invites to an account.
-//! - `remove_available_and_pending_invites`: clear all invites for a given account.
-//!
-//! Inviter calls: (accounts granted some invites to distribute)
-//! - `set_invite_ticket`: register a new ticket (an invite) for a future participant.
-//! - `cancel_invite_ticket`: cancel a previously set invite ticket.
 //!
 //! Other calls:
 //!
@@ -305,14 +256,9 @@
 //! An "alias" in this pallet often refers implicitly to the alias of a person, not the alias of a
 //! lite person (for unfortunate historical reasons).
 //!
-//! `sign_up_with_account` covers both a live player, for free, and a new or archived player, from
-//! whom it takes a deposit. The two cases should better be told apart instead:
-//! `sign_up_with_account_lite_invite`, `sign_up_with_account_invitation` and
-//! `sign_up_with_account_pay_deposit` for a new or archived player, and
-//! `sign_up_with_account_active_player` for an active player.
-//!
-//! Invitation and deposit could potentially be removed and it could be refactored to support only
-//! lite people.
+//! [`migration::v3`] releases the play deposits of storage version 2. Once it has run, remove it
+//! with [`HoldReason`], `WeightInfo::migrate_v3_*`, the `V2PlayDeposit*` items of
+//! `BenchmarkHelper` and the mock `deposit` pallet.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![recursion_limit = "128"]
@@ -326,7 +272,6 @@ extern crate self as indiv_pallet_game;
 
 #[cfg(feature = "runtime-benchmarks")]
 pub mod benchmarking;
-mod extension;
 pub mod migration;
 #[cfg(test)]
 mod mock;
@@ -340,23 +285,17 @@ pub mod weights;
 
 #[cfg(feature = "runtime-benchmarks")]
 pub use benchmarking::BenchmarkHelper;
-pub use extension::{GameAsInvited, GameAsInvitedData};
 pub use pallet::*;
 use player_statement_limit::PlayerStatementLimitManager;
 pub use types::*;
 pub use weights::WeightInfo;
 
-use crate::extension::CustomError;
 use alloc::{vec, vec::Vec};
 use core::time::Duration;
 use frame_support::{
 	dispatch::{DispatchErrorWithPostInfo, PostDispatchInfo},
 	sp_runtime::Saturating,
-	storage::{with_transaction, TransactionOutcome},
-	traits::{
-		fungible::Inspect, Consideration, Defensive, EnsureOriginWithArg, GetCallName, IsSubType,
-		OriginTrait, UnixTime,
-	},
+	traits::{Defensive, EnsureOriginWithArg, GetCallName, IsSubType, UnixTime},
 	weights::WeightMeter,
 };
 use frame_system::offchain::CreateAuthorizedTransaction;
@@ -404,16 +343,8 @@ pub mod pallet {
 		<T as Config>::AirdropAssetBalance,
 	>>::Proof;
 
-	/// Type alias to access the type of `Ticket`.
-	pub(crate) type TicketOf<T> =
-		<<<T as Config>::TicketSignature as Verify>::Signer as IdentifyAccount>::AccountId;
-
 	/// The tenures at which a player earns one more tenure credit per game.
 	pub type TenureThresholdsOf<T> = BoundedVec<GamesAttended, <T as Config>::MaxTenureThresholds>;
-
-	/// Native chain balance, used for the play deposit held on the `Balances` pallet.
-	pub type NativeBalanceOf<T> =
-		<<T as Config>::NativeFungible as Inspect<<T as frame_system::Config>::AccountId>>::Balance;
 
 	pub(crate) const LOG_TARGET: &str = "runtime::indiv-pallet-game";
 
@@ -424,7 +355,7 @@ pub mod pallet {
 	pub const PRODUCT_NAME: &[u8] = b"dim2";
 
 	/// The current storage version.
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(3);
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -434,7 +365,6 @@ pub mod pallet {
 	pub trait Config:
 		frame_system::Config<
 			RuntimeCall: IsSubType<Call<Self>> + IsSubType<indiv_pallet_score::Call<Self>>,
-			RuntimeOrigin: From<Origin<Self>> + OriginTrait<PalletsOrigin: TryInto<Origin<Self>>>,
 			AccountId: From<sp_statement_store::AccountId> + Into<sp_statement_store::AccountId>,
 			RuntimeEvent: TryInto<Event<Self>>,
 		> + indiv_pallet_score::Config
@@ -471,14 +401,11 @@ pub mod pallet {
 		/// The origin that can schedule and remove the game.
 		type ManagerOrigin: EnsureOrigin<Self::RuntimeOrigin>;
 
-		/// The origin that can issue game invites.
-		type InviteIssuer: EnsureOrigin<Self::RuntimeOrigin>;
-
 		/// Origin certifying a lite person by an alias in a context, and yielding that alias.
 		///
 		/// [`Pallet::sign_up_with_account_lite_invite`] uses it with the context
-		/// [`indiv_pallet_score::Pallet::score_context`]: lite personhood is credibility enough to play,
-		/// and the alias identifies the lite person without linking to their account.
+		/// [`indiv_pallet_score::Pallet::score_context`]. The alias identifies the lite person
+		/// without linking to their account.
 		type EnsureLiteAlias: EnsureOriginWithArg<Self::RuntimeOrigin, Context, Success = Alias>;
 
 		/// The time after which a player that is not playing can be kicked out.
@@ -486,19 +413,6 @@ pub mod pallet {
 		/// This is only for account players, not persons.
 		#[pallet::constant]
 		type NonPlayingKickoutTime: Get<BlockNumberFor<Self>>;
-
-		/// Native chain fungible used to hold the play deposit. Only its [`Inspect::Balance`]
-		/// associated type is consumed by this pallet; the actual hold is taken by
-		/// [`Config::PlayDeposit`].
-		type NativeFungible: Inspect<Self::AccountId>;
-
-		/// The deposit required to play a single game, parameterised by the configured
-		/// [`PlayDepositAmount`] balance.
-		type PlayDeposit: Consideration<Self::AccountId, NativeBalanceOf<Self>>;
-		/// The default play deposit (native balance) used when [`PlayDepositAmount`] has never
-		/// been explicitly configured.
-		#[pallet::constant]
-		type DefaultPlayDeposit: Get<NativeBalanceOf<Self>>;
 
 		/// The default durations of each game phase, in seconds. When
 		/// `StoredPhaseDurations` is `Some`, those values take precedence
@@ -544,12 +458,6 @@ pub mod pallet {
 		/// The thresholds must be in strictly ascending order, which the `integrity_test` asserts.
 		type DefaultTenureThresholds: Get<TenureThresholdsOf<Self>>;
 
-		/// Signature used to verify tickets.
-		type TicketSignature: Verify<Signer: IdentifyAccount<AccountId: Parameter + MaxEncodedLen + Send + Sync>>
-			+ Parameter
-			+ Send
-			+ Sync;
-
 		/// The limit for the statement store usage for each player.
 		type PlayerStatementLimit: Get<StatementAllowance>;
 
@@ -588,8 +496,6 @@ pub mod pallet {
 		#[cfg(feature = "runtime-benchmarks")]
 		type BenchmarkHelper: BenchmarkHelper<
 			Self::AccountSignature,
-			Self::TicketSignature,
-			TicketOf<Self>,
 			Self::AccountId,
 			Self::AirdropAssetId,
 		>;
@@ -643,41 +549,11 @@ pub mod pallet {
 		}
 	}
 
-	#[pallet::origin]
-	#[derive(
-		CloneNoBound,
-		PartialEqNoBound,
-		EqNoBound,
-		DebugNoBound,
-		Encode,
-		Decode,
-		MaxEncodedLen,
-		TypeInfo,
-		DecodeWithMemTracking,
-	)]
-	#[scale_info(skip_type_params(T))]
-	pub enum Origin<T: Config> {
-		/// An invited origin.
-		///
-		/// This allows to dispatch the call `sign_up_with_invite` using an invite and avoid paying
-		/// the deposit and transaction fees.
-		/// This origin can be enabled from the transaction extension [`GameAsInvited`].
-		Invited(T::AccountId),
-	}
-
 	/// Phase-duration override set by [`Config::ManagerOrigin`] via
 	/// `set_game_phases`. `None` means the chain falls back to
 	/// `T::DefaultPhaseDurations`.
 	#[pallet::storage]
 	pub(crate) type StoredPhaseDurations<T: Config> = StorageValue<_, PhaseDurationValues>;
-
-	/// The configured native balance held as deposit when an account player signs up.
-	///
-	/// This value is only used for new deposit creations; existing active deposits
-	/// retain the amount they were created with.
-	#[pallet::storage]
-	pub type PlayDepositAmount<T: Config> =
-		StorageValue<_, NativeBalanceOf<T>, ValueQuery, T::DefaultPlayDeposit>;
 
 	/// All the player with zero score but still onboarded in indiv_pallet_score.
 	#[pallet::storage]
@@ -694,7 +570,7 @@ pub mod pallet {
 	/// [`StmtAccountToAlias`] must not overlap.
 	#[pallet::storage]
 	pub type Players<T: Config> =
-		StorageMap<_, Blake2_128Concat, AccountOrPerson<T::AccountId>, Player<T::PlayDeposit>>;
+		StorageMap<_, Blake2_128Concat, AccountOrPerson<T::AccountId>, Player>;
 
 	/// The current game index.
 	#[pallet::storage]
@@ -768,19 +644,6 @@ pub mod pallet {
 	pub type GameSchedules<T: Config> =
 		StorageValue<_, BoundedVec<GameScheduleOf<T>, T::MaxGameSchedules>, ValueQuery>;
 
-	/// Number of invites available to distribute for an account.
-	#[pallet::storage]
-	pub type AvailableInvites<T: Config> =
-		StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
-
-	/// Pending invites for each inviter.
-	///
-	/// If the key `(inviter, ticket)` exists then the ticket is currently a pending invite, from
-	/// the inviter.
-	#[pallet::storage]
-	pub(crate) type PendingInvites<T: Config> =
-		StorageDoubleMap<_, Blake2_128Concat, T::AccountId, Blake2_128Concat, TicketOf<T>, ()>;
-
 	/// The account each lite person designated to play with, keyed by the lite person's alias in
 	/// [`indiv_pallet_score::Pallet::score_context`].
 	#[pallet::storage]
@@ -846,163 +709,203 @@ pub mod pallet {
 	pub type TenureClaims<T: Config> =
 		StorageMap<_, Blake2_128Concat, AccountOrPerson<T::AccountId>, u32>;
 
+	// A removed variant leaves its index unused.
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
 	pub enum Event<T: Config> {
 		/// A new game is starting.
+		#[codec(index = 0)]
 		NewGame { registration_ends: u32, game_date: u32, report_ends: u32 },
 		/// The game and its post-process has ended.
+		#[codec(index = 1)]
 		GameEnded { index: GameIdx },
 		/// The game phase durations were overridden by [`Config::ManagerOrigin`].
+		#[codec(index = 2)]
 		GamePhasesSet { phases: PhaseDurationValues },
 		/// A player signed up for the game.
+		#[codec(index = 3)]
 		SignedUp { who: AccountOrPerson<T::AccountId> },
 		/// A player submitted their report.
+		#[codec(index = 4)]
 		ReportSubmitted { who: AccountOrPerson<T::AccountId>, game_index: GameIdx },
 		/// A player offboarded from the game.
+		#[codec(index = 5)]
 		Offboarded { who: AccountOrPerson<T::AccountId> },
 		/// An archived player was kicked out.
+		#[codec(index = 6)]
 		KickedOut { player: AccountOrPerson<T::AccountId> },
-		/// Invites were granted to an account.
-		InvitesGranted { account: T::AccountId, count: u32 },
-		/// An invite ticket was set.
-		InviteTicketSet { inviter: T::AccountId },
-		/// An invite ticket was cancelled.
-		InviteTicketCancelled { inviter: T::AccountId },
 		/// A lite person invited the account `player` to play on their behalf, which is now a
 		/// player with an invited credibility.
+		#[codec(index = 10)]
 		LiteInvited { player: T::AccountId },
 		/// Games were scheduled.
+		#[codec(index = 11)]
 		GamesScheduled { count: u32 },
 		/// A scheduled game was removed.
+		#[codec(index = 12)]
 		ScheduledGameRemoved { game_play_time: u32 },
 		/// Statement store usage removed for the account.
+		#[codec(index = 13)]
 		StmtUsageRemoved { who: [u8; 32] },
-		/// All invites have been removed for the inviter.
-		AllInvitesRemoved { inviter: T::AccountId },
-		/// Some invites have been removed for the inviter, some are remaining.
-		SomeInvitesRemoved { inviter: T::AccountId },
-		/// The configured play deposit was updated.
-		PlayDepositSet { amount: NativeBalanceOf<T> },
 		/// An airdrop event was scheduled for the current game.
+		#[codec(index = 17)]
 		AirdropScheduled { game_index: GameIdx, airdrop_index: u8, event_id: AirdropEventId },
 		/// An airdrop event for the current game failed to schedule.
+		#[codec(index = 18)]
 		AirdropScheduleFailed { game_index: GameIdx, airdrop_index: u8, error: DispatchError },
 		/// Game `game_index` was cancelled for `reason`.
+		#[codec(index = 19)]
 		GameCancelled { game_index: GameIdx, reason: CancelReason },
 		/// A scheduled game failed to start. Its schedule was removed.
+		#[codec(index = 20)]
 		GameScheduleDropped { game_play_time: u32, error: DispatchError },
 		/// The [`TenureThresholds`] were set.
+		#[codec(index = 21)]
 		TenureThresholdsSet { thresholds: TenureThresholdsOf<T> },
 		/// `player` claimed `credits` tenure credits for the game `game_index`.
 		///
 		/// Each credit emits `NftClaimCreditAwarded` from [`Config::NftClaimCredits`] when it is
 		/// awarded.
+		#[codec(index = 22)]
 		TenureCreditsClaimed {
 			player: AccountOrPerson<T::AccountId>,
 			game_index: GameIdx,
 			credits: u32,
 		},
 		/// A player unregistered from the game.
+		#[codec(index = 23)]
 		Unregistered { who: AccountOrPerson<T::AccountId> },
 	}
 
+	// A removed variant leaves its index unused.
 	#[pallet::error]
 	pub enum Error<T> {
 		/// Game ongoing.
+		#[codec(index = 0)]
 		GameOngoing,
 		/// No registration phase ongoing.
+		#[codec(index = 1)]
 		NoRegistration,
 		/// The setup is outdated.
+		#[codec(index = 2)]
 		OutdatedGameSetup,
 		/// Invalid setup.
+		#[codec(index = 3)]
 		InvalidGameSetup,
 		/// Invalid report.
+		#[codec(index = 4)]
 		InvalidReport,
 		/// No game ongoing.
+		#[codec(index = 5)]
 		NoGame,
 		/// The game does not accept reports now. The game state must be `Reporting` and the
 		/// current time must be at or after `game_date` and before `report_ends`.
+		#[codec(index = 6)]
 		NoReporting,
 		/// Not registered.
+		#[codec(index = 7)]
 		NotRegistered,
 		/// Player already registered.
+		#[codec(index = 8)]
 		AlreadyRegistered,
 		/// Report already sent.
+		#[codec(index = 9)]
 		ReportAlreadySent,
 		/// Operation is not valid yet.
+		#[codec(index = 10)]
 		Early,
 		/// The operation expect a player account.
+		#[codec(index = 11)]
 		NotKickablePlayer,
 		/// No archived player found.
+		#[codec(index = 12)]
 		NoArchivedPlayer,
-		/// No ticket found.
-		NoTicket,
-		/// No invite available.
-		NoInvites,
-		/// Invite is already set.
-		AlreadyInvited,
 		/// Not an account based player, expected an account based player.
+		#[codec(index = 16)]
 		NotAccountPlayer,
-		/// The player can't use an invite if already playing.
+		/// The player can't use a lite invite if already playing.
+		#[codec(index = 17)]
 		UseInviteButAlreadyPlaying,
 		/// The lite person already invited another account, and invites only one account ever.
+		#[codec(index = 18)]
 		AnotherAccountInvited,
 		/// The number of existing schedules and new schedules exceeds the configured limit.
+		#[codec(index = 19)]
 		TooManyGameSchedules,
 		/// The game that was supposed to be removed was not found in scheduled games.
+		#[codec(index = 20)]
 		NoSuchGameScheduled,
 		/// The statement account signature is invalid.
+		#[codec(index = 21)]
 		InvalidStatementAccountSignature,
 		/// The statement account is already in used by another player.
+		#[codec(index = 22)]
 		StatementAccountAlreadyInUse,
 		/// Internal error invalid state.
+		#[codec(index = 23)]
 		InternalErrorInvalidState,
 		/// The operation cannot be performed in the current game state.
+		#[codec(index = 24)]
 		InvalidGameState,
 		/// No player found.
+		#[codec(index = 25)]
 		NoPlayer,
 		/// The player cannot offboard while registered for a game.
+		#[codec(index = 26)]
 		CannotOffboardWhileRegisteredForGame,
 		/// Invalid state
+		#[codec(index = 27)]
 		InvalidState,
-		/// `set_play_deposit`: the supplied amount must be non-zero.
-		InvalidPlayDeposit,
+		#[codec(index = 29)]
 		InvalidAirdropVrfVariantForAccount,
+		#[codec(index = 30)]
 		InvalidAirdropVrfVariantForRecognition,
 		/// The number of supplied airdrop VRF entries does not match the number of scheduled
 		/// airdrop events.
+		#[codec(index = 31)]
 		InvalidAirdropVrfCount,
 		/// `claim_airdrop`: the claimant is not recognized in pallet-score, or their most recent
 		/// attended game does not match the `game_index` of the airdrop.
+		#[codec(index = 32)]
 		NotEligibleForAirdrop,
 		/// `report`: fewer NFT claim credits can be recorded right now than the report may award.
 		/// Submit it again once later blocks have committed the buffered credits.
+		#[codec(index = 33)]
 		CreditCapacityExhausted,
 		/// `set_game_phases`: `shuffle` or `player_process` is shorter than
 		/// [`Config::MinStepPhaseDuration`], so the offchain worker could not complete that
 		/// phase in any game.
+		#[codec(index = 34)]
 		PhaseTooShort,
 		/// The tenure thresholds are not in strictly ascending order.
+		#[codec(index = 35)]
 		UnsortedTenureThresholds,
 		/// The game's tenure claim window has not opened yet.
+		#[codec(index = 36)]
 		TenureClaimNotOpen,
 		/// The game's tenure claim window has closed, or the game takes no tenure claims.
+		#[codec(index = 37)]
 		TenureClaimClosed,
 		/// The caller's tenure reaches none of the [`TenureThresholds`], so a tenure claim earns
 		/// nothing.
+		#[codec(index = 38)]
 		NoTenureCredit,
 		/// The caller claimed tenure credits for the game already.
+		#[codec(index = 39)]
 		TenureCreditsAlreadyClaimed,
 		/// The player unregistered from the current game. They can neither sign up again nor
 		/// offboard until the game ends.
+		#[codec(index = 40)]
 		UnregisteredFromGame,
+		/// `sign_up_with_account`: the account is new or archived.
+		#[codec(index = 41)]
+		NotActivePlayer,
 	}
 
-	/// A reason for this pallet placing a hold on funds.
+	/// A reason for a hold on funds that this pallet placed.
 	#[pallet::composite_enum]
 	pub enum HoldReason {
-		/// Native balance held as the signup deposit for account-based players.
+		/// The play deposit of storage version 2, which [`migration::v3`] releases.
 		PlayDeposit,
 	}
 
@@ -1104,13 +1007,9 @@ pub mod pallet {
 			// unsubmittable.
 			let max_airdrops: u32 = MAX_GAME_AIRDROPS.into();
 			let sign_up_worst_case = <T as Config>::WeightInfo::sign_up_with_alias(max_airdrops)
-				.max(<T as Config>::WeightInfo::sign_up_with_account_new(max_airdrops))
+				.max(<T as Config>::WeightInfo::sign_up_with_account_not_recognized(max_airdrops))
 				.max(<T as Config>::WeightInfo::sign_up_with_account_recognized(max_airdrops))
-				.max(<T as Config>::WeightInfo::sign_up_with_account_lite_invite(max_airdrops))
-				.max(
-					<T as Config>::WeightInfo::sign_up_with_invite(max_airdrops)
-						.saturating_add(<T as Config>::WeightInfo::as_invited_tx_ext(max_airdrops)),
-				);
+				.max(<T as Config>::WeightInfo::sign_up_with_account_lite_invite(max_airdrops));
 			OcwWeightBudget::from_normal_max::<T>().assert_fits("sign_up", sign_up_worst_case);
 
 			// If the worst case of a tenure claim is above the per-extrinsic limit, no block can
@@ -1139,74 +1038,21 @@ pub mod pallet {
 
 	#[pallet::call]
 	impl<T: Config> Pallet<T> {
-		/// Sign up for the game using an account and an invite.
+		/// Sign up an active account-based player for the game.
 		///
-		/// This is for new players or archived players, other players should use
-		/// [`Pallet::sign_up_with_account`] for free.
+		/// A new or archived account signs up with [`Pallet::sign_up_with_account_lite_invite`].
 		///
-		/// A game must be ongoing and in its registration phase.
-		///
-		/// `airdrops` optionally enters the player into the airdrop draws scheduled for this
-		/// game. Pass `None` to skip it; otherwise it holds exactly one VRF per scheduled
-		/// airdrop event (`airdrops_scheduled` in the [`Game`] storage), in airdrop-index order.
-		/// Each entry is bound to its own event id (see [`Pallet::airdrop_event_id`]), seeds the
-		/// player's draw slot for that event and proves their identity path: the alias variant if
-		/// the player is recognized (pallet-score `recognition` is `Recognized` or
-		/// `ExternallyRecognized`), otherwise the account variant. The sign-up fails entirely if
-		/// any event does not accept its registration or the number of supplied VRFs does not
-		/// match `airdrops_scheduled`. See the documentation of [`AirdropVrfs`] for more details.
-		///
-		/// The origin must be a signed by an account and use the `GameAsInvited` extension.
-		#[pallet::call_index(0)]
-		#[pallet::weight(<T as Config>::WeightInfo::sign_up_with_invite(
-			airdrops.as_ref().map_or(0, AirdropVrfs::count) as u32
-		))]
-		pub fn sign_up_with_invite(
-			origin: OriginFor<T>,
-			identifier_key: CommunicationIdentifier,
-			airdrops: Option<AirdropVrfs<AirdropProofOf<T>>>,
-		) -> DispatchResultWithPostInfo {
-			let who = match origin.clone().into_caller().try_into() {
-				Ok(Origin::Invited(account)) => account,
-				_ => return Err(DispatchError::BadOrigin.into()),
-			};
-
-			Self::sign_up_inner(SignUpArgs::Account {
-				who,
-				identifier_key,
-				new_invited: true,
-				airdrops,
-			})?;
-
-			Ok(Pays::No.into())
-		}
-
-		/// Sign up for the game using an account.
-		///
-		/// If the player is new or archived, then a deposit will be taken from the signer.
-		/// Otherwise the call is free.
-		///
-		/// A game must be ongoing and in its registration phase.
-		///
-		/// `airdrops` optionally enters the player into the airdrop draws scheduled for this
-		/// game. Pass `None` to skip it; otherwise it holds exactly one VRF per scheduled
-		/// airdrop event (`airdrops_scheduled` in the [`Game`] storage), in airdrop-index order.
-		/// Each entry is bound to its own event id (see [`Pallet::airdrop_event_id`]), seeds the
-		/// player's draw slot for that event and proves their identity path: the alias variant if
-		/// the player is recognized (pallet-score `recognition` is `Recognized` or
-		/// `ExternallyRecognized`), otherwise the account variant. The sign-up fails entirely if
-		/// any event does not accept its registration or the number of supplied VRFs does not
-		/// match `airdrops_scheduled`. See the documentation of [`AirdropVrfs`] for more details.
+		/// `airdrops` enters the player into the airdrop draws of the game, see [`AirdropVrfs`].
 		///
 		/// The origin must be signed by an account, or, be signed by an account and use
 		/// `ScoreAsParticipant` extension.
 		#[pallet::call_index(1)]
 		#[pallet::weight(match airdrops {
 			Some(AirdropVrfs::Account(vrfs)) =>
-				<T as Config>::WeightInfo::sign_up_with_account_new(vrfs.len() as u32),
+				<T as Config>::WeightInfo::sign_up_with_account_not_recognized(vrfs.len() as u32),
 			Some(AirdropVrfs::Alias { proofs, .. }) =>
 				<T as Config>::WeightInfo::sign_up_with_account_recognized(proofs.len() as u32),
-			None => <T as Config>::WeightInfo::sign_up_with_account_new(0)
+			None => <T as Config>::WeightInfo::sign_up_with_account_not_recognized(0)
 				.max(<T as Config>::WeightInfo::sign_up_with_account_recognized(0)),
 		})]
 		pub fn sign_up_with_account(
@@ -1219,21 +1065,14 @@ pub mod pallet {
 			Self::sign_up_inner(SignUpArgs::Account {
 				who,
 				identifier_key,
-				new_invited: false,
+				sign_up: AccountSignUp::ActivePlayer,
 				airdrops,
 			})?;
 
 			Ok(Pays::No.into())
 		}
 
-		/// Sign up for the game.
-		///
-		/// If a player is already recognized by another DIM, they can sign using their alias and
-		/// don't need any deposit or invite to prove their initial credibility.
-		/// On top of this their score is never going below personhood threshold and the player will
-		/// never get archived.
-		///
-		/// A game must be ongoing and in its registration phase.
+		/// Sign up for the game with the alias of a person recognized by another DIM.
 		///
 		/// The origin must be a personal alias.
 		///
@@ -1244,15 +1083,7 @@ pub mod pallet {
 		///   message is the `blake2_256` hash of `"pop:game:stmt_account_for_alias:"` concatenated
 		///   to the alias. The base of the message is in `proof_of_ownership_msg_base`. The
 		///   statement account signs [`Pallet::account_signing_payload`] of the hash.
-		/// - `airdrops`: optionally enters the player into the airdrop draws scheduled for this
-		///   game. Pass `None` to skip it; otherwise it holds exactly one VRF per scheduled airdrop
-		///   event (`airdrops_scheduled` in the `Game` storage), in airdrop-index order. Each entry
-		///   is bound to its own event id (see `Pallet::airdrop_event_id`) and seeds the player's
-		///   draw slot for that event; the alias variant must be used for alias-based players given
-		///   they are recognized in pallet-score participant information. The sign-up fails
-		///   entirely if any event does not accept its registration or the number of supplied VRFs
-		///   does not match `airdrops_scheduled`. See the documentation of `AirdropVrfs` for more
-		///   details.
+		/// - `airdrops`: the entries into the airdrop draws of the game, see [`AirdropVrfs`].
 		#[pallet::call_index(2)]
 		#[pallet::weight(<T as Config>::WeightInfo::sign_up_with_alias(
 			airdrops.as_ref().map_or(0, AirdropVrfs::count) as u32
@@ -1277,35 +1108,16 @@ pub mod pallet {
 			Ok(Pays::No.into())
 		}
 
-		/// Sign up for the game using an account and a lite invite, the invitation of a lite
-		/// person.
-		///
-		/// Lite personhood is credible enough to play, so a lite person can invite an account of
-		/// their own. It is registered as an account-based player with an invited credibility.
-		///
-		/// A game must be ongoing and in its registration phase.
-		///
-		/// `airdrops` optionally enters the player into the airdrop draws scheduled for this
-		/// game. Pass `None` to skip it; otherwise it holds exactly one VRF per scheduled
-		/// airdrop event (`airdrops_scheduled` in the [`Game`] storage), in airdrop-index order.
-		/// Each entry is bound to its own event id (see [`Pallet::airdrop_event_id`]), seeds the
-		/// player's draw slot for that event and proves their identity path: the alias variant if
-		/// the player is recognized (pallet-score `recognition` is `Recognized` or
-		/// `ExternallyRecognized`), otherwise the account variant. The sign-up fails entirely if
-		/// any event does not accept its registration or the number of supplied VRFs does not
-		/// match `airdrops_scheduled`. See the documentation of [`AirdropVrfs`] for more details.
+		/// Sign up a new or archived account for the game with a lite invite.
 		///
 		/// The origin must be a lite alias in [`indiv_pallet_score::Pallet::score_context`], see
-		/// [`Config::EnsureLiteAlias`]. The lite person names the account playing on their behalf
-		/// with `account`, so the playing account is not the lite person's own account and stays
-		/// unlinkable from it.
+		/// [`Config::EnsureLiteAlias`]. `account` specifies the account that plays on behalf of the
+		/// lite person. It stays unlinkable from the lite person's own account.
 		///
 		/// A lite person invites one account, ever: the first account they sign up this way is the
 		/// only one they can play with, even after it stopped playing.
 		///
-		/// This must be used by lite-people on their first signup or after they have been
-		/// archived. Further signups while the player is active must use
-		/// [`Pallet::sign_up_with_account`] instead.
+		/// `airdrops` enters the player into the airdrop draws of the game, see [`AirdropVrfs`].
 		#[pallet::call_index(21)]
 		#[pallet::weight(<T as Config>::WeightInfo::sign_up_with_account_lite_invite(
 			airdrops.as_ref().map_or(0, AirdropVrfs::count) as u32
@@ -1328,7 +1140,7 @@ pub mod pallet {
 			Self::sign_up_inner(SignUpArgs::Account {
 				who: account.clone(),
 				identifier_key,
-				new_invited: true,
+				sign_up: AccountSignUp::LiteInvite,
 				airdrops,
 			})?;
 
@@ -1585,24 +1397,12 @@ pub mod pallet {
 			match player.as_ref().map(|player| player.registration) {
 				Some(PlayerRegistration::Registered) =>
 					return Err(Error::<T>::CannotOffboardWhileRegisteredForGame.into()),
-				// The player keeps their airdrop entries. Their deposit stays in play until the
-				// game ends, as for a registered player.
 				Some(PlayerRegistration::Unregistered) =>
 					return Err(Error::<T>::UnregisteredFromGame.into()),
 				Some(PlayerRegistration::NotRegistered) | None => (),
 			}
 
 			ensure!(archived.is_some() || player.is_some(), Error::<T>::NoPlayer);
-
-			if let Some(player) = player {
-				if let PlayerCredibility::Deposit(play_deposit) = player.credibility {
-					if let AccountOrPerson::Account(account) = &who {
-						play_deposit.drop(account)?;
-					} else {
-						defensive!("person player should not have deposit");
-					}
-				}
-			}
 
 			let stmt_account = match &who {
 				AccountOrPerson::Person(alias) => AliasToStmtAccount::<T>::take(alias)
@@ -1668,113 +1468,6 @@ pub mod pallet {
 			Self::deposit_event(Event::<T>::KickedOut { player });
 
 			Ok(Pays::No.into())
-		}
-
-		/// Grant some invites to an account so they can distribute them.
-		///
-		/// The origin must be `InviteIssuer`.
-		///
-		/// - `account`: The account to grant invites to.
-		/// - `count`: The number of invites to grant.
-		#[pallet::call_index(6)]
-		#[pallet::weight(<T as Config>::WeightInfo::grant_invites())]
-		pub fn grant_invites(
-			origin: OriginFor<T>,
-			account: T::AccountId,
-			count: u32,
-		) -> DispatchResult {
-			T::InviteIssuer::ensure_origin(origin)?;
-
-			let mut available = AvailableInvites::<T>::get(&account);
-
-			available = available.saturating_add(count);
-
-			AvailableInvites::<T>::insert(&account, available);
-
-			Self::deposit_event(Event::<T>::InvitesGranted { account, count });
-
-			Ok(())
-		}
-
-		/// Clear all invites given to an account.
-		///
-		/// The origin must be `InviteIssuer`.
-		///
-		/// - `account`: The account to remove all invites from.
-		/// - `limit`: The maximum number of pending invites to remove.
-		#[pallet::call_index(7)]
-		#[pallet::weight(<T as Config>::WeightInfo::remove_available_and_pending_invites(*limit))]
-		pub fn remove_available_and_pending_invites(
-			origin: OriginFor<T>,
-			account: T::AccountId,
-			limit: u32,
-		) -> DispatchResult {
-			T::InviteIssuer::ensure_origin(origin)?;
-
-			AvailableInvites::<T>::remove(&account);
-			let res = PendingInvites::<T>::clear_prefix(&account, limit, None);
-			if res.maybe_cursor.is_some() {
-				Self::deposit_event(Event::SomeInvitesRemoved { inviter: account });
-			} else {
-				Self::deposit_event(Event::AllInvitesRemoved { inviter: account });
-			}
-
-			Ok(())
-		}
-
-		/// Invite an account.
-		///
-		/// The origin must be signed by an account and have some invites left. The call is free on
-		/// success.
-		///
-		/// - `ticket`: The invite ticket to set.
-		#[pallet::call_index(8)]
-		#[pallet::weight(<T as Config>::WeightInfo::set_invite_ticket())]
-		pub fn set_invite_ticket(
-			origin: OriginFor<T>,
-			ticket: TicketOf<T>,
-		) -> DispatchResultWithPostInfo {
-			let inviter = ensure_signed(origin)?;
-
-			let mut available = AvailableInvites::<T>::get(&inviter);
-			available = available.checked_sub(1).ok_or(Error::<T>::NoInvites)?;
-
-			ensure!(
-				!PendingInvites::<T>::contains_key(&inviter, &ticket),
-				Error::<T>::AlreadyInvited
-			);
-
-			PendingInvites::<T>::insert(&inviter, &ticket, ());
-			if available > 0 {
-				AvailableInvites::<T>::insert(&inviter, available);
-			} else {
-				AvailableInvites::<T>::remove(&inviter);
-			}
-
-			Self::deposit_event(Event::<T>::InviteTicketSet { inviter });
-
-			Ok(Pays::No.into())
-		}
-
-		/// Cancel an invite.
-		///
-		/// The origin must be signed by the account that owns the ticket to cancel.
-		///
-		/// - `ticket`: The invite ticket to cancel.
-		#[pallet::call_index(9)]
-		#[pallet::weight(<T as Config>::WeightInfo::cancel_invite_ticket())]
-		pub fn cancel_invite_ticket(origin: OriginFor<T>, ticket: TicketOf<T>) -> DispatchResult {
-			let inviter = ensure_signed(origin)?;
-
-			PendingInvites::<T>::take(&inviter, &ticket).ok_or(Error::<T>::NoTicket)?;
-
-			let mut available = AvailableInvites::<T>::get(&inviter);
-			available = available.saturating_add(1);
-			AvailableInvites::<T>::insert(&inviter, available);
-
-			Self::deposit_event(Event::<T>::InviteTicketCancelled { inviter });
-
-			Ok(())
 		}
 
 		/// Schedules new games according to provided schedules.
@@ -1873,20 +1566,6 @@ pub mod pallet {
 
 			Self::deposit_event(Event::<T>::ScheduledGameRemoved { game_play_time });
 
-			Ok(())
-		}
-
-		/// Update the configured play deposit amount for future account signups.
-		#[pallet::call_index(16)]
-		#[pallet::weight(<T as Config>::WeightInfo::set_play_deposit())]
-		pub fn set_play_deposit(
-			origin: OriginFor<T>,
-			amount: NativeBalanceOf<T>,
-		) -> DispatchResult {
-			<T as Config>::ManagerOrigin::ensure_origin_or_root(origin)?;
-			ensure!(!amount.is_zero(), Error::<T>::InvalidPlayDeposit);
-			PlayDepositAmount::<T>::put(amount);
-			Self::deposit_event(Event::<T>::PlayDepositSet { amount });
 			Ok(())
 		}
 
@@ -2269,7 +1948,7 @@ pub mod pallet {
 			let who =
 				indiv_pallet_score::Pallet::<T>::ensure_signed_or_participant_or_person(origin)?;
 
-			let mut game = Self::require_open_game().map_err(Error::<T>::from)?;
+			let mut game = Self::require_open_game()?;
 			let GameState::Registration { next_player_index } = &mut game.state else {
 				return Err(Error::<T>::NoRegistration.into());
 			};
@@ -2297,84 +1976,6 @@ pub mod pallet {
 		}
 	}
 
-	/// Reasons a game is not open for player registration.
-	///
-	/// [`Pallet::require_open_game`] returns this. The caller maps it to its own error type.
-	pub(crate) enum RegistrationClosedReason {
-		/// No game exists.
-		NoGame,
-		/// The game's registration window has ended.
-		RegistrationEnded,
-		/// The game is not in its registration phase.
-		NotInRegistration,
-	}
-
-	impl<T: Config> From<RegistrationClosedReason> for Error<T> {
-		fn from(reason: RegistrationClosedReason) -> Self {
-			match reason {
-				RegistrationClosedReason::NoGame => Self::NoGame,
-				RegistrationClosedReason::RegistrationEnded |
-				RegistrationClosedReason::NotInRegistration => Self::NoRegistration,
-			}
-		}
-	}
-
-	/// Reasons a sign-up's airdrop VRF entries do not match the scheduled events.
-	///
-	/// [`Pallet::check_airdrop_shape`] returns this. The caller maps it to its own error type.
-	pub(crate) enum AirdropShapeError {
-		/// The number of supplied VRFs does not match the number of scheduled airdrop events.
-		CountMismatch,
-		/// The VRF variant (alias vs account) does not match the player's recognition state.
-		RecognitionMismatch,
-		/// The account VRF variant was used by a person-identified player.
-		AccountVariantForPerson,
-	}
-
-	impl<T: Config> From<AirdropShapeError> for Error<T> {
-		fn from(error: AirdropShapeError) -> Self {
-			match error {
-				AirdropShapeError::CountMismatch => Self::InvalidAirdropVrfCount,
-				AirdropShapeError::RecognitionMismatch =>
-					Self::InvalidAirdropVrfVariantForRecognition,
-				AirdropShapeError::AccountVariantForPerson =>
-					Self::InvalidAirdropVrfVariantForAccount,
-			}
-		}
-	}
-
-	/// How a player is signing up, used to gate invite-specific eligibility.
-	pub(crate) enum SignUpKind {
-		/// Signing up with an invite; the player must be brand new.
-		WithInvite,
-		/// A direct sign-up (with an account or alias).
-		Direct,
-	}
-
-	/// Reasons `who` cannot (re-)sign up for the current game.
-	///
-	/// [`Pallet::check_sign_up_eligibility`] returns this. The caller maps it to its own error
-	/// type.
-	pub(crate) enum SignUpEligibilityError {
-		/// An invite was used but the player is already playing.
-		AlreadyPlayingWithInvite,
-		/// The player is already registered for the current game.
-		AlreadyRegistered,
-		/// The player unregistered from the current game.
-		Unregistered,
-	}
-
-	impl<T: Config> From<SignUpEligibilityError> for Error<T> {
-		fn from(error: SignUpEligibilityError) -> Self {
-			match error {
-				SignUpEligibilityError::AlreadyPlayingWithInvite =>
-					Self::UseInviteButAlreadyPlaying,
-				SignUpEligibilityError::AlreadyRegistered => Self::AlreadyRegistered,
-				SignUpEligibilityError::Unregistered => Self::UnregisteredFromGame,
-			}
-		}
-	}
-
 	impl<T: Config> Pallet<T> {
 		/// Returns the bytes an account signs for `msg`: the game's signing context followed by
 		/// `msg`.
@@ -2382,70 +1983,43 @@ pub mod pallet {
 			[&Self::signing_context()[..], msg].concat()
 		}
 
-		/// Check the count and the variant of the airdrop VRF entries against the player's
-		/// `recognized` state.
-		///
-		/// The caller computes `recognized` itself: dispatch after onboarding, the extension
-		/// before it. Registration for the events is a separate step.
-		pub(crate) fn check_airdrop_shape(
-			airdrops: &AirdropVrfs<AirdropProofOf<T>>,
-			who: &AccountOrPerson<T::AccountId>,
-			recognized: bool,
-			airdrops_scheduled: u8,
-		) -> Result<(), AirdropShapeError> {
-			ensure!(
-				airdrops.count() == usize::from(airdrops_scheduled),
-				AirdropShapeError::CountMismatch
-			);
-			match airdrops {
-				AirdropVrfs::Alias { .. } =>
-					ensure!(recognized, AirdropShapeError::RecognitionMismatch),
-				AirdropVrfs::Account(_) => {
-					ensure!(!recognized, AirdropShapeError::RecognitionMismatch);
-					ensure!(
-						matches!(who, AccountOrPerson::Account(_)),
-						AirdropShapeError::AccountVariantForPerson
-					);
-				},
-			}
-			Ok(())
-		}
-
-		/// Check that `who` may (re-)sign up for the current game with a sign-up of `kind`.
+		/// Check that `who` may sign up for the current game, as `account_sign_up` requires when
+		/// `who` is an account.
 		///
 		/// Returns the player record when `who` already plays, so the caller does not read it
 		/// again.
-		pub(crate) fn check_sign_up_eligibility(
+		fn check_sign_up_eligibility(
 			who: &AccountOrPerson<T::AccountId>,
-			kind: SignUpKind,
-		) -> Result<Option<Player<T::PlayDeposit>>, SignUpEligibilityError> {
+			account_sign_up: Option<AccountSignUp>,
+		) -> Result<Option<Player>, Error<T>> {
 			let maybe_player = Players::<T>::get(who);
-			// A player using an invite must not already be playing.
-			ensure!(
-				!matches!(kind, SignUpKind::WithInvite) || maybe_player.is_none(),
-				SignUpEligibilityError::AlreadyPlayingWithInvite
-			);
+			match account_sign_up {
+				Some(AccountSignUp::LiteInvite) =>
+					ensure!(maybe_player.is_none(), Error::<T>::UseInviteButAlreadyPlaying),
+				// Only a lite invite or an alias makes a new or archived player an active player.
+				Some(AccountSignUp::ActivePlayer) =>
+					ensure!(maybe_player.is_some(), Error::<T>::NotActivePlayer),
+				None => (),
+			}
 			match maybe_player.as_ref().map(|player| player.registration) {
 				// The player must not be registered for the current game yet.
-				Some(PlayerRegistration::Registered) =>
-					Err(SignUpEligibilityError::AlreadyRegistered),
+				Some(PlayerRegistration::Registered) => Err(Error::<T>::AlreadyRegistered),
 				// A player unregisters from a game once and for all.
-				Some(PlayerRegistration::Unregistered) => Err(SignUpEligibilityError::Unregistered),
+				Some(PlayerRegistration::Unregistered) => Err(Error::<T>::UnregisteredFromGame),
 				Some(PlayerRegistration::NotRegistered) | None => Ok(maybe_player),
 			}
 		}
 
 		/// Return the current game, if it is open for registration.
-		pub(crate) fn require_open_game() -> Result<GameInfo<T::AccountId>, RegistrationClosedReason>
-		{
-			let game = Game::<T>::get().ok_or(RegistrationClosedReason::NoGame)?;
+		fn require_open_game() -> Result<GameInfo<T::AccountId>, Error<T>> {
+			let game = Game::<T>::get().ok_or(Error::<T>::NoGame)?;
 			ensure!(
 				T::UnixTime::now() < Duration::from_secs(game.registration_ends as u64),
-				RegistrationClosedReason::RegistrationEnded
+				Error::<T>::NoRegistration
 			);
 			ensure!(
 				matches!(game.state, GameState::Registration { .. }),
-				RegistrationClosedReason::NotInRegistration
+				Error::<T>::NoRegistration
 			);
 			Ok(game)
 		}
@@ -2878,18 +2452,16 @@ pub mod pallet {
 		}
 
 		/// **Warning**: Storage must be rollbacked on error.
-		fn sign_up_inner(
+		pub(crate) fn sign_up_inner(
 			args: SignUpArgs<T::AccountId, T::AccountSignature, AirdropProofOf<T>>,
 		) -> DispatchResult {
-			// The `GameAsInvited` extension checks the preconditions below before it consumes an
-			// invite. See the module documentation on sign-up preconditions.
-			let mut game = Self::require_open_game().map_err(Error::<T>::from)?;
+			let mut game = Self::require_open_game()?;
 			let GameState::Registration { next_player_index } = &mut game.state else {
 				// `require_open_game` checked the state. This guards against a later change.
 				return Err(Error::<T>::NoRegistration.into());
 			};
 
-			let (who, new_invited, airdrops) = match args {
+			let (who, account_sign_up, airdrops) = match args {
 				SignUpArgs::Alias {
 					who,
 					identifier_key,
@@ -2934,9 +2506,9 @@ pub mod pallet {
 					}
 					CommunicationIdentifiers::<T>::insert(&statement_account, identifier_key);
 
-					(AccountOrPerson::Person(who), false, airdrops)
+					(AccountOrPerson::Person(who), None, airdrops)
 				},
-				SignUpArgs::Account { who, identifier_key, new_invited, airdrops } => {
+				SignUpArgs::Account { who, identifier_key, sign_up, airdrops } => {
 					// We prevent any overlap between statement accounts and player.
 					ensure!(
 						!StmtAccountToAlias::<T>::contains_key(&who),
@@ -2944,13 +2516,11 @@ pub mod pallet {
 					);
 					CommunicationIdentifiers::<T>::insert(&who, identifier_key);
 
-					(AccountOrPerson::Account(who.clone()), new_invited, airdrops)
+					(AccountOrPerson::Account(who.clone()), Some(sign_up), airdrops)
 				},
 			};
 
-			let kind = if new_invited { SignUpKind::WithInvite } else { SignUpKind::Direct };
-			let maybe_player =
-				Self::check_sign_up_eligibility(&who, kind).map_err(Error::<T>::from)?;
+			let maybe_player = Self::check_sign_up_eligibility(&who, account_sign_up)?;
 			let already_playing = maybe_player.is_some();
 
 			let maybe_archived = ArchivedPlayers::<T>::take(&who);
@@ -2967,21 +2537,16 @@ pub mod pallet {
 				}
 			}
 
-			// Play credibility
-			let (first_game, credibility) = if let Some(player) = maybe_player {
-				(player.first_game, player.credibility)
-			} else if new_invited {
-				(game.index, PlayerCredibility::Invited)
-			} else {
-				let credibility = match &who {
-					AccountOrPerson::Account(account) => PlayerCredibility::Deposit(
-						T::PlayDeposit::new(account, PlayDepositAmount::<T>::get())?,
-					),
-					AccountOrPerson::Person(_) => PlayerCredibility::Recognized,
-				};
-				let first_game =
-					maybe_archived.map(|player| player.first_game()).unwrap_or(game.index);
-				(first_game, credibility)
+			let (first_game, credibility) = match (maybe_player, &who) {
+				(Some(player), _) => (player.first_game, player.credibility),
+				// `check_sign_up_eligibility` lets an account that is not an active player sign up
+				// only with a lite invite.
+				(None, AccountOrPerson::Account(_)) => (game.index, PlayerCredibility::Invited),
+				(None, AccountOrPerson::Person(_)) => {
+					let first_game =
+						maybe_archived.map(|player| player.first_game()).unwrap_or(game.index);
+					(first_game, PlayerCredibility::Recognized)
+				},
 			};
 
 			Players::<T>::insert(
@@ -3021,9 +2586,6 @@ pub mod pallet {
 			Ok(())
 		}
 
-		// `validate_register_for_airdrop` dry-runs the per-event registration below. Keep the two
-		// in sync.
-		//
 		// Registers the player into every scheduled airdrop event, one entry per event in
 		// airdrop-index order, return error on the first failure.
 		fn register_for_airdrop(
@@ -3039,13 +2601,14 @@ pub mod pallet {
 			let recognized = indiv_pallet_score::Participants::<T>::get(who)
 				.defensive_proof("pallet-game: registering account must be a participant")
 				.is_some_and(|p| p.recognition.is_recognized());
-			Self::check_airdrop_shape(&airdrops, who, recognized, airdrops_scheduled)
-				.map_err(Error::<T>::from)?;
+			ensure!(
+				airdrops.count() == usize::from(airdrops_scheduled),
+				Error::<T>::InvalidAirdropVrfCount
+			);
 			match airdrops {
 				AirdropVrfs::Account(vrfs) => {
-					let AccountOrPerson::Account(acct) = &who else {
-						// `check_airdrop_shape` checked the variant. This guards against a later
-						// change.
+					ensure!(!recognized, Error::<T>::InvalidAirdropVrfVariantForRecognition);
+					let AccountOrPerson::Account(acct) = who else {
 						return Err(Error::<T>::InvalidAirdropVrfVariantForAccount.into());
 					};
 					for (airdrop_index, sig) in vrfs.into_iter().enumerate() {
@@ -3054,6 +2617,7 @@ pub mod pallet {
 					}
 				},
 				AirdropVrfs::Alias { proofs, ring_index, revision } => {
+					ensure!(recognized, Error::<T>::InvalidAirdropVrfVariantForRecognition);
 					let participant_origin = into_registration_entry(who.clone());
 					for (airdrop_index, proof) in proofs.into_iter().enumerate() {
 						let event_id = Self::airdrop_event_id(game_index, airdrop_index as u8);
@@ -3067,97 +2631,6 @@ pub mod pallet {
 					}
 				},
 			}
-			Ok(())
-		}
-
-		/// Validation-only counterpart of [`Self::register_for_airdrop`] for the `GameAsInvited`
-		/// extension: it dry-runs the per-event registration and rolls the storage back.
-		///
-		/// The invite path is the only caller, where the player is a new account. `recognized` is
-		/// `false` both here, where the participant is not onboarded yet, and in
-		/// [`Self::register_for_airdrop`], where a freshly onboarded account is `NotRecognized`.
-		pub(crate) fn validate_register_for_airdrop(
-			airdrops: &Option<AirdropVrfs<AirdropProofOf<T>>>,
-			who: &AccountOrPerson<T::AccountId>,
-			game_index: GameIdx,
-			airdrops_scheduled: u8,
-		) -> Result<(), CustomError> {
-			use CustomError::*;
-			use TransactionOutcome::*;
-
-			let Some(airdrops) = airdrops.as_ref() else {
-				return Ok(());
-			};
-
-			let recognized = indiv_pallet_score::Participants::<T>::get(who)
-				// When None, it will be onboarded as NotRecognized.
-				.is_some_and(|p| p.recognition.is_recognized());
-
-			Self::check_airdrop_shape(airdrops, who, recognized, airdrops_scheduled).map_err(
-				|e| match e {
-					AirdropShapeError::CountMismatch => InvalidAirdropVrfCount,
-					AirdropShapeError::RecognitionMismatch |
-					AirdropShapeError::AccountVariantForPerson => InvalidAirdropVrfVariant,
-				},
-			)?;
-
-			let res = match airdrops {
-				AirdropVrfs::Account(vrfs) => {
-					let AccountOrPerson::Account(acct) = who else {
-						return Err(InvalidAirdropVrfVariant);
-					};
-					with_transaction(|| {
-						Rollback(Ok(vrfs.iter().enumerate().try_for_each(
-							|(airdrop_index, sig)| {
-								let event_id =
-									Self::airdrop_event_id(game_index, airdrop_index as u8);
-								T::Airdrop::participate_with_account(
-									acct.clone(),
-									event_id,
-									sig.clone(),
-								)
-							},
-						)))
-					})
-				},
-				AirdropVrfs::Alias { proofs, ring_index, revision } => {
-					let participant_origin = into_registration_entry(who.clone());
-					with_transaction(|| {
-						Rollback(Ok(proofs.iter().enumerate().try_for_each(
-							|(airdrop_index, proof)| {
-								let event_id =
-									Self::airdrop_event_id(game_index, airdrop_index as u8);
-								T::Airdrop::participate_with_alias(
-									event_id,
-									participant_origin.clone(),
-									proof.clone(),
-									*ring_index,
-									*revision,
-								)
-							},
-						)))
-					})
-				},
-			};
-
-			res
-				// The transactional layer should succeed.
-				.map_err(|err: DispatchError| {
-					log::debug!(
-						target: LOG_TARGET,
-						"Airdrop registration failed at transactional layer: {err:?}",
-					);
-					UnexpectedInvalidity
-				})?
-				// If the inner call failed, it means the airdrop registration is invalid.
-				.map_err(|err| {
-					log::debug!(
-						target: LOG_TARGET,
-						"Airdrop registration failed for account {who:?}: {err:?}",
-					);
-					InvalidAirdropRegistration
-				})?;
-
 			Ok(())
 		}
 
@@ -3683,7 +3156,7 @@ pub mod pallet {
 		}
 
 		/// Determine the attendance status of a player given a partial vote state.
-		pub(crate) fn determine_attendance(player: &Player<T::PlayDeposit>) -> AttendanceStatus {
+		pub(crate) fn determine_attendance(player: &Player) -> AttendanceStatus {
 			if !player.is_registered() {
 				return AttendanceStatus::NotAttended;
 			}
@@ -3720,8 +3193,8 @@ pub mod pallet {
 		///
 		/// Side effects:
 		/// - May call into `indiv_pallet_score::Pallet::set_attendance`.
-		/// - Routes attendance NFT claim credits, settles the player's tenure claim, archives or
-		///   resets player state, and may drop a play deposit.
+		/// - Routes attendance NFT claim credits, settles the player's tenure claim, and archives
+		///   or resets player state.
 		/// - Updates `last_iteration` and returns the next item from `iterator`.
 		/// - Adds the number of NFT claim credits recorded for this player to `credits_awarded`, so
 		///   the caller can debit the block capacity it reserved.
@@ -3732,11 +3205,11 @@ pub mod pallet {
 			pending_attendance: &mut u32,
 			player_count: u32,
 			last_iteration: &mut Option<AccountOrPerson<T::AccountId>>,
-			next_player: (AccountOrPerson<T::AccountId>, Player<T::PlayDeposit>),
-			iterator: &mut impl Iterator<Item = (AccountOrPerson<T::AccountId>, Player<T::PlayDeposit>)>,
+			next_player: (AccountOrPerson<T::AccountId>, Player),
+			iterator: &mut impl Iterator<Item = (AccountOrPerson<T::AccountId>, Player)>,
 			award_time: u32,
 			credits_awarded: &mut u32,
-		) -> Option<(AccountOrPerson<T::AccountId>, Player<T::PlayDeposit>)> {
+		) -> Option<(AccountOrPerson<T::AccountId>, Player)> {
 			let (player_id, player) = next_player;
 
 			let EarlyAttendanceEnactment { attendance, disposition } =
@@ -3791,14 +3264,6 @@ pub mod pallet {
 			};
 
 			if let Some(archived_player) = archived_player {
-				if let PlayerCredibility::Deposit(deposit) = player.credibility {
-					if let AccountOrPerson::Account(account) = &player_id {
-						deposit.burn(account);
-					} else {
-						defensive!("person player should not have deposit");
-					}
-				}
-
 				let stmt_account = match &player_id {
 					AccountOrPerson::Person(alias) => AliasToStmtAccount::<T>::take(alias)
 						.defensive_proof(
@@ -3816,25 +3281,6 @@ pub mod pallet {
 				Players::<T>::remove(&player_id);
 				ArchivedPlayers::<T>::insert(&player_id, archived_player);
 			} else {
-				let credibility = match player.credibility {
-					PlayerCredibility::Deposit(deposit)
-						if indiv_pallet_score::Pallet::<T>::reached_personhood(&player_id) =>
-					{
-						match &player_id {
-							AccountOrPerson::Account(account) => {
-								let _ = deposit.drop(account).defensive_proof(
-									"indiv-pallet-game: deposit drop should not fail",
-								);
-							},
-							AccountOrPerson::Person(_) => {
-								defensive!("person player should not have deposit");
-							},
-						}
-						PlayerCredibility::Recognized
-					},
-					credibility => credibility,
-				};
-
 				PlayerStatementLimitManager::<T>::move_to_next(&player_id);
 				Players::<T>::insert(
 					&player_id,
@@ -3847,7 +3293,7 @@ pub mod pallet {
 						no_not_person: 0,
 						expected_max_vote_weight: 0,
 						vote_weight: 0,
-						credibility,
+						credibility: player.credibility,
 					},
 				);
 			}

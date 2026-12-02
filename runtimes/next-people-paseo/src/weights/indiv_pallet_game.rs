@@ -470,53 +470,9 @@ impl<T: frame_system::Config> indiv_pallet_game::WeightInfo for WeightInfo<T> {
 	/// Storage: `Game::CommunicationIdentifiers` (r:0 w:1)
 	/// Proof: `Game::CommunicationIdentifiers` (`max_values`: None, `max_size`: Some(113), added: 2588, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[0, 16]`.
-	fn sign_up_with_invite(n: u32, ) -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `565 + n * (183 ±0)`
-		//  Estimated: `4015 + n * (3308 ±0)`
-		// Minimum execution time: 52_878_000 picoseconds.
-		Weight::from_parts(63_259_289, 0)
-			.saturating_add(Weight::from_parts(0, 4015))
-			// Standard Error: 93_854
-			.saturating_add(Weight::from_parts(657_523_004, 0).saturating_mul(n.into()))
-			.saturating_add(T::DbWeight::get().reads(10))
-			.saturating_add(T::DbWeight::get().reads((2_u64).saturating_mul(n.into())))
-			.saturating_add(T::DbWeight::get().writes(7))
-			.saturating_add(T::DbWeight::get().writes((2_u64).saturating_mul(n.into())))
-			.saturating_add(Weight::from_parts(0, 3308).saturating_mul(n.into()))
-	}
-	/// Storage: `Game::Game` (r:1 w:1)
-	/// Proof: `Game::Game` (`max_values`: Some(1), `max_size`: Some(78), added: 573, mode: `MaxEncodedLen`)
-	/// Storage: `Timestamp::Now` (r:1 w:0)
-	/// Proof: `Timestamp::Now` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)
-	/// Storage: `Game::StmtAccountToAlias` (r:1 w:0)
-	/// Proof: `Game::StmtAccountToAlias` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
-	/// Storage: `Game::Players` (r:1 w:1)
-	/// Proof: `Game::Players` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
-	/// Storage: `Game::ArchivedPlayers` (r:1 w:0)
-	/// Proof: `Game::ArchivedPlayers` (`max_values`: None, `max_size`: Some(58), added: 2533, mode: `MaxEncodedLen`)
-	/// Storage: `Score::Participants` (r:1 w:1)
-	/// Proof: `Score::Participants` (`max_values`: None, `max_size`: Some(90), added: 2565, mode: `MaxEncodedLen`)
-	/// Storage: `System::Account` (r:1 w:1)
-	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
-	/// Storage: `Game::PlayDepositAmount` (r:1 w:0)
-	/// Proof: `Game::PlayDepositAmount` (`max_values`: Some(1), `max_size`: Some(16), added: 511, mode: `MaxEncodedLen`)
-	/// Storage: `Balances::Holds` (r:1 w:1)
-	/// Proof: `Balances::Holds` (`max_values`: None, `max_size`: Some(265), added: 2740, mode: `MaxEncodedLen`)
-	/// Storage: `Airdrop::Events` (r:16 w:16)
-	/// Proof: `Airdrop::Events` (`max_values`: None, `max_size`: Some(833), added: 3308, mode: `MaxEncodedLen`)
-	/// Storage: `Airdrop::Registrations` (r:16 w:16)
-	/// Proof: `Airdrop::Registrations` (`max_values`: None, `max_size`: Some(105), added: 2580, mode: `MaxEncodedLen`)
-	/// Storage: `Game::PlayerStatementLimits` (r:1 w:1)
-	/// Proof: `Game::PlayerStatementLimits` (`max_values`: Some(1), `max_size`: Some(17), added: 512, mode: `MaxEncodedLen`)
-	/// Storage: `Parameters::Parameters` (r:1 w:0)
-	/// Proof: `Parameters::Parameters` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
-	/// Storage: UNKNOWN KEY `0x3a73746174656d656e745f616c6c6f77616e63653adef12e42f3e487e9b14095` (r:1 w:1)
-	/// Proof: UNKNOWN KEY `0x3a73746174656d656e745f616c6c6f77616e63653adef12e42f3e487e9b14095` (r:1 w:1)
-	/// Storage: `Game::CommunicationIdentifiers` (r:0 w:1)
-	/// Proof: `Game::CommunicationIdentifiers` (`max_values`: None, `max_size`: Some(113), added: 2588, mode: `MaxEncodedLen`)
-	/// The range of component `n` is `[0, 16]`.
-	fn sign_up_with_account_new(n: u32, ) -> Weight {
+	fn sign_up_with_account_not_recognized(n: u32, ) -> Weight {
+		// Placeholder until the benchmark runs on the reference hardware. It is the weight of a
+		// sign-up that also onboards the account, which is an upper bound.
 		// Proof Size summary in bytes:
 		//  Measured:  `668 + n * (183 ±0)`
 		//  Estimated: `4118 + n * (3308 ±0)`
@@ -821,65 +777,6 @@ impl<T: frame_system::Config> indiv_pallet_game::WeightInfo for WeightInfo<T> {
 			.saturating_add(T::DbWeight::get().reads(9))
 			.saturating_add(T::DbWeight::get().writes(7))
 	}
-	/// Storage: `Game::AvailableInvites` (r:1 w:1)
-	/// Proof: `Game::AvailableInvites` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
-	fn grant_invites() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `109`
-		//  Estimated: `3517`
-		// Minimum execution time: 11_012_000 picoseconds.
-		Weight::from_parts(11_787_000, 0)
-			.saturating_add(Weight::from_parts(0, 3517))
-			.saturating_add(T::DbWeight::get().reads(1))
-			.saturating_add(T::DbWeight::get().writes(1))
-	}
-	/// Storage: `Game::PendingInvites` (r:10000 w:10000)
-	/// Proof: `Game::PendingInvites` (`max_values`: None, `max_size`: Some(96), added: 2571, mode: `MaxEncodedLen`)
-	/// Storage: `Game::AvailableInvites` (r:0 w:1)
-	/// Proof: `Game::AvailableInvites` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
-	/// The range of component `n` is `[1, 10000]`.
-	fn remove_available_and_pending_invites(n: u32, ) -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `763 + n * (52 ±0)`
-		//  Estimated: `990 + n * (2571 ±0)`
-		// Minimum execution time: 12_731_000 picoseconds.
-		Weight::from_parts(13_283_000, 0)
-			.saturating_add(Weight::from_parts(0, 990))
-			// Standard Error: 4_366
-			.saturating_add(Weight::from_parts(1_933_026, 0).saturating_mul(n.into()))
-			.saturating_add(T::DbWeight::get().reads((1_u64).saturating_mul(n.into())))
-			.saturating_add(T::DbWeight::get().writes(1))
-			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(n.into())))
-			.saturating_add(Weight::from_parts(0, 2571).saturating_mul(n.into()))
-	}
-	/// Storage: `Game::AvailableInvites` (r:1 w:1)
-	/// Proof: `Game::AvailableInvites` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
-	/// Storage: `Game::PendingInvites` (r:1 w:1)
-	/// Proof: `Game::PendingInvites` (`max_values`: None, `max_size`: Some(96), added: 2571, mode: `MaxEncodedLen`)
-	fn set_invite_ticket() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `187`
-		//  Estimated: `3561`
-		// Minimum execution time: 17_904_000 picoseconds.
-		Weight::from_parts(19_267_000, 0)
-			.saturating_add(Weight::from_parts(0, 3561))
-			.saturating_add(T::DbWeight::get().reads(2))
-			.saturating_add(T::DbWeight::get().writes(2))
-	}
-	/// Storage: `Game::PendingInvites` (r:1 w:1)
-	/// Proof: `Game::PendingInvites` (`max_values`: None, `max_size`: Some(96), added: 2571, mode: `MaxEncodedLen`)
-	/// Storage: `Game::AvailableInvites` (r:1 w:1)
-	/// Proof: `Game::AvailableInvites` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
-	fn cancel_invite_ticket() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `231`
-		//  Estimated: `3561`
-		// Minimum execution time: 16_974_000 picoseconds.
-		Weight::from_parts(18_121_000, 0)
-			.saturating_add(Weight::from_parts(0, 3561))
-			.saturating_add(T::DbWeight::get().reads(2))
-			.saturating_add(T::DbWeight::get().writes(2))
-	}
 	/// Storage: `Game::GameSchedules` (r:1 w:1)
 	/// Proof: `Game::GameSchedules` (`max_values`: Some(1), `max_size`: Some(121897), added: 122392, mode: `MaxEncodedLen`)
 	/// Storage: `Game::Game` (r:1 w:0)
@@ -912,52 +809,6 @@ impl<T: frame_system::Config> indiv_pallet_game::WeightInfo for WeightInfo<T> {
 			.saturating_add(Weight::from_parts(0, 123382))
 			.saturating_add(T::DbWeight::get().reads(1))
 			.saturating_add(T::DbWeight::get().writes(1))
-	}
-	/// Storage: `Game::PlayDepositAmount` (r:0 w:1)
-	/// Proof: `Game::PlayDepositAmount` (`max_values`: Some(1), `max_size`: Some(16), added: 511, mode: `MaxEncodedLen`)
-	fn set_play_deposit() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 5_628_000 picoseconds.
-		Weight::from_parts(6_129_000, 0)
-			.saturating_add(Weight::from_parts(0, 0))
-			.saturating_add(T::DbWeight::get().writes(1))
-	}
-	/// Storage: `Game::Players` (r:1 w:0)
-	/// Proof: `Game::Players` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
-	/// Storage: `Game::Game` (r:1 w:0)
-	/// Proof: `Game::Game` (`max_values`: Some(1), `max_size`: Some(78), added: 573, mode: `MaxEncodedLen`)
-	/// Storage: `Timestamp::Now` (r:1 w:0)
-	/// Proof: `Timestamp::Now` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)
-	/// Storage: `Game::StmtAccountToAlias` (r:1 w:0)
-	/// Proof: `Game::StmtAccountToAlias` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
-	/// Storage: `Game::ArchivedPlayers` (r:1 w:0)
-	/// Proof: `Game::ArchivedPlayers` (`max_values`: None, `max_size`: Some(58), added: 2533, mode: `MaxEncodedLen`)
-	/// Storage: `Score::Participants` (r:1 w:0)
-	/// Proof: `Score::Participants` (`max_values`: None, `max_size`: Some(90), added: 2565, mode: `MaxEncodedLen`)
-	/// Storage: `Game::PendingInvites` (r:1 w:1)
-	/// Proof: `Game::PendingInvites` (`max_values`: None, `max_size`: Some(96), added: 2571, mode: `MaxEncodedLen`)
-	/// Storage: `System::Account` (r:1 w:1)
-	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
-	/// Storage: `Airdrop::Events` (r:16 w:0)
-	/// Proof: `Airdrop::Events` (`max_values`: None, `max_size`: Some(833), added: 3308, mode: `MaxEncodedLen`)
-	/// Storage: `Airdrop::Registrations` (r:16 w:0)
-	/// Proof: `Airdrop::Registrations` (`max_values`: None, `max_size`: Some(105), added: 2580, mode: `MaxEncodedLen`)
-	/// The range of component `n` is `[0, 16]`.
-	fn as_invited_tx_ext(n: u32, ) -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `681 + n * (183 ±0)`
-		//  Estimated: `3593 + n * (3308 ±0)`
-		// Minimum execution time: 97_526_000 picoseconds.
-		Weight::from_parts(97_181_693, 0)
-			.saturating_add(Weight::from_parts(0, 3593))
-			// Standard Error: 187_228
-			.saturating_add(Weight::from_parts(658_957_196, 0).saturating_mul(n.into()))
-			.saturating_add(T::DbWeight::get().reads(8))
-			.saturating_add(T::DbWeight::get().reads((2_u64).saturating_mul(n.into())))
-			.saturating_add(T::DbWeight::get().writes(2))
-			.saturating_add(Weight::from_parts(0, 3308).saturating_mul(n.into()))
 	}
 	/// Storage: `Game::GameIndex` (r:1 w:0)
 	/// Proof: `Game::GameIndex` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
@@ -1152,5 +1003,21 @@ impl<T: frame_system::Config> indiv_pallet_game::WeightInfo for WeightInfo<T> {
 			.saturating_add(Weight::from_parts(0, 3545))
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(2))
+	}
+	/// Storage: `Game::Players` (r:1 w:1)
+	/// Storage: `Balances::Holds` (r:1 w:1)
+	/// Storage: `System::Account` (r:1 w:1)
+	fn migrate_v3_player_step() -> Weight {
+		// Placeholder until the benchmark runs on the reference hardware.
+		Weight::from_parts(80_000_000, 10_000)
+			.saturating_add(T::DbWeight::get().reads(3_u64))
+			.saturating_add(T::DbWeight::get().writes(3_u64))
+	}
+	/// Storage: UNKNOWN KEY (r:2 w:1)
+	fn migrate_v3_invite_step() -> Weight {
+		// Placeholder until the benchmark runs on the reference hardware.
+		Weight::from_parts(20_000_000, 4_000)
+			.saturating_add(T::DbWeight::get().reads(2_u64))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
 }

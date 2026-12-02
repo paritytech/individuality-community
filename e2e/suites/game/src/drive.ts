@@ -49,9 +49,6 @@ export const PHASES = {
   player_process: Number(process.env.GAME_PHASE_PLAYER_PROCESS ?? 5 * CLOCK_TICK),
 };
 
-/** The play deposit charged to a new player, in plancks. */
-export const PLAY_DEPOSIT = 10_000_000_000n;
-
 export type Phases = typeof PHASES;
 
 /** `PHASES` with the shuffle and the player process at the chain's floor, `MinStepPhaseDuration`. */
@@ -126,11 +123,6 @@ export async function setPhases(api: PeopleApi, sudo: Sudo, minimum: number, pha
     }
   }
   await sudo(api.tx.Game.set_game_phases({ phases }).decodedCall, "Game.set_game_phases");
-}
-
-/** Sets the deposit a new player pays at sign-up. */
-export async function setPlayDeposit(api: PeopleApi, sudo: Sudo): Promise<void> {
-  await sudo(api.tx.Game.set_play_deposit({ amount: PLAY_DEPOSIT }).decodedCall, "Game.set_play_deposit");
 }
 
 /**

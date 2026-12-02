@@ -19,7 +19,75 @@
 use super::*;
 
 #[test]
-fn invitation_player_flow() {
+fn account_participant_checks_in() {
+	new_test_ext().execute_with(|| {
+		let bob_pair = Sr25519Keyring::Bob.pair();
+		let bob = Sr25519Keyring::Bob.to_account_id();
+
+		reduce_game_phase_durations();
+		let now = (pallet_timestamp::Now::<Runtime>::get() / 1000) as u32;
+		let schedule = indiv_pallet_game::GameSchedule {
+			game_play_time: now + IN_BETWEEN_GAMES,
+			rounds: 1,
+			max_group_size: 2,
+			airdrops: Default::default(),
+			tenure_claim_window: 60,
+		};
+		Game::schedule_games(RuntimeOrigin::root(), vec![schedule.clone()]).unwrap();
+
+		bind_player_to_lite_person(&sr25519::Pair::from_seed(&[77u8; 32]), &bob_pair);
+
+		advance_block();
+		exec_lite_invite(&bob_pair, [10u8; 65]);
+
+		advance_until_time(GameTimes::<Runtime>::game_play_time(&schedule) - 60);
+		let claim = indiv_pallet_game::Call::<Runtime>::claim_tenure_credits {};
+		exec_signed_as_score_participant(&bob_pair, claim.into());
+
+		assert_eq!(
+			indiv_pallet_game::TenureClaims::<Runtime>::get(AccountOrPerson::Account(bob)),
+			Some(1),
+			"a player without tenure reaches only the zero threshold"
+		);
+	});
+}
+
+// An account participant has no fee allowance, so the call runs only as a one-time excess.
+#[test]
+fn account_participant_unregisters() {
+	new_test_ext().execute_with(|| {
+		let bob_pair = Sr25519Keyring::Bob.pair();
+		let bob = Sr25519Keyring::Bob.to_account_id();
+
+		reduce_game_phase_durations();
+		let now = (pallet_timestamp::Now::<Runtime>::get() / 1000) as u32;
+		let schedule = indiv_pallet_game::GameSchedule {
+			game_play_time: now + IN_BETWEEN_GAMES,
+			rounds: 1,
+			max_group_size: 2,
+			airdrops: Default::default(),
+			tenure_claim_window: 0,
+		};
+		Game::schedule_games(RuntimeOrigin::root(), vec![schedule]).unwrap();
+
+		bind_player_to_lite_person(&sr25519::Pair::from_seed(&[77u8; 32]), &bob_pair);
+
+		advance_block();
+		exec_lite_invite(&bob_pair, [10u8; 65]);
+
+		let unregister = indiv_pallet_game::Call::<Runtime>::unregister {};
+		exec_signed_as_score_participant(&bob_pair, unregister.into());
+
+		let player = indiv_pallet_game::Players::<Runtime>::get(AccountOrPerson::Account(bob))
+			.expect("an unregistered player stays a player");
+		assert_eq!(player.registration, indiv_pallet_game::PlayerRegistration::Unregistered);
+	});
+}
+
+// An account that a lite person invites is archived, redeems its credit while archived, signs up
+// again with a lite invite, becomes a person and is archived again. The account pays no fee.
+#[test]
+fn archived_account_player_flow() {
 	new_test_ext().execute_with(|| {
 		// Yields a personhood threshold of 3.
 		setup_people(5001);
@@ -36,8 +104,10 @@ fn invitation_player_flow() {
 		let bob_pair = Sr25519Keyring::Bob.pair();
 		let bob = Sr25519Keyring::Bob.to_account_id();
 
-		// ensure bob has no fund
-		assert_eq!(Balances::free_balance(Sr25519Keyring::Bob.to_account_id()), 0);
+		// ─────────────────────────────────────
+		// A lite person binds Bob to their alias in the score context
+		// ─────────────────────────────────────
+		bind_player_to_lite_person(&sr25519::Pair::from_seed(&[77u8; 32]), &bob_pair);
 
 		// ─────────────────────────────────────
 		// Recognize personhood for some person zoe #1
@@ -105,30 +175,13 @@ fn invitation_player_flow() {
 			.unwrap();
 
 		// ─────────────────────────────────────
-		// Grant invite to Alice, and Alice create an invite ticket for Bob
-		// ─────────────────────────────────────
-		Game::grant_invites(RuntimeOrigin::root(), Sr25519Keyring::Alice.to_account_id(), 1)
-			.unwrap();
-		let ticket_acc = sr25519::Pair::from_seed(&[98u8; 32]);
-		let ticket_acc_id = pair_to_account_id(&ticket_acc);
-		let set_invite =
-			indiv_pallet_game::Call::<Runtime>::set_invite_ticket { ticket: ticket_acc_id };
-		let alice_before = Balances::free_balance(Sr25519Keyring::Alice.to_account_id());
-		exec_signed(&Sr25519Keyring::Alice.pair(), set_invite.into());
-		assert_eq!(Balances::free_balance(Sr25519Keyring::Alice.to_account_id()), alice_before);
-
-		// ─────────────────────────────────────
-		// Bob sign-up for game #1 with the invite. No airdrop entry here — the prize is
-		// attached to game #7 (his last attended game in this segment) so the airdrop
-		// VRF is provided on that sign-up instead. Advance time so game #1's registration
-		// phase is open.
+		// Bob sign-up for game #1 with a lite invite. No airdrop entry here — Game #7 is the
+		// one carrying the airdrop prize, and the new `last_attended_game == Some(game_index)`
+		// rule means Bob must enter the draw on his last attended game in this segment. Advance
+		// blocks until game #1's registration phase is open.
 		// ─────────────────────────────────────
 		advance_until_time(GameTimes::<Runtime>::registration_start(&schedules[0]));
-		let signup = indiv_pallet_game::Call::<Runtime>::sign_up_with_invite {
-			identifier_key: [0u8; 65],
-			airdrops: None,
-		};
-		exec_signed_game_invited(&bob_pair, &ticket_acc, signup.into());
+		exec_lite_invite(&bob_pair, [0u8; 65]);
 
 		// ─────────────────────────────────────
 		// Bob plays and wins Game #0
@@ -149,24 +202,19 @@ fn invitation_player_flow() {
 		assert_eq!(Balances::free_balance(bob.clone()), 0);
 
 		// ─────────────────────────────────────
-		// Bob plays and wins Game #1
+		// Bob loses Game #1 (miss report); redeem credit while archived
 		// ─────────────────────────────────────
 		advance_until_time(GameTimes::<Runtime>::registration_start(&schedules[1]));
-		let signup = RuntimeCall::Game(indiv_pallet_game::Call::<Runtime>::sign_up_with_account {
+		// signup with person #1 to not have the game canceled.
+		let sign_up_with_alias = indiv_pallet_game::Call::<Runtime>::sign_up_with_alias {
 			identifier_key: [1u8; 65],
+			statement_account: zoe_stmt_acc.clone(),
+			sig: zoe_stmt_acc_proof_of_ownership.clone(),
 			airdrops: None,
-		});
-		exec_signed_as_score_participant(&bob_pair, signup);
+		};
+		exec_signed_as_alias_with_account(&zoe_score_alias_account, sign_up_with_alias.into());
 
-		advance_until_time(GameTimes::<Runtime>::game_play_time(&schedules[1]));
-		let full_report = vec![BoundedVec::new()].try_into().unwrap();
-		let report = RuntimeCall::Game(indiv_pallet_game::Call::<Runtime>::report { full_report });
-		exec_signed_as_score_participant(&bob_pair, report);
 		advance_until_time(GameTimes::<Runtime>::player_process_end(&schedules[1]));
-
-		// ─────────────────────────────────────
-		// Bob redeem credit
-		// ─────────────────────────────────────
 		let first_credit =
 			indiv_pallet_score::Participants::<Runtime>::get(AccountOrPerson::Account(bob.clone()))
 				.unwrap()
@@ -188,18 +236,30 @@ fn invitation_player_flow() {
 		);
 
 		// ─────────────────────────────────────
+		// Bob is archived, so he signs up for game #2 with a lite invite again
+		// ─────────────────────────────────────
+		assert!(indiv_pallet_game::ArchivedPlayers::<Runtime>::contains_key(
+			AccountOrPerson::Account(bob.clone())
+		));
+		exec_lite_invite(&bob_pair, [2u8; 65]);
+		assert_eq!(Balances::free_balance(bob.clone()), 0);
+
+		// ─────────────────────────────────────
 		// Bob wins games #3-6 to build score buffer for grace period
+		// Score after each: 1, 3, 6, 10
 		// (personhood threshold = 3, grace period = 4 for 5001 people,
 		//  so Bob needs score > 10 to survive 4 absences: 1+2+3+4 = 10)
 		// ─────────────────────────────────────
 		for game_i in 2..=5 {
-			advance_until_time(GameTimes::<Runtime>::registration_start(&schedules[game_i]));
-			let signup =
-				RuntimeCall::Game(indiv_pallet_game::Call::<Runtime>::sign_up_with_account {
-					identifier_key: [2u8; 65],
+			// (Game #3 is already signed-up.)
+			if game_i > 2 {
+				advance_until_time(GameTimes::<Runtime>::registration_start(&schedules[game_i]));
+				let signup = indiv_pallet_game::Call::<Runtime>::sign_up_with_account {
+					identifier_key: [3u8; 65],
 					airdrops: None,
-				});
-			exec_signed_as_score_participant(&bob_pair, signup);
+				};
+				exec_signed_as_score_participant(&bob_pair, signup.into());
+			}
 
 			advance_until_time(GameTimes::<Runtime>::game_play_time(&schedules[game_i]));
 			let full_report = vec![BoundedVec::new()].try_into().unwrap();
@@ -210,13 +270,14 @@ fn invitation_player_flow() {
 
 		// ─────────────────────────────────────
 		// Bob wins game #7 — the game carrying the airdrop prize. Drive the airdrop event
-		// into `Registering` before signing up so the Account VRF entry is accepted. After
-		// this game `last_attended_game` becomes `Some(7)`, matching the claim target below.
+		// into `Registering` before signing up so the Account VRF entry is accepted. Bob's
+		// score climbs to 15 and `last_attended_game` becomes `Some(7)`, matching the claim
+		// target below.
 		// ─────────────────────────────────────
 		advance_until_time(GameTimes::<Runtime>::registration_start(&schedules[6]));
 		drive_airdrop_to_registering(airdrop_event_id);
 		let signup = indiv_pallet_game::Call::<Runtime>::sign_up_with_account {
-			identifier_key: [9u8; 65],
+			identifier_key: [4u8; 65],
 			airdrops: Some(build_account_airdrop_vrfs(&bob_pair, &[airdrop_event_id])),
 		};
 		exec_signed_as_score_participant(&bob_pair, signup.into());
@@ -228,9 +289,13 @@ fn invitation_player_flow() {
 
 		// ─────────────────────────────────────
 		// Bob claims the airdrop scheduled on game #7 to a fresh beneficiary BEFORE
-		// calling `score::register` — his attended games lifted his score past the
-		// personhood threshold (`reached_personhood`) and `last_attended_game == Some(7)` so
-		// the claim is eligible. He signs as a Score participant so the call is feeless.
+		// calling `score::register`. He registered with the Account VRF when he was
+		// not yet recognized, and is now eligible to claim because his attended games
+		// lifted his score past the personhood threshold (`reached_personhood`). The
+		// airdrop is attached to Bob's most recently attended game, so `last_attended_game`
+		// matches the `game_index` of the claim — `score::register` is not required.
+		// He authenticates as a Score participant (so the call stays feeless even though
+		// Bob's free balance is zero).
 		// ─────────────────────────────────────
 		drive_airdrop_to_claiming(airdrop_event_id);
 		let beneficiary = pair_to_account_id(&sr25519::Pair::from_seed(&[200u8; 32]));
@@ -284,13 +349,13 @@ fn invitation_player_flow() {
 
 		// ─────────────────────────────────────
 		// Bob loses games #7-10 (grace period = 4 for 5001 people)
-		// Score after each: 20, 18, 15, 11 — suspended at absence 4
+		// Score after each: 14, 12, 9, 5 — suspended at absence 4, score > 0
 		// ─────────────────────────────────────
 		for game_i in 7..=10 {
 			advance_until_time(GameTimes::<Runtime>::registration_start(&schedules[game_i]));
 			// signup with zoe to not have the game canceled.
 			let sign_up_with_alias = indiv_pallet_game::Call::<Runtime>::sign_up_with_alias {
-				identifier_key: [3u8; 65],
+				identifier_key: [4u8; 65],
 				statement_account: zoe_stmt_acc.clone(),
 				sig: zoe_stmt_acc_proof_of_ownership.clone(),
 				airdrops: None,
@@ -305,11 +370,11 @@ fn invitation_player_flow() {
 
 		// ─────────────────────────────────────
 		// Bob wins game #11 to recover score above threshold
-		// Score: 11 + 1 = 12 >= threshold (3)
+		// Score: 5 + 1 = 6 >= threshold (3)
 		// ─────────────────────────────────────
 		advance_until_time(GameTimes::<Runtime>::registration_start(&schedules[11]));
 		let signup = RuntimeCall::Game(indiv_pallet_game::Call::<Runtime>::sign_up_with_account {
-			identifier_key: [4u8; 65],
+			identifier_key: [5u8; 65],
 			airdrops: None,
 		});
 		exec_signed_as_score_participant(&bob_pair, signup);
@@ -345,16 +410,28 @@ fn invitation_player_flow() {
 		};
 		exec_signed_as_alias_with_account_revised(&bob_mob_alias_acc, &s, vote_call.into());
 
-		// Schedule one attended game (with an airdrop prize so Bob can register via the
-		// Alias VRF) followed by 5 absence games to drive the final score arc.
 		// ─────────────────────────────────────
-		let extra_schedules = (13..=18)
+		// Bob earns no additional credit from games played as a recognized person; his
+		// remaining credit stays at 0 (the first cash-out was already redeemed above).
+		// ─────────────────────────────────────
+		assert_eq!(
+			indiv_pallet_score::Participants::<Runtime>::get(AccountOrPerson::Account(bob.clone()))
+				.unwrap()
+				.credit,
+			0
+		);
+
+		// Schedule one attended game (with an airdrop prize so Bob can register via the
+		// Alias VRF) followed by enough absence games to drive Bob's score back to 0.
+		// ─────────────────────────────────────
+		let now_extra = (pallet_timestamp::Now::<Runtime>::get() / 1000) as u32;
+		let extra_schedules = (1..=6)
 			.map(|i| indiv_pallet_game::GameSchedule {
-				game_play_time: now + i * in_between_games,
+				game_play_time: now_extra + i * in_between_games,
 				rounds: 1,
 				max_group_size: 3,
 				// The first extra game carries the alias-VRF airdrop prize.
-				airdrops: if i == 13 {
+				airdrops: if i == 1 {
 					game_airdrops(&[0], AIRDROP_MAX_WINNERS)
 				} else {
 					Default::default()
@@ -375,14 +452,14 @@ fn invitation_player_flow() {
 
 		// ─────────────────────────────────────
 		// Game #13: Bob is recognized after resume; he signs up with the Alias VRF and
-		// reports, pinning `last_attended_game` to `Some(13)` so he can claim the alias-VRF
-		// airdrop. Afterwards Bob loses games #14-18 to reach score 0.
+		// reports, pinning `last_attended_game` to `Some(13)`, which matches the claim target
+		// below. Afterwards Bob loses games #14-18 to reach score 0.
 		// ─────────────────────────────────────
 		let attended_sched = &extra_schedules[0];
 		advance_until_time(GameTimes::<Runtime>::registration_start(attended_sched));
 		drive_airdrop_to_registering(alias_airdrop_event_id);
 		let signup_bob = indiv_pallet_game::Call::<Runtime>::sign_up_with_account {
-			identifier_key: [6u8; 65],
+			identifier_key: [8u8; 65],
 			airdrops: Some(build_alias_airdrop_vrfs(
 				&s,
 				&[alias_airdrop_event_id],
@@ -417,7 +494,7 @@ fn invitation_player_flow() {
 			advance_until_time(GameTimes::<Runtime>::registration_start(sched));
 			// signup with person #1 to not have the game canceled.
 			let sign_up_with_alias = indiv_pallet_game::Call::<Runtime>::sign_up_with_alias {
-				identifier_key: [5u8; 65],
+				identifier_key: [7u8; 65],
 				statement_account: zoe_stmt_acc.clone(),
 				sig: zoe_stmt_acc_proof_of_ownership.clone(),
 				airdrops: None,
@@ -429,20 +506,6 @@ fn invitation_player_flow() {
 			);
 			advance_until_time(GameTimes::<Runtime>::player_process_end(sched));
 		}
-		assert!(indiv_pallet_game::ArchivedPlayers::<Runtime>::contains_key(
-			AccountOrPerson::Account(bob.clone())
-		));
-
-		// ─────────────────────────────────────
-		// Bob earns no additional credit from games played as a recognized person; his
-		// remaining credit stays at 0 (the first cash-out was already redeemed above).
-		// ─────────────────────────────────────
-		assert_eq!(
-			indiv_pallet_score::Participants::<Runtime>::get(AccountOrPerson::Account(bob.clone()))
-				.unwrap()
-				.credit,
-			0
-		);
 
 		// ─────────────────────────────────────
 		// Alice kickout bob
@@ -456,8 +519,8 @@ fn invitation_player_flow() {
 		exec_signed(&Sr25519Keyring::Alice.pair(), kickout.into());
 
 		// ─────────────────────────────────────
-		// Assert all bob's transaction were free
+		// Assert all bob's transactions were free
 		// ─────────────────────────────────────
-		assert_eq!(Balances::free_balance(bob.clone()), 0);
+		assert_eq!(Balances::free_balance(bob.clone()), 0, "all feeless");
 	});
 }

@@ -27,7 +27,6 @@ import {
   SPACING,
   scheduleGames,
   setPhases,
-  setPlayDeposit,
   signUp,
 } from "./drive.ts";
 import { RUN_ZOMBIENET_TESTS } from "./env.ts";
@@ -132,7 +131,6 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("game offchain worker drives the game stat
     expect(existing, "a game is already running; wait for it to finish or cancel it").toBe(undefined);
 
     await setPhases(chain.api, sudo, minStepPhaseDuration);
-    await setPlayDeposit(chain.api, sudo);
   }, 120 * SECOND);
 
   afterAll(async () => {
