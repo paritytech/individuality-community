@@ -16,9 +16,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Vendored from paritytech/polkadot-bulletin-chain (scripts/get_polkadot_binaries.sh), with one local
-# change: honour FORCE_SOURCE_BUILD=1 so a non-commit ref (a release tag) is BUILT from source rather
-# than downloaded — our `*-local` relay needs the `fast_runtime_binary` that prebuilt releases omit.
+# Vendored from paritytech/polkadot-bulletin-chain (scripts/get_polkadot_binaries.sh), with two local
+# changes: honour FORCE_SOURCE_BUILD=1 so a non-commit ref (a release tag) is BUILT from source rather
+# than downloaded (our `*-local` relay needs the `fast_runtime_binary` that prebuilt releases omit)
+# and fetch only the ref to build, at depth 1.
 # Driven by 00-install-binaries.sh, which feeds it the .github/env release tag as POLKADOT_NODE_VERSION.
 
 # Fetch or build polkadot-sdk-family binaries needed by tests / CI / local dev.
@@ -240,15 +241,20 @@ else
 	mkdir -p "$SRC_ROOT"
 	SRC_PATH="$SRC_ROOT/$SOURCE_DIR"
 	if [ ! -d "$SRC_PATH/.git" ]; then
-		log "  cloning $SOURCE_URL → $SRC_PATH"
-		git clone "$SOURCE_URL" "$SRC_PATH" >&2
+		log "  creating $SRC_PATH for $SOURCE_URL"
+		git init --quiet "$SRC_PATH" >&2
+		git -C "$SRC_PATH" remote add origin "$SOURCE_URL"
 	fi
 	(
 		cd "$SRC_PATH"
-		# Be permissive: only fetch if the ref isn't present locally yet.
+		# Fetch only the ref, at depth 1, and only if it isn't present locally yet.
 		if ! git cat-file -e "$REF^{commit}" 2>/dev/null; then
-			log "  fetching $REF"
-			git fetch --quiet origin
+			log "  fetching $REF (depth 1)"
+			if [[ "$REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+				git fetch --quiet --depth 1 origin "$REF"
+			else
+				git fetch --quiet --depth 1 origin tag "$REF"
+			fi
 		fi
 		git -c advice.detachedHead=false checkout --quiet "$REF"
 		# macOS: libclang.dylib often isn't found; nudge the linker.
