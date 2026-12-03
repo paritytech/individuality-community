@@ -3,10 +3,10 @@
 # storage on Asset Hub.
 # Every row it prints is a name users see on People Chain today and lose when the app
 # switches its reads to Asset Hub, ahead of the release that removes usernames from `Resources`
-# (`indiv_pallet_resources::migration::MigrateV0ToV1`). The rows size that impact and, if a
-# reconciliation is decided on, are its input.
+# (`indiv_pallet_resources::migration::v2::RecordConsumerAllowances`). The rows size that impact
+# and, if a reconciliation is decided on, are its input.
 #
-# One-off: delete this script once the release carrying `MigrateV0ToV1` is live.
+# One-off: delete this script once the release carrying `RecordConsumerAllowances` is live.
 #
 # Usage:
 #   RPC_PEOPLE=wss://... RPC_ASSET_HUB=wss://... scripts/check-username-sync.sh
@@ -103,7 +103,7 @@ def public_key(ss58):
     n = 0
     for ch in ss58:
         n = n * 58 + B58.index(ch)
-    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    raw = n.to_bytes(36, "big")
     return raw[-34:-2].hex()
 
 

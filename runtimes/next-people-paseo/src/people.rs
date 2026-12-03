@@ -1366,7 +1366,6 @@ impl indiv_pallet_resources::Config for Runtime {
 	type OnStmtStoreSlotCleared = ClearStmtStoreHolderUsage;
 	type LitePersonStatementLimit = LitePersonStatementLimit;
 	type PersonStatementLimit = PersonStatementLimit;
-	type ManagerOrigin = EnsureRoot<AccountId>;
 	type LongTermStoragePeriodDuration = LongTermStoragePeriodDuration;
 	type LongTermStorageGraceWindow = LongTermStorageGraceWindow;
 	type LongTermStorageClaimsPerPeriod = LongTermStorageClaimsPerPeriod;

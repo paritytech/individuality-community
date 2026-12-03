@@ -593,7 +593,6 @@ impl Config for Test {
 	type OnStmtStoreSlotCleared = RecordClearedSlots;
 	type LitePersonStatementLimit = LitePersonStatementLimit;
 	type PersonStatementLimit = PersonStatementLimit;
-	type ManagerOrigin = EnsureRoot<Self::AccountId>;
 	type LongTermStoragePeriodDuration = LongTermStoragePeriodDuration;
 	type LongTermStorageGraceWindow = LongTermStorageGraceWindow;
 	type LongTermStorageClaimsPerPeriod = LongTermStorageClaimsPerPeriod;

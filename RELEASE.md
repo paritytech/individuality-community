@@ -55,9 +55,9 @@ There are no release candidates; nightlies fill that role.
 ## Next release checks
 
 The release that removes usernames from the `Resources` pallet on People Chain (carrying
-`indiv_pallet_resources::migration::MigrateV0ToV1`) deletes the People Chain copy of every username.
-The `DotnsGateway` pallet on Asset Hub is the remaining source. Before cutting the release, confirm
-with the app and attester teams that:
+`indiv_pallet_resources::migration::v2::RecordConsumerAllowances`) deletes the People Chain copy of
+every username. The `DotnsGateway` pallet on Asset Hub is the remaining source. Before cutting the
+release, confirm with the app and attester teams that:
 
 1. The app reads usernames from Asset Hub only. Until then the People Chain copy is still shown to
    users.

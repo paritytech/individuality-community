@@ -316,7 +316,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_version: 3_006_000,
 	impl_version: 0,
 	apis: RUNTIME_API_VERSIONS,
-	transaction_version: 7,
+	transaction_version: 8,
 	system_version: 1,
 };
 

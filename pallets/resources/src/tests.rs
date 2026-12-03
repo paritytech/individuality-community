@@ -333,6 +333,19 @@ fn update_identifier_key_success() {
 }
 
 #[test]
+fn events_keep_their_indices_around_the_unused_ones() {
+	let account = id_to_account(1);
+	let touched = Event::<Test>::PersonAuthorizationTouched { account: account.clone() };
+	let updated = Event::<Test>::IdentifierKeyUpdated { account: account.clone() };
+	let allowance_set =
+		Event::<Test>::StmtStoreAllowanceSet { alias: id_to_alias(1), period: 0, seq: 0, account };
+
+	assert_eq!(touched.encode()[0], 4);
+	assert_eq!(updated.encode()[0], 6);
+	assert_eq!(allowance_set.encode()[0], 8);
+}
+
+#[test]
 fn update_identifier_key_fails_not_registered() {
 	new_test_ext().execute_with(|| {
 		let non_registered_account = id_to_account(99);
