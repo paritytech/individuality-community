@@ -16,12 +16,28 @@
 
 //! Tests for the runtime's bootstrap migrations.
 
-use crate::{migrations::ChunkPageHashesInitialization, Runtime, System};
-use frame_support::traits::OnRuntimeUpgrade;
+use crate::{
+	migrations::ChunkPageHashesInitialization,
+	paseo_constants::UNITS,
+	people::{PlayDepositReason, V2PlayDeposit},
+	AccountId, Balance, Balances, Game, Runtime, System,
+};
+use frame_support::{
+	migrations::SteppedMigration,
+	traits::{
+		fungible::{InspectHold, Mutate},
+		Consideration, GetStorageVersion, OnRuntimeUpgrade, StorageVersion,
+	},
+	weights::WeightMeter,
+};
 use indiv_pallet_chunks_manager::{ChunkPageHashes, Event as ChunksManagerEvent};
+use indiv_pallet_game::{
+	migration::v3::{v2, MigrateV2ToV3},
+	PlayerCredibility, PlayerRegistration, Players,
+};
 use indiv_support::{
 	crypto::BandersnatchSuite, genesis::ring_verifier_r2e9_r2e10_builder_params_hashes,
-	traits::RingExponent,
+	identity::AccountOrPerson, traits::RingExponent,
 };
 use sp_io::TestExternalities;
 use sp_runtime::BuildStorage;
@@ -203,4 +219,70 @@ fn migrations_tuple_initializes_bootstrap_state() {
 		assert!(ChunkPageHashes::<Runtime>::contains_key(RingExponent::R2e9, 0));
 		assert!(ChunkPageHashes::<Runtime>::contains_key(RingExponent::R2e10, 0));
 	});
+}
+
+type GameMigrationV3 = MigrateV2ToV3<Runtime, V2PlayDeposit, Balance>;
+
+/// A play deposit of storage version 2 is a hold on the native balance of the player. The
+/// migration of the game to storage version 3 returns it to the free balance.
+#[test]
+fn game_migration_v3_releases_the_play_deposit_hold() {
+	new_empty_ext().execute_with(|| {
+		let account = AccountId::from([1u8; 32]);
+		let player = AccountOrPerson::Account(account.clone());
+		let funds = 10 * UNITS;
+		let deposit_amount = 2 * UNITS;
+		Balances::mint_into(&account, funds).expect("the mint succeeds");
+		let deposit =
+			V2PlayDeposit::new(&account, deposit_amount).expect("the account has the funds");
+		assert_eq!(Balances::balance_on_hold(&PlayDepositReason::get(), &account), deposit_amount);
+		assert_eq!(Balances::free_balance(&account), funds - deposit_amount);
+
+		StorageVersion::new(2).put::<Game>();
+		v2::Players::<Runtime, V2PlayDeposit>::insert(
+			&player,
+			v2::Player {
+				first_game: 3,
+				registration: PlayerRegistration::NotRegistered,
+				sent_report: false,
+				early_attendance_enactment: None,
+				yes_person: 0,
+				no_not_person: 0,
+				expected_max_vote_weight: 0,
+				vote_weight: 0,
+				credibility: v2::PlayerCredibility::Deposit(deposit),
+			},
+		);
+		// The game of storage version 3 does not decode a player with a deposit.
+		assert!(Players::<Runtime>::get(&player).is_none());
+
+		let mut cursor = None;
+		loop {
+			cursor = GameMigrationV3::step(cursor, &mut WeightMeter::new())
+				.expect("an unlimited meter fits every step");
+			if cursor.is_none() {
+				break;
+			}
+		}
+
+		assert_eq!(Balances::balance_on_hold(&PlayDepositReason::get(), &account), 0);
+		assert_eq!(Balances::free_balance(&account), funds);
+		let migrated = Players::<Runtime>::get(&player).expect("the migrated player decodes");
+		assert!(matches!(migrated.credibility, PlayerCredibility::Invited));
+		assert_eq!(migrated.first_game, 3);
+		assert_eq!(Game::on_chain_storage_version(), StorageVersion::new(3));
+	});
+}
+
+// The benchmarks replace the multi-block migrations of the runtime with mocked ones.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn game_migration_v3_is_a_multi_block_migration_of_the_runtime() {
+	use codec::Encode;
+	use frame_support::migrations::SteppedMigrations;
+
+	type Migrations = <Runtime as pallet_migrations::Config>::Migrations;
+
+	let ids = (0..Migrations::len()).filter_map(Migrations::nth_id).collect::<Vec<_>>();
+	assert!(ids.contains(&GameMigrationV3::id().encode()));
 }

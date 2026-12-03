@@ -30,7 +30,7 @@ fn build_infallible_unpaid_ext(who: &sr25519::Pair, call: RuntimeCall) -> Unchec
 	let nonce = frame_system::Pallet::<Runtime>::account_nonce(&who_account);
 
 	// Set the AsCoinage extension to InfallibleUnpaidSigned.
-	tx_ext.0 .0 .8 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(
+	tx_ext.0 .0 .7 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(
 		indiv_pallet_coinage::extension::AsCoinageInfo::InfallibleUnpaidSigned { nonce },
 	));
 

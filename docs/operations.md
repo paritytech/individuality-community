@@ -3,7 +3,7 @@
 How to operate the Individuality system once it's deployed and configured.
 
 Every privileged call in the Individuality pallets is gated by a manager origin
-that the pallet defines itself (`ManagerOrigin`, `InviteIssuer`,
+that the pallet defines itself (`ManagerOrigin`, `InvitationsOrigin`,
 `AttestationAllowanceManager`, and others). These origins can be the same
 account or several different ones — it is up to the runtime.
 
@@ -23,9 +23,7 @@ signatures, parameters, and behavior, read the pallet docs (see [Reference](#ref
 
 **Game** (`pallets/game`)
 - `schedule_games` — schedule one or more future games
-- `set_play_deposit` — set the signup deposit for account-based players
 - `kill_current_game` — emergency stop the running game
-- `grant_invites` / `remove_available_and_pending_invites` — manage invites
 
 **Airdrop** (`pallets/airdrop`)
 - `enable_asset` / `disable_asset` — make an asset available for airdrops
@@ -72,9 +70,8 @@ signatures, parameters, and behavior, read the pallet docs (see [Reference](#ref
 These are sensible starting points, not the only valid flows.
 
 ### Run a game
-1. `set_play_deposit` to configure the signup deposit (optional).
-2. `schedule_games` with your schedule.
-3. Players sign up and the game runs automatically.
+1. `schedule_games` with your schedule.
+2. Players sign up and the game runs automatically.
 
 ## Run an airdrop
 1. `enable_asset` for the prize asset (once per asset).
