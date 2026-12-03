@@ -859,6 +859,42 @@ fn archived_player_can_sign_up_again() {
 	});
 }
 
+// An account that signs up and misses a game stays a player while it has score left. An absence
+// costs the length of the absence streak.
+#[test]
+fn lite_invited_player_archival_flow() {
+	new_test_ext().execute_with(|| {
+		let alice = AccountOrPerson::Account(ALICE);
+		let score = || indiv_pallet_score::Participants::<Test>::get(&alice).unwrap().score;
+		let is_active = || {
+			Players::<Test>::contains_key(&alice) && !ArchivedPlayers::<Test>::contains_key(&alice)
+		};
+
+		// ALICE attends two games in a row.
+		run_game_scenario(solo_player_schedule(10), slice::from_ref(&alice), |_| {
+			Some(vec![BoundedVec::default()].try_into().unwrap())
+		});
+		assert_eq!(score(), 1);
+		assert!(is_active());
+		run_game_scenario(solo_player_schedule(20), slice::from_ref(&alice), |_| {
+			Some(vec![BoundedVec::default()].try_into().unwrap())
+		});
+		assert_eq!(score(), 3);
+		assert!(is_active());
+
+		// ALICE signs up and does not report. She has score left, so she stays a player.
+		run_game_scenario(solo_player_schedule(60), slice::from_ref(&alice), |_| None);
+		assert_eq!(score(), 2);
+		assert!(is_active());
+
+		// The second absence in a row costs her remaining score, so the game archives her.
+		run_game_scenario(solo_player_schedule(90), slice::from_ref(&alice), |_| None);
+		assert_eq!(score(), 0);
+		assert!(!Players::<Test>::contains_key(&alice));
+		assert!(ArchivedPlayers::<Test>::contains_key(&alice));
+	});
+}
+
 #[test]
 fn cannot_offboard_during_game() {
 	new_test_ext().execute_with(|| {
