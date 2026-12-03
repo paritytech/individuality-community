@@ -303,10 +303,12 @@ pub(crate) enum AccountSignUp {
 /// The credibility of a player.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Debug, DecodeWithMemTracking)]
 pub enum PlayerCredibility {
-	/// The player signed up with an invitation.
+	/// An account that a lite person invites. An account that signed up with an invite ticket in
+	/// storage version 2, or whose play deposit the migration to version 3 releases, also has it.
 	#[codec(index = 0)]
 	Invited,
-	/// Is recognized or **has been** recognized.
+	/// A person that another DIM recognizes and that signs up with their alias. An account
+	/// that reached personhood with a play deposit in storage version 2 also has it.
 	#[codec(index = 1)]
 	Recognized,
 }

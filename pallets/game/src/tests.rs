@@ -7136,7 +7136,7 @@ mod sign_up_with_account_lite_invite {
 				|| {
 					assert_ok!(Game::report(
 						RuntimeOrigin::signed(PRODUCT_KEY),
-						vec![BoundedVec::new()].try_into().unwrap(),
+						vec![BoundedVec::new()].try_into().unwrap()
 					));
 				},
 			);
@@ -7282,6 +7282,32 @@ mod sign_up_with_account_lite_invite {
 			let error = lite_invite(PRODUCT_KEY).expect_err("the account is already a player");
 			assert_eq!(error.error, Error::<Test>::UseInviteButAlreadyPlaying.into());
 			assert_eq!(error.post_info.pays_fee, Pays::Yes);
+		});
+	}
+
+	/// An account that attended a game stays an active player. A lite invite for the next game is
+	/// rejected, even though the account has not signed up for that game yet.
+	#[test]
+	fn lite_invite_of_an_active_player_fails_in_the_next_game() {
+		new_test_ext().execute_with(|| {
+			run_game_scenario_with_phase(
+				game_schedule(10),
+				|| {
+					assert_ok!(lite_invite(PRODUCT_KEY));
+				},
+				|| {
+					assert_ok!(Game::report(
+						RuntimeOrigin::signed(PRODUCT_KEY),
+						vec![BoundedVec::new()].try_into().unwrap()
+					));
+				},
+			);
+
+			start_game(25);
+			let player_info = Players::<Test>::get(AccountOrPerson::Account(PRODUCT_KEY))
+				.expect("the account is an active player");
+			assert_eq!(player_info.registration, PlayerRegistration::NotRegistered);
+			assert_noop!(lite_invite(PRODUCT_KEY), Error::<Test>::UseInviteButAlreadyPlaying);
 		});
 	}
 

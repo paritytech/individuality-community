@@ -139,7 +139,7 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("a credit earned in a game mints an NFT on
         `game ${gameIndex} to enter Registration (start_game)`,
         ONE_GAME_TIMEOUT,
       );
-      await signUp(people.api, submit);
+      await signUp(people.api, submit, sudo, addressOf(alice));
 
       // Alice is an account, not a person. The claim records her credits. The attendance
       // backfill pays them after the game, once she attends.

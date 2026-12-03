@@ -14,8 +14,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { Binary } from "polkadot-api";
+import { AccountId, Binary, Enum, type SS58String } from "polkadot-api";
 
+import { blake2b } from "@noble/hashes/blake2";
 import type { PeopleApi, Submit, Sudo, Untyped } from "./chain.ts";
 
 /**
@@ -108,6 +109,33 @@ export const FIRST_OFFSET = LEAD_TIME + FIRST_GAME_MARGIN;
 /** Any 65 bytes. The game only stores this identifier for the players to find each other. */
 const IDENTIFIER_KEY = Binary.toHex(new Uint8Array(65).fill(0x42));
 
+const blake2_256 = (input: Uint8Array) => blake2b(input, { dkLen: 32 });
+
+/**
+ * The alias of the lite person that invites `account` in `signUp`. Each account has its own lite
+ * person, whose alias is the bytes of the account.
+ */
+const liteAlias = (account: SS58String) => Binary.toHex(AccountId().enc(account));
+
+/**
+ * The context of the score pallet, as `indiv_pallet_score::Pallet::score_context` builds it.
+ *
+ * The preimage is `"product/peopl." ++ network_suffix ++ "/"` and the expanded suffix of index 0:
+ * the index as a little-endian `u32`, then the first 28 bytes of `blake2_256("product-account-index")`.
+ */
+async function scoreContext(api: PeopleApi): Promise<string> {
+  const networkSuffix: Uint8Array = await api.query.NetworkSuffix.NetworkSuffix.getValue();
+  const suffix = new Uint8Array(32);
+  suffix.set(blake2_256(Binary.fromText("product-account-index")).slice(0, 28), 4);
+  const preimage = [
+    ...Binary.fromText("product/peopl."),
+    ...networkSuffix,
+    ...Binary.fromText("/"),
+    ...suffix,
+  ];
+  return Binary.toHex(blake2_256(Uint8Array.from(preimage)));
+}
+
 /**
  * Sets the phase durations.
  */
@@ -160,11 +188,36 @@ export async function scheduleGames(
   );
 }
 
-/** Signs the sudo account up for the game that is currently in its registration phase. */
-export async function signUp(api: PeopleApi, submit: Submit): Promise<void> {
-  await submit(
-    api.tx.Game.sign_up_with_account({ identifier_key: IDENTIFIER_KEY, airdrops: undefined }),
-    "Game.sign_up_with_account",
+/**
+ * Signs `account` up for the game that is currently in its registration phase. `submit` signs as `account`.
+ *
+ * An active player signs up with `sign_up_with_account`. A new or archived account needs a lite invite,
+ * which root dispatches with a lite alias origin in the score context.
+ */
+export async function signUp(api: PeopleApi, submit: Submit, sudo: Sudo, account: SS58String): Promise<void> {
+  if ((await api.query.Game.Players.getValue(Enum("Account", account))) !== undefined) {
+    await submit(
+      api.tx.Game.sign_up_with_account({ identifier_key: IDENTIFIER_KEY, airdrops: undefined }),
+      "Game.sign_up_with_account",
+    );
+    return;
+  }
+  const origin = Enum("LiteAlias", {
+    revision: 0,
+    ring: 0,
+    ca: { alias: liteAlias(account), context: await scoreContext(api) },
+  });
+  const liteInvite = api.tx.Game.sign_up_with_account_lite_invite({
+    account,
+    identifier_key: IDENTIFIER_KEY,
+    airdrops: undefined,
+  });
+  await sudo(
+    api.tx.Utility.dispatch_as_fallible({
+      as_origin: Enum("PeopleLite", origin),
+      call: liteInvite.decodedCall,
+    }).decodedCall,
+    "Game.sign_up_with_account_lite_invite",
   );
 }
 

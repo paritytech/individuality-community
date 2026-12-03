@@ -2984,9 +2984,9 @@ fn full_cycle_onboard_attend_cash_out_redeem_credit() {
 	});
 }
 
-// The invitation integration test (onboard for free via game invite, then cash_out and
-// redeem_credit for free via ScoreAsParticipant) lives in the runtime integration tests:
-// runtimes/next-people-paseo/src/integration_tests/score_game_invitation_flow.rs
+// The lite invite integration tests (onboard for free via lite invite, then cash_out and
+// redeem_credit for free via ScoreAsParticipant) live in the runtime integration tests:
+// runtimes/next-people-paseo/src/integration_tests/score_game_account_flow.rs
 
 // =====================================================================
 // set_personhood_threshold_schedule
