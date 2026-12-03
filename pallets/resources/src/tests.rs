@@ -18,16 +18,18 @@
 
 use super::{pallet::*, *};
 use crate::{
-	migration::MigrateV0ToV1,
+	migration::v2::{self, v1 as v1_storage, RecordConsumerAllowances},
 	mock::*,
-	types::{ConsumerInfo, Credibility, NotificationReference},
+	types::{Credibility, NotificationReference},
 	Error,
 };
 use codec::Encode;
 use frame_support::{
 	assert_noop, assert_ok,
-	dispatch::GetDispatchInfo,
+	dispatch::{GetDispatchInfo, Pays},
+	migrations::{SteppedMigration, SteppedMigrationError},
 	traits::{Authorize, GetStorageVersion, Hooks, StorageVersion},
+	weights::{Weight, WeightMeter},
 };
 use frame_system::RawOrigin as SystemOrigin;
 use indiv_support::{
@@ -40,7 +42,7 @@ use sp_runtime::{
 	transaction_validity::{InvalidTransaction, TransactionSource},
 	AccountId32,
 };
-use sp_statement_store::{get_allowance, StatementAllowance};
+use sp_statement_store::{get_allowance, increase_allowance_by, StatementAllowance};
 
 // --- Test Helpers ---
 
@@ -559,6 +561,434 @@ fn statement_allowance_lifecycle() {
 	});
 }
 
+/// Registers account 1 as a lite person holding `other` from another grant.
+fn register_lite_person_with_other_grant(other: &StatementAllowance) -> AccountId32 {
+	let lite_account = id_to_account(1);
+	increase_allowance_by(&lite_account, other.clone());
+	set_time_sec(100);
+	assert_ok!(Resources::register_lite_person(lite_person_origin(1), comm_id(b"key1")));
+	lite_account
+}
+
+/// Promotes the lite person `account` to a person with id 10.
+fn promote_to_person(account: &AccountId32) {
+	let proof = mock_lite_proof(account.clone());
+	assert_ok!(Resources::register_person(person_origin_for(10, 0, 0), account.clone(), proof));
+}
+
+/// Lets the person authorisation of `account` expire and demotes it.
+fn demote_expired_person(account: &AccountId32) {
+	let auth_duration: u32 = <Test as Config>::PersonAuthDuration::get();
+	advance_time_sec(auth_duration as u64 + 1);
+	assert_ok!(Resources::demote_auth_expired(SystemOrigin::Authorized.into(), account.clone()));
+}
+
+/// Touches the person authorisation of the person with id 10.
+fn touch_person() {
+	let min_interval: u32 = <Test as Config>::MinPersonAuthUpdateInterval::get();
+	advance_time_sec(min_interval as u64 + 1);
+	assert_ok!(Resources::touch_person_authorization(person_origin_for(10, 0, 0)));
+}
+
+const OTHER_GRANT: StatementAllowance = StatementAllowance { max_count: 7, max_size: 70 };
+
+#[test]
+fn credibility_changes_replace_the_granted_allowance_after_limit_changes() {
+	new_test_ext().execute_with(|| {
+		let account = register_lite_person_with_other_grant(&OTHER_GRANT);
+		promote_to_person(&account);
+		assert_eq!(
+			get_allowance(&account),
+			OTHER_GRANT.saturating_add(PersonStatementLimit::get())
+		);
+
+		// Demotion revokes the granted person allowance, not the raised limit.
+		let raised_person = StatementAllowance { max_count: 500, max_size: 160 * 1024 };
+		PersonStatementLimit::set(&raised_person);
+		demote_expired_person(&account);
+		assert_eq!(
+			get_allowance(&account),
+			OTHER_GRANT.saturating_add(LitePersonStatementLimit::get())
+		);
+
+		// Touch revokes the granted lite allowance, not the lowered limit.
+		LitePersonStatementLimit::set(&StatementAllowance { max_count: 1, max_size: 1 });
+		touch_person();
+		assert_eq!(get_allowance(&account), OTHER_GRANT.saturating_add(raised_person.clone()));
+		assert_eq!(
+			Consumers::<Test>::get(&account).map(|info| info.allowance),
+			Some(raised_person.into())
+		);
+	});
+}
+
+#[test]
+fn promotion_keeps_another_grant_with_one_empty_dimension() {
+	new_test_ext().execute_with(|| {
+		let size_only = StatementAllowance { max_count: 0, max_size: 70 };
+		let account = register_lite_person_with_other_grant(&size_only);
+		promote_to_person(&account);
+		assert_eq!(get_allowance(&account), size_only.saturating_add(PersonStatementLimit::get()));
+	});
+}
+
+/// A username in the storage version 1 layout.
+fn v1_username(name: &[u8]) -> v1_storage::Username {
+	name.to_vec().try_into().unwrap()
+}
+
+/// Rewrites the consumer `account` in the storage version 1 layout, with usernames and without
+/// its allowance.
+fn downgrade_consumer_to_v1(account: &AccountId32) {
+	let info = Consumers::<Test>::get(account).unwrap();
+	let full_username = match info.credibility {
+		Credibility::Lite => None,
+		Credibility::Person { .. } => Some(v1_username(b"personuser")),
+	};
+	v1_storage::Consumers::<Test>::insert(
+		account,
+		v1_storage::ConsumerInfo {
+			identifier_key: info.identifier_key,
+			full_username,
+			lite_username: v1_username(b"liteuser.12"),
+			credibility: info.credibility,
+		},
+	);
+}
+
+/// Rewrites every consumer in the storage version 1 layout and sets storage version 1.
+fn downgrade_consumers_to_v1() {
+	for account in Consumers::<Test>::iter_keys().collect::<Vec<_>>() {
+		downgrade_consumer_to_v1(&account);
+	}
+	StorageVersion::new(1).put::<Resources>();
+}
+
+/// Stores the username reservation duration and one entry for each of `owners` in every username
+/// storage map.
+fn seed_username_storage(owners: &[AccountId32]) {
+	v1_storage::UsernameReservationDuration::<Test>::put(60);
+	for (i, owner) in owners.iter().enumerate() {
+		let lite = v1_username(format!("liteuser.{i}").as_bytes());
+		let reserved = v1_username(format!("reserved{i}").as_bytes());
+		v1_storage::UsernameOwnerOf::<Test>::insert(lite, owner);
+		v1_storage::UsernameReservationQueue::<Test>::insert(&reserved, vec![(owner.clone(), 100)]);
+		v1_storage::ReservationOf::<Test>::insert(owner, reserved);
+	}
+}
+
+/// The number of entries in the username storage maps, plus one for the reservation duration.
+fn username_storage_len() -> usize {
+	v1_storage::UsernameOwnerOf::<Test>::iter_keys().count() +
+		v1_storage::UsernameReservationQueue::<Test>::iter_keys().count() +
+		v1_storage::ReservationOf::<Test>::iter_keys().count() +
+		usize::from(v1_storage::UsernameReservationDuration::<Test>::exists())
+}
+
+/// The weight of the step that removes one username storage entry.
+fn username_step_weight() -> Weight {
+	<Test as Config>::WeightInfo::migrate_username_entry_step()
+}
+
+/// The weight of the step that migrates one consumer.
+fn consumer_step_weight() -> Weight {
+	<Test as Config>::WeightInfo::migrate_consumer_allowances_step()
+}
+
+/// Run [`RecordConsumerAllowances`] to completion, one username storage entry or consumer per
+/// step, and return the number of steps.
+fn run_consumer_allowances_migration() -> u32 {
+	let mut cursor = None;
+	let mut steps = 0;
+	loop {
+		let limit = match cursor {
+			Some(v2::Cursor::Consumers(_)) => consumer_step_weight(),
+			_ => username_step_weight(),
+		};
+		let mut meter = WeightMeter::with_limit(limit);
+		cursor = RecordConsumerAllowances::<Test>::step(cursor, &mut meter).unwrap();
+		steps += 1;
+		if cursor.is_none() {
+			return steps;
+		}
+	}
+}
+
+/// Runs one step of [`RecordConsumerAllowances`] with `limit` and commits it, as a block does.
+fn step_and_commit(
+	ext: &mut sp_io::TestExternalities,
+	cursor: Option<v2::Cursor<AccountId32>>,
+	limit: Weight,
+) -> Option<v2::Cursor<AccountId32>> {
+	let cursor = ext.execute_with(|| {
+		RecordConsumerAllowances::<Test>::step(cursor, &mut WeightMeter::with_limit(limit)).unwrap()
+	});
+	ext.commit_all().unwrap();
+	cursor
+}
+
+/// The allowance recorded in the consumer `account`.
+fn recorded_allowance(account: &AccountId32) -> Option<StatementAllowance> {
+	Consumers::<Test>::get(account).map(|info| info.allowance.into())
+}
+
+#[test]
+fn consumers_decode_wrongly_before_the_migration_rewrites_them() {
+	new_test_ext().execute_with(|| {
+		set_time_sec(100);
+		register_lite(1);
+		register_full_person(2, 20);
+		let expected = Consumers::<Test>::iter().collect::<Vec<_>>();
+		assert_eq!(expected.len(), 2);
+		downgrade_consumers_to_v1();
+
+		for (account, info) in expected {
+			assert!(Consumers::<Test>::contains_key(&account));
+			assert_ne!(Consumers::<Test>::get(&account), Some(info));
+		}
+	});
+}
+
+#[test]
+fn migration_removes_the_username_storage_and_migrates_each_credibility() {
+	new_test_ext().execute_with(|| {
+		let lite = register_lite_person_with_other_grant(&OTHER_GRANT);
+		promote_to_person(&lite);
+		demote_expired_person(&lite);
+		let person = register_full_person(2, 20);
+		let still_lite = register_lite(3);
+		let expected = Consumers::<Test>::iter().collect::<Vec<_>>();
+		downgrade_consumers_to_v1();
+		seed_username_storage(&[lite.clone(), person.clone()]);
+
+		// One step per username storage entry, one per emptied map, one for the reservation
+		// duration, one per consumer and a final step that finds no more consumers.
+		assert_eq!(run_consumer_allowances_migration(), 6 + 3 + 1 + 3 + 1);
+		assert_eq!(Resources::on_chain_storage_version(), 2);
+
+		assert_eq!(username_storage_len(), 0);
+		assert_eq!(recorded_allowance(&lite), Some(LitePersonStatementLimit::get()));
+		assert_eq!(recorded_allowance(&still_lite), Some(LitePersonStatementLimit::get()));
+		assert_eq!(recorded_allowance(&person), Some(PersonStatementLimit::get()));
+		for (account, info) in expected {
+			assert_eq!(Consumers::<Test>::get(&account), Some(info));
+		}
+	});
+}
+
+#[test]
+fn migration_removes_committed_username_entries_across_steps() {
+	let owners = [id_to_account(1), id_to_account(2), id_to_account(3)];
+	let mut ext = new_test_ext();
+	ext.execute_with(|| {
+		seed_username_storage(&owners);
+		StorageVersion::new(1).put::<Resources>();
+	});
+	// The migration removes backend entries, as on a live chain.
+	ext.commit_all().unwrap();
+	let limit = username_step_weight().saturating_mul(2);
+
+	let cursor = step_and_commit(&mut ext, None, limit);
+
+	assert_eq!(cursor, Some(v2::Cursor::UsernameOwnerOf));
+	ext.execute_with(|| assert_eq!(v1_storage::UsernameOwnerOf::<Test>::iter_keys().count(), 1));
+
+	// The step removes the last entry and then finds the map empty.
+	let cursor = step_and_commit(&mut ext, cursor, limit);
+
+	assert_eq!(cursor, Some(v2::Cursor::UsernameReservationQueue));
+	ext.execute_with(|| {
+		assert_eq!(v1_storage::UsernameOwnerOf::<Test>::iter_keys().count(), 0);
+		assert_eq!(v1_storage::UsernameReservationQueue::<Test>::iter_keys().count(), 3);
+	});
+}
+
+#[test]
+fn migration_completes_in_one_step_on_empty_storage() {
+	new_test_ext().execute_with(|| {
+		StorageVersion::new(1).put::<Resources>();
+		let mut meter = WeightMeter::new();
+
+		assert_eq!(RecordConsumerAllowances::<Test>::step(None, &mut meter), Ok(None));
+
+		assert_eq!(Resources::on_chain_storage_version(), 2);
+		// One step per empty map, one for the reservation duration and one that finds no
+		// consumer.
+		assert_eq!(
+			meter.consumed(),
+			username_step_weight().saturating_mul(4).saturating_add(consumer_step_weight())
+		);
+	});
+}
+
+#[test]
+fn migration_step_fails_without_weight_for_one_entry_or_consumer() {
+	new_test_ext().execute_with(|| {
+		let account = register_lite_person_with_other_grant(&OTHER_GRANT);
+		downgrade_consumers_to_v1();
+		seed_username_storage(&[account]);
+
+		for (cursor, required) in [
+			(None, username_step_weight()),
+			(Some(v2::Cursor::Consumers(None)), consumer_step_weight()),
+		] {
+			let mut meter =
+				WeightMeter::with_limit(required.saturating_sub(Weight::from_parts(1, 0)));
+
+			assert_eq!(
+				RecordConsumerAllowances::<Test>::step(cursor, &mut meter),
+				Err(SteppedMigrationError::InsufficientWeight { required })
+			);
+		}
+	});
+}
+
+#[test]
+fn consumer_allowances_migration_skips_a_chain_not_at_version_1() {
+	new_test_ext().execute_with(|| {
+		let account = register_lite_person_with_other_grant(&OTHER_GRANT);
+		downgrade_consumers_to_v1();
+		seed_username_storage(std::slice::from_ref(&account));
+		let stored = v1_storage::Consumers::<Test>::get(&account);
+		assert!(stored.is_some());
+		StorageVersion::new(2).put::<Resources>();
+		let mut meter = WeightMeter::new();
+
+		assert_eq!(RecordConsumerAllowances::<Test>::step(None, &mut meter), Ok(None));
+
+		assert_eq!(meter.consumed(), Weight::zero());
+		assert_eq!(v1_storage::Consumers::<Test>::get(&account), stored);
+		assert_eq!(username_storage_len(), 4);
+	});
+}
+
+/// Registers account 1 as a person and account 2 as a lite person, moves the storage to version 1
+/// with username storage and migrates it. Returns the pre-upgrade state.
+#[cfg(feature = "try-runtime")]
+fn migrate_consumers_with_pre_upgrade_state() -> Vec<u8> {
+	let person = register_lite_person_with_other_grant(&OTHER_GRANT);
+	promote_to_person(&person);
+	register_lite(2);
+	downgrade_consumers_to_v1();
+	seed_username_storage(&[person]);
+	let state = RecordConsumerAllowances::<Test>::pre_upgrade().unwrap();
+	run_consumer_allowances_migration();
+	state
+}
+
+#[test]
+#[cfg(feature = "try-runtime")]
+fn consumer_allowances_try_runtime_checks_accept_a_complete_migration() {
+	new_test_ext().execute_with(|| {
+		let state = migrate_consumers_with_pre_upgrade_state();
+
+		assert_ok!(RecordConsumerAllowances::<Test>::post_upgrade(state));
+	});
+}
+
+#[test]
+#[cfg(feature = "try-runtime")]
+fn consumer_allowances_try_runtime_checks_reject_a_wrong_allowance() {
+	new_test_ext().execute_with(|| {
+		let state = migrate_consumers_with_pre_upgrade_state();
+		Consumers::<Test>::mutate(id_to_account(1), |info| {
+			info.as_mut().unwrap().allowance = LitePersonStatementLimit::get().into()
+		});
+
+		assert_eq!(
+			RecordConsumerAllowances::<Test>::post_upgrade(state),
+			Err("a consumer must keep its identifier key and credibility and record the \
+			     allowance of its credibility"
+				.into())
+		);
+	});
+}
+
+#[test]
+#[cfg(feature = "try-runtime")]
+fn consumer_allowances_try_runtime_checks_reject_a_consumer_in_the_version_1_layout() {
+	// Account 1 is a person and account 2 is a lite person.
+	for account in [id_to_account(1), id_to_account(2)] {
+		new_test_ext().execute_with(|| {
+			let state = migrate_consumers_with_pre_upgrade_state();
+			downgrade_consumer_to_v1(&account);
+
+			assert!(RecordConsumerAllowances::<Test>::post_upgrade(state).is_err());
+		});
+	}
+}
+
+#[test]
+#[cfg(feature = "try-runtime")]
+fn consumer_allowances_try_runtime_checks_reject_leftover_username_storage() {
+	let leftovers: [(fn(), &str); 4] = [
+		(
+			|| v1_storage::UsernameOwnerOf::<Test>::insert(v1_username(b"name"), id_to_account(1)),
+			"the migration must remove every username owner",
+		),
+		(
+			|| {
+				v1_storage::UsernameReservationQueue::<Test>::insert(
+					v1_username(b"name"),
+					vec![(id_to_account(1), 100)],
+				)
+			},
+			"the migration must remove every username reservation queue",
+		),
+		(
+			|| v1_storage::ReservationOf::<Test>::insert(id_to_account(1), v1_username(b"name")),
+			"the migration must remove every username reservation",
+		),
+		(
+			|| v1_storage::UsernameReservationDuration::<Test>::put(60),
+			"the migration must remove the username reservation duration",
+		),
+	];
+	for (leave, message) in leftovers {
+		new_test_ext().execute_with(|| {
+			let state = migrate_consumers_with_pre_upgrade_state();
+			leave();
+
+			assert_eq!(RecordConsumerAllowances::<Test>::post_upgrade(state), Err(message.into()));
+		});
+	}
+}
+
+#[test]
+fn promotion_after_a_limit_change_revokes_the_migrated_allowance() {
+	new_test_ext().execute_with(|| {
+		let account = register_lite_person_with_other_grant(&OTHER_GRANT);
+		downgrade_consumers_to_v1();
+		run_consumer_allowances_migration();
+		LitePersonStatementLimit::set(&StatementAllowance { max_count: 5, max_size: 2 * 1024 });
+
+		promote_to_person(&account);
+
+		assert_eq!(
+			get_allowance(&account),
+			OTHER_GRANT.saturating_add(PersonStatementLimit::get())
+		);
+	});
+}
+
+#[test]
+fn demotion_after_a_limit_change_revokes_the_migrated_allowance() {
+	new_test_ext().execute_with(|| {
+		let account = register_lite_person_with_other_grant(&OTHER_GRANT);
+		promote_to_person(&account);
+		downgrade_consumers_to_v1();
+		run_consumer_allowances_migration();
+		PersonStatementLimit::set(&StatementAllowance { max_count: 40, max_size: 8 * 1024 });
+
+		demote_expired_person(&account);
+
+		assert_eq!(
+			get_allowance(&account),
+			OTHER_GRANT.saturating_add(LitePersonStatementLimit::get())
+		);
+	});
+}
+
 #[test]
 fn touch_restores_allowance_for_demoted_person() {
 	new_test_ext().execute_with(|| {
@@ -602,265 +1032,25 @@ fn touch_restores_allowance_for_demoted_person() {
 }
 
 #[test]
-fn touch_keeps_existing_allowance_for_non_demoted_person() {
+fn touch_applies_a_changed_person_limit() {
 	new_test_ext().execute_with(|| {
-		let person_id = 10;
-		let person_alias = id_to_alias(person_id);
-		let person_origin = person_origin_for(person_id, 0, 0);
+		let account = register_lite_person_with_other_grant(&OTHER_GRANT);
+		promote_to_person(&account);
 
-		let person_allowance = <Test as Config>::PersonStatementLimit::get();
+		let raised_person = StatementAllowance { max_count: 500, max_size: 160 * 1024 };
+		PersonStatementLimit::set(&raised_person);
+		touch_person();
 
-		// Register as lite person, then promote to full person.
-		set_time_sec(100);
-		let lite_account = register_full_person(1, person_id);
-		assert_eq!(get_allowance(&lite_account), person_allowance);
-
-		// Touch without demotion — allowance should remain unchanged.
-		let min_interval: u32 = <Test as Config>::MinPersonAuthUpdateInterval::get();
-		advance_time_sec(min_interval as u64 + 1);
-		let touch_time = TestClock::now().as_secs();
-		assert_ok!(Resources::touch_person_authorization(person_origin.clone()));
-
-		assert_eq!(get_allowance(&lite_account), person_allowance);
+		assert_eq!(get_allowance(&account), OTHER_GRANT.saturating_add(raised_person.clone()));
 		assert_eq!(
-			Consumers::<Test>::get(&lite_account).unwrap().credibility,
-			Credibility::Person { alias: person_alias, last_update: touch_time, demoted: false }
+			Consumers::<Test>::get(&account).map(|info| info.allowance),
+			Some(raised_person.into())
 		);
+		assert!(matches!(
+			Consumers::<Test>::get(&account).unwrap().credibility,
+			Credibility::Person { demoted: false, .. }
+		));
 	});
-}
-
-mod migration {
-	use super::*;
-	use crate::migration::{v0, Cursor};
-	use frame_support::{
-		migrations::{SteppedMigration, SteppedMigrationError},
-		weights::{Weight, WeightMeter},
-	};
-
-	fn old_username(s: &[u8]) -> v0::Username {
-		s.to_vec().try_into().unwrap()
-	}
-
-	/// Stores a consumer record for `who` in the shape used while the pallet managed usernames. A
-	/// full username is present only for a person, as on chain.
-	fn seed_old_consumer(who: &AccountId32, credibility: Credibility) {
-		let full_username = match credibility {
-			Credibility::Lite => None,
-			Credibility::Person { .. } => Some(old_username(b"fullperson")),
-		};
-		v0::Consumers::<Test>::insert(
-			who,
-			v0::ConsumerInfo {
-				identifier_key: comm_id(b"key1"),
-				full_username,
-				lite_username: old_username(b"liteuser.12"),
-				credibility,
-			},
-		);
-	}
-
-	/// Stores one entry per owner in every username map, so that clearing a map takes several
-	/// `clear` calls.
-	fn seed_username_storage(owners: &[AccountId32]) {
-		v0::UsernameReservationDuration::<Test>::put(60);
-		for (i, owner) in owners.iter().enumerate() {
-			let lite = old_username(format!("liteuser.{i}").as_bytes());
-			let reserved = old_username(format!("reserved{i}").as_bytes());
-			v0::UsernameOwnerOf::<Test>::insert(lite, owner);
-			v0::UsernameReservationQueue::<Test>::insert(reserved.clone(), ());
-			v0::ReservationOf::<Test>::insert(owner, reserved);
-		}
-	}
-
-	/// Runs `seed` at storage version 0 and commits the result to the backend, so that the
-	/// migration reads and removes backend entries as on a live chain, not overlay entries.
-	fn seeded(seed: impl FnOnce()) -> sp_io::TestExternalities {
-		let mut ext = new_test_ext();
-		ext.execute_with(|| {
-			StorageVersion::new(0).put::<Resources>();
-			seed();
-		});
-		ext.commit_all().expect("seeded state commits");
-		ext
-	}
-
-	fn translate_weight() -> Weight {
-		<Test as Config>::WeightInfo::migrate_v1_translate_consumer()
-	}
-
-	fn clear_weight() -> Weight {
-		<Test as Config>::WeightInfo::migrate_v1_clear_username_entry()
-	}
-
-	fn assert_username_storage_empty() {
-		assert_eq!(v0::UsernameOwnerOf::<Test>::iter_keys().count(), 0);
-		assert!(!v0::UsernameReservationDuration::<Test>::exists());
-		assert_eq!(v0::UsernameReservationQueue::<Test>::iter_keys().count(), 0);
-		assert_eq!(v0::ReservationOf::<Test>::iter_keys().count(), 0);
-		assert_eq!(Resources::on_chain_storage_version(), StorageVersion::new(1));
-	}
-
-	/// Runs one migration step with `limit` and commits it, as a block does.
-	fn step(
-		ext: &mut sp_io::TestExternalities,
-		cursor: Option<Cursor<AccountId32>>,
-		limit: Weight,
-	) -> Option<Cursor<AccountId32>> {
-		let cursor = ext.execute_with(|| {
-			MigrateV0ToV1::<Test>::step(cursor, &mut WeightMeter::with_limit(limit))
-				.expect("step succeeds")
-		});
-		ext.commit_all().expect("step commits");
-		cursor
-	}
-
-	/// Drives the migration from `cursor` to completion with `limit` per step and returns the
-	/// step count.
-	fn run(
-		ext: &mut sp_io::TestExternalities,
-		mut cursor: Option<Cursor<AccountId32>>,
-		limit: Weight,
-	) -> u32 {
-		let mut steps = 0;
-		loop {
-			steps += 1;
-			cursor = step(ext, cursor, limit);
-			if cursor.is_none() {
-				return steps;
-			}
-		}
-	}
-
-	#[test]
-	fn v1_translates_consumers_and_clears_username_storage() {
-		let lite = id_to_account(1);
-		let person = id_to_account(2);
-		let alias = id_to_alias(10);
-		let person_credibility = Credibility::Person { alias, last_update: 100, demoted: false };
-		let mut ext = seeded(|| {
-			seed_old_consumer(&lite, Credibility::Lite);
-			seed_old_consumer(&person, person_credibility.clone());
-			seed_username_storage(&[lite.clone(), person.clone(), id_to_account(3)]);
-		});
-		// Three translations per step, so the migration resumes from its cursor several times.
-		let steps = run(&mut ext, None, translate_weight().saturating_mul(3));
-		assert!(steps > 1, "migration should span several steps, took {steps}");
-
-		ext.execute_with(|| {
-			assert_eq!(
-				Consumers::<Test>::get(&lite),
-				Some(ConsumerInfo {
-					identifier_key: comm_id(b"key1"),
-					credibility: Credibility::Lite
-				})
-			);
-			// An old lite record also decodes under the new type, because the `None` tag of
-			// `full_username` matches the `Credibility::Lite` discriminant. A translated record no
-			// longer decodes under the old type.
-			assert!(v0::Consumers::<Test>::get(&lite).is_none());
-			assert_eq!(
-				Consumers::<Test>::get(&person),
-				Some(ConsumerInfo {
-					identifier_key: comm_id(b"key1"),
-					credibility: person_credibility
-				})
-			);
-			assert_username_storage_empty();
-		});
-	}
-
-	#[test]
-	fn v1_resumes_clearing_a_map_across_steps() {
-		let owners = [id_to_account(1), id_to_account(2), id_to_account(3)];
-		let mut ext = seeded(|| seed_username_storage(&owners));
-		// No consumers, so the first step moves on to `UsernameOwnerOf` and clears two of its
-		// three entries before the meter runs out.
-		let limit = translate_weight().saturating_add(clear_weight().saturating_mul(2));
-
-		let cursor = step(&mut ext, None, limit);
-
-		assert_eq!(cursor, Some(Cursor::UsernameOwnerOf));
-		ext.execute_with(|| assert_eq!(v0::UsernameOwnerOf::<Test>::iter_keys().count(), 1));
-
-		let steps = run(&mut ext, cursor, limit);
-
-		assert!(steps > 1, "clearing should span several steps, took {steps}");
-		ext.execute_with(assert_username_storage_empty);
-	}
-
-	#[test]
-	fn v1_completes_in_one_step_on_empty_state() {
-		seeded(|| ()).execute_with(|| {
-			let mut meter = WeightMeter::new();
-
-			let cursor = MigrateV0ToV1::<Test>::step(None, &mut meter).expect("step succeeds");
-
-			assert_eq!(cursor, None);
-			assert_username_storage_empty();
-			// One transition per stage; the `ReservationOf` stage charges three entry units.
-			assert_eq!(
-				meter.consumed(),
-				translate_weight().saturating_add(clear_weight().saturating_mul(5))
-			);
-		});
-	}
-
-	#[test]
-	fn v1_first_step_translates_only_what_the_meter_allows() {
-		let accounts = [id_to_account(1), id_to_account(2)];
-		seeded(|| {
-			for account in &accounts {
-				seed_old_consumer(account, Credibility::Lite);
-			}
-		})
-		.execute_with(|| {
-			let cursor =
-				MigrateV0ToV1::<Test>::step(None, &mut WeightMeter::with_limit(translate_weight()))
-					.expect("step succeeds");
-
-			let Some(Cursor::Consumers(Some(translated))) = cursor else {
-				panic!("expected a consumer cursor, got {cursor:?}");
-			};
-			let untranslated = accounts.iter().find(|a| **a != translated).unwrap();
-			// A translated record no longer decodes under the old type, an untranslated one does.
-			assert!(v0::Consumers::<Test>::get(&translated).is_none());
-			assert!(v0::Consumers::<Test>::get(untranslated).is_some());
-			assert_eq!(Resources::on_chain_storage_version(), StorageVersion::new(0));
-		});
-	}
-
-	#[test]
-	fn v1_reports_insufficient_weight() {
-		let lite = id_to_account(1);
-		seeded(|| seed_old_consumer(&lite, Credibility::Lite)).execute_with(|| {
-			let too_small = translate_weight().saturating_sub(Weight::from_parts(1, 0));
-
-			let result = MigrateV0ToV1::<Test>::step(None, &mut WeightMeter::with_limit(too_small));
-
-			assert_eq!(
-				result,
-				Err(SteppedMigrationError::InsufficientWeight { required: translate_weight() })
-			);
-			assert!(v0::Consumers::<Test>::get(&lite).is_some());
-		});
-	}
-
-	#[test]
-	fn v1_does_nothing_on_current_version() {
-		new_test_ext().execute_with(|| {
-			StorageVersion::new(1).put::<Resources>();
-			let lite = register_lite(1);
-			seed_username_storage(std::slice::from_ref(&lite));
-
-			let cursor =
-				MigrateV0ToV1::<Test>::step(None, &mut WeightMeter::new()).expect("step succeeds");
-
-			assert_eq!(cursor, None);
-			assert!(Consumers::<Test>::contains_key(&lite));
-			assert_eq!(v0::UsernameReservationDuration::<Test>::get(), 60);
-			assert_eq!(v0::UsernameOwnerOf::<Test>::iter_keys().count(), 1);
-		});
-	}
 }
 
 mod notification {
@@ -2040,6 +2230,97 @@ mod notification {
 			);
 		});
 	}
+
+	#[test]
+	fn cleanup_revokes_the_recorded_allowance_after_an_allowance_change() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::notification_period_from_timestamp(TestClock::now().as_secs());
+			let reference = NotificationReference { period, seq: 0 };
+			let account = id_to_account(330);
+			let base = StatementAllowance { max_size: 10_000, max_count: 100 };
+			increase_allowance_by(&account, base.clone());
+			let granted = <Test as Config>::NotificationAllowance::get();
+
+			assert_ok!(Resources::set_notification_statement_account_for_sequence(
+				notification_origin(33),
+				reference,
+				account.clone(),
+			));
+			assert_eq!(get_allowance(&account), base.clone().saturating_add(granted.clone()));
+			let registration = NotificationRegistrationByAlias::<Test>::get(id_to_alias(33))
+				.expect("registration should exist");
+			assert_eq!(StatementAllowance::from(registration.allowance), granted);
+
+			let raised =
+				granted.saturating_add(StatementAllowance { max_size: 4096, max_count: 3 });
+			NotificationAllowance::set(&raised);
+
+			set_time_sec(Resources::notification_expiration_time(period).saturating_add(1));
+			assert_ok!(Resources::clear_expired_notification_sequence(
+				SystemOrigin::Authorized.into(),
+				account.clone(),
+				reference.seq,
+			));
+
+			assert_eq!(get_allowance(&account), base);
+		});
+	}
+
+	#[test]
+	fn cleanup_rejects_an_account_whose_registration_is_missing() {
+		new_test_ext().execute_with(|| {
+			let account = id_to_account(340);
+			NotificationAliasByAccount::<Test>::insert(&account, id_to_alias(34));
+
+			let refused = Resources::clear_expired_notification_sequence(
+				SystemOrigin::Authorized.into(),
+				account.clone(),
+				0,
+			)
+			.expect_err("the cleanup is refused");
+
+			assert_eq!(refused.error, Error::<Test>::InvalidNotificationSequence.into());
+			assert_eq!(refused.post_info.pays_fee, Pays::Yes);
+			assert_eq!(NotificationAliasByAccount::<Test>::get(&account), Some(id_to_alias(34)));
+		});
+	}
+
+	#[test]
+	fn cleanup_keeps_the_other_grants_of_the_account() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let now = TestClock::now().as_secs();
+			let account = id_to_account(350);
+			let slot_period = Resources::stmt_store_period_from_timestamp(now);
+			let slot_grant = <Test as Config>::AccountsApiAllowance::get();
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(35),
+				slot_period,
+				0,
+				account.clone(),
+			));
+			let period = Resources::notification_period_from_timestamp(now);
+			let reference = NotificationReference { period, seq: 0 };
+			assert_ok!(Resources::set_notification_statement_account_for_sequence(
+				notification_origin(35),
+				reference,
+				account.clone(),
+			));
+			let raised = <Test as Config>::NotificationAllowance::get()
+				.saturating_add(StatementAllowance { max_size: 4096, max_count: 3 });
+			NotificationAllowance::set(&raised);
+
+			set_time_sec(Resources::notification_expiration_time(period).saturating_add(1));
+			assert_ok!(Resources::clear_expired_notification_sequence(
+				SystemOrigin::Authorized.into(),
+				account.clone(),
+				reference.seq,
+			));
+
+			assert_eq!(get_allowance(&account), slot_grant);
+		});
+	}
 }
 
 mod long_term_storage {
@@ -2539,7 +2820,7 @@ mod stmt_store_allowance {
 	}
 
 	#[test]
-	fn extension_rejects_replacement_during_cooldown() {
+	fn extension_rejects_a_claim_of_an_occupied_slot() {
 		new_test_ext().execute_with(|| {
 			set_time_sec(SECONDS_PER_DAY + 100);
 
@@ -2598,7 +2879,8 @@ mod stmt_store_allowance {
 				extension_version,
 			));
 
-			// Second claim with a different target account: extension should reject.
+			// A later second proof for the same slot is refused.
+			advance_time_sec(1000);
 			let second_call = RuntimeCall::Resources(crate::Call::set_statement_store_account {
 				period,
 				seq: 0,
@@ -2627,24 +2909,137 @@ mod stmt_store_allowance {
 				extension_version,
 			);
 
-			assert!(matches!(
-				result,
-				Err(sp_runtime::transaction_validity::TransactionValidityError::Invalid(
-					sp_runtime::transaction_validity::InvalidTransaction::Custom(code),
-				)) if code == crate::extension::CustomValidity::StmtStoreReplacementTooEarly as u8
+			assert_eq!(
+				result.map(|_| ()),
+				Err(crate::extension::CustomValidity::StmtStoreSlotAlreadyClaimed.into())
+			);
+		});
+	}
+
+	/// Claims slot `0` of the current period for `holder` under alias `alias_id` and returns
+	/// the period and the alias.
+	fn claim_slot_for(alias_id: u64, holder: AccountId32) -> (u32, Alias) {
+		set_time_sec(SECONDS_PER_DAY + 100);
+		let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+		assert_ok!(Resources::set_statement_store_account(
+			stmt_store_slot_origin(alias_id),
+			period,
+			0,
+			holder,
+		));
+		(period, id_to_alias(alias_id))
+	}
+
+	fn replace_call(
+		period: u32,
+		alias: Alias,
+		new_account: AccountId32,
+		since: u64,
+	) -> RuntimeCall {
+		RuntimeCall::Resources(crate::Call::replace_statement_store_account {
+			period,
+			alias,
+			new_account,
+			since,
+		})
+	}
+
+	/// The timestamp recorded in the slot entry of `alias` in `period`.
+	fn entry_since(period: u32, alias: Alias) -> u64 {
+		StatementStoreAllowances::<Test>::get(BigEndianU32::from(period), alias)
+			.expect("slot is claimed")
+			.since
+	}
+
+	/// The extension carrying `signer`'s signature for the call that moves the slot of `alias` in
+	/// `period` to `new_account` with the witness `since`. The signed bytes are the blake2 hash of
+	/// the call's base implication at extension version 0.
+	fn signed_replacement(
+		signer: AccountId32,
+		period: u32,
+		alias: Alias,
+		new_account: &AccountId32,
+		since: u64,
+	) -> crate::extension::AsResources<Test> {
+		let call = replace_call(period, alias, new_account.clone(), since);
+		let msg = sp_runtime::traits::TxBaseImplication((0u8, &call))
+			.using_encoded(sp_io::hashing::blake2_256);
+		crate::extension::AsResources::<Test>::new(Some(
+			crate::extension::AsResourcesInfo::ReplaceStatementStoreAccount(account_signature(
+				signer, &msg,
+			)),
+		))
+	}
+
+	fn validate_resources_ext(
+		tx_ext: &crate::extension::AsResources<Test>,
+		call: &RuntimeCall,
+	) -> Result<
+		sp_runtime::transaction_validity::ValidTransaction,
+		sp_runtime::transaction_validity::TransactionValidityError,
+	> {
+		tx_ext
+			.validate_only(
+				SystemOrigin::None.into(),
+				call,
+				&call.get_dispatch_info(),
+				0,
+				TransactionSource::External,
+				0,
+			)
+			.map(|(validity, _, _)| validity)
+	}
+
+	fn next_second() {
+		advance_time_sec(1);
+	}
+
+	#[test]
+	fn extension_accepts_a_signed_replacement_in_a_later_second() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			let holder = id_to_account(550);
+			let new_account = id_to_account(551);
+			let (period, alias) = claim_slot_for(55, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			let call = replace_call(period, alias, new_account.clone(), since);
+			let tx_ext = signed_replacement(holder.clone(), period, alias, &new_account, since);
+			assert_ok!(tx_ext.dispatch_transaction(
+				SystemOrigin::None.into(),
+				call.clone(),
+				&call.get_dispatch_info(),
+				0,
+				0,
 			));
+
+			let accounts_allowance = <Test as Config>::AccountsApiAllowance::get();
+			assert_eq!(get_allowance(&holder), StatementAllowance::default());
+			assert_eq!(get_allowance(&new_account), accounts_allowance);
+			let entry =
+				StatementStoreAllowances::<Test>::get(BigEndianU32::from(period), alias).unwrap();
+			assert_eq!(entry.account_id, new_account);
+			assert_eq!(entry.seq, 0);
+			assert_eq!(entry.since, TestClock::now().as_secs());
+			System::assert_has_event(
+				Event::<Test>::StmtStoreAccountReplaced {
+					alias,
+					period,
+					seq: 0,
+					previous_account: holder,
+					new_account,
+				}
+				.into(),
+			);
 		});
 	}
 
 	#[test]
-	fn extension_accepts_replacement_after_cooldown() {
+	fn signed_replacement_shares_the_pool_tag_of_the_proof_claim() {
 		new_test_ext().execute_with(|| {
 			set_time_sec(SECONDS_PER_DAY + 100);
-
-			let now = TestClock::now().as_secs();
-			let period = Resources::stmt_store_period_from_timestamp(now);
-
-			// Set up a lite-people ring with one member.
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
 			assert_ok!(Members::create_collection(
 				0,
 				indiv_pallet_people_lite::LITE_PEOPLE_MEMBER_IDENTIFIER,
@@ -2653,7 +3048,7 @@ mod stmt_store_allowance {
 				indiv_support::traits::RingExponent::R2e9,
 				None,
 			));
-			let secret = MockCrypto::new_secret([55u8; 32]);
+			let secret = MockCrypto::new_secret([56u8; 32]);
 			let member = MockCrypto::member_from_secret(&secret);
 			assert_ok!(Members::add_members(
 				indiv_pallet_people_lite::LITE_PEOPLE_MEMBER_IDENTIFIER,
@@ -2661,78 +3056,357 @@ mod stmt_store_allowance {
 			));
 			advance_to_block(3);
 			set_time_sec(SECONDS_PER_DAY + 100);
+			let holder = id_to_account(560);
+			let new_account = id_to_account(561);
 
-			let context = Resources::stmt_store_slot_context(period, 0);
-			let extension_version = 0u8;
-
-			// First claim through the extension.
-			let first_call = RuntimeCall::Resources(crate::Call::set_statement_store_account {
+			// The proof claim's validity, then its dispatch.
+			let claim_call = RuntimeCall::Resources(crate::Call::set_statement_store_account {
 				period,
 				seq: 0,
-				target_account: id_to_account(550),
+				target_account: holder.clone(),
 			});
-			let first_msg = sp_runtime::traits::TxBaseImplication((extension_version, &first_call))
+			let claim_msg = sp_runtime::traits::TxBaseImplication((0u8, &claim_call))
 				.using_encoded(sp_io::hashing::blake2_256);
 			let ring_members =
 				Members::ring_members(indiv_pallet_people_lite::LITE_PEOPLE_MEMBER_IDENTIFIER, 0);
 			let commitment = MockCrypto::open((), &member, ring_members.into_iter())
 				.expect("commitment should open");
-			let (first_proof, _) =
-				MockCrypto::create(commitment.clone(), &secret, &context, &first_msg)
-					.expect("first proof should build");
-			let first_tx_ext = crate::extension::AsResources::<Test>::new(Some(
+			let context = Resources::stmt_store_slot_context(period, 0);
+			let (proof, alias) = MockCrypto::create(commitment, &secret, &context, &claim_msg)
+				.expect("proof should build");
+			let claim_tx_ext = crate::extension::AsResources::<Test>::new(Some(
 				crate::extension::AsResourcesInfo::RegisterStatementStoreAllowance(
-					first_proof,
+					proof,
 					0,
 					0,
 					crate::types::MembershipCollection::LitePeople,
 				),
 			));
-			assert_ok!(first_tx_ext.dispatch_transaction(
+			let claim_validity =
+				validate_resources_ext(&claim_tx_ext, &claim_call).expect("claim is valid");
+			assert_ok!(claim_tx_ext.dispatch_transaction(
 				SystemOrigin::None.into(),
-				first_call.clone(),
-				&first_call.get_dispatch_info(),
+				claim_call.clone(),
+				&claim_call.get_dispatch_info(),
 				0,
-				extension_version,
+				0,
 			));
+			let since = TestClock::now().as_secs();
+			next_second();
 
-			// Advance past the replacement cooldown.
-			let cooldown =
-				<<Test as Config>::StmtStoreReplacementCooldown as Get<u32>>::get() as u64;
-			advance_time_sec(cooldown + 1);
+			let call = replace_call(period, alias, new_account.clone(), since);
+			let tx_ext = signed_replacement(holder, period, alias, &new_account, since);
+			let validity = validate_resources_ext(&tx_ext, &call).expect("replacement is valid");
+			assert_eq!(validity.provides, claim_validity.provides);
+			assert_eq!(validity.priority, claim_validity.priority);
+		});
+	}
 
-			// Replacement claim should now succeed through the extension.
-			let second_call = RuntimeCall::Resources(crate::Call::set_statement_store_account {
+	#[test]
+	fn extension_rejects_a_signed_replacement_in_the_same_second() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(570);
+			let new_account = id_to_account(571);
+			let (period, alias) = claim_slot_for(57, holder.clone());
+			let since = TestClock::now().as_secs();
+
+			let call = replace_call(period, alias, new_account.clone(), since);
+			let tx_ext = signed_replacement(holder, period, alias, &new_account, since);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementTooEarly.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_signed_replacement_by_another_account() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(580);
+			let new_account = id_to_account(581);
+			let (period, alias) = claim_slot_for(58, holder);
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			let call = replace_call(period, alias, new_account.clone(), since);
+			let tx_ext = signed_replacement(id_to_account(582), period, alias, &new_account, since);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementBadSignature.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_signature_over_another_replacement() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(590);
+			let new_account = id_to_account(591);
+			let (period, alias) = claim_slot_for(59, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			// The signature names a different account than the call.
+			let call = replace_call(period, alias, new_account, since);
+			let tx_ext = signed_replacement(holder, period, alias, &id_to_account(592), since);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementBadSignature.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_signature_over_another_slot_or_period() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(650);
+			let new_account = id_to_account(651);
+			let (period, alias) = claim_slot_for(65, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+			let call = replace_call(period, alias, new_account.clone(), since);
+
+			// The holder signed for another alias.
+			let tx_ext =
+				signed_replacement(holder.clone(), period, id_to_alias(66), &new_account, since);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementBadSignature.into())
+			);
+
+			// The holder signed for another period.
+			let tx_ext = signed_replacement(holder, period + 1, alias, &new_account, since);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementBadSignature.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_signed_replacement_for_a_future_period() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(670);
+			let new_account = id_to_account(671);
+			let (period, alias) = claim_slot_for(67, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			let call = replace_call(period + 1, alias, new_account.clone(), since);
+			let tx_ext = signed_replacement(holder, period + 1, alias, &new_account, since);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::InvalidStmtStorePeriod.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_register_person_signature_as_a_replacement() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(710);
+			let new_account = id_to_account(711);
+			let (period, alias) = claim_slot_for(71, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			let call = replace_call(period, alias, new_account, since);
+			let payload =
+				Resources::account_signing_payload(&Resources::register_person_message(&alias));
+			let tx_ext = crate::extension::AsResources::<Test>::new(Some(
+				crate::extension::AsResourcesInfo::ReplaceStatementStoreAccount(account_signature(
+					holder, &payload,
+				)),
+			));
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementBadSignature.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_replacement_signature_over_another_implication() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(730);
+			let new_account = id_to_account(731);
+			let (period, alias) = claim_slot_for(73, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			let call = replace_call(period, alias, new_account.clone(), since);
+			let msg = sp_runtime::traits::TxBaseImplication((1u8, &call))
+				.using_encoded(sp_io::hashing::blake2_256);
+			let tx_ext = crate::extension::AsResources::<Test>::new(Some(
+				crate::extension::AsResourcesInfo::ReplaceStatementStoreAccount(account_signature(
+					holder, &msg,
+				)),
+			));
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementBadSignature.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_replacement_with_a_stale_since_witness() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(740);
+			let new_account = id_to_account(741);
+			let (period, alias) = claim_slot_for(74, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			let call = replace_call(period, alias, new_account.clone(), since - 1);
+			let tx_ext = signed_replacement(holder, period, alias, &new_account, since - 1);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementSinceMismatch.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_replayed_replacement_signature() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(600);
+			let other = id_to_account(601);
+			let (period, alias) = claim_slot_for(60, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			// The holder moves the slot to `other`, then `other` moves it back.
+			let call = replace_call(period, alias, other.clone(), since);
+			let tx_ext = signed_replacement(holder.clone(), period, alias, &other, since);
+			assert_ok!(tx_ext.clone().dispatch_transaction(
+				SystemOrigin::None.into(),
+				call.clone(),
+				&call.get_dispatch_info(),
+				0,
+				0,
+			));
+			next_second();
+			let back_since =
+				StatementStoreAllowances::<Test>::get(BigEndianU32::from(period), alias)
+					.unwrap()
+					.since;
+			let back_call = replace_call(period, alias, holder.clone(), back_since);
+			let back_tx_ext = signed_replacement(other, period, alias, &holder, back_since);
+			assert_ok!(back_tx_ext.dispatch_transaction(
+				SystemOrigin::None.into(),
+				back_call.clone(),
+				&back_call.get_dispatch_info(),
+				0,
+				0,
+			));
+			next_second();
+
+			// The holder's first call carries a timestamp the entry no longer has.
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementSinceMismatch.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_signed_replacement_to_the_same_account() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(700);
+			let (period, alias) = claim_slot_for(70, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			let call = replace_call(period, alias, holder.clone(), since);
+			let tx_ext = signed_replacement(holder.clone(), period, alias, &holder, since);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementSameAccount.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_signed_replacement_without_an_entry() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			let alias = id_to_alias(61);
+			let new_account = id_to_account(611);
+
+			let call = replace_call(period, alias, new_account.clone(), 0);
+			let tx_ext = signed_replacement(id_to_account(610), period, alias, &new_account, 0);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::StmtStoreEntryNotFound.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_signed_replacement_for_a_previous_period() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(620);
+			let new_account = id_to_account(621);
+			let (period, alias) = claim_slot_for(62, holder.clone());
+			let since = TestClock::now().as_secs();
+			advance_time_sec(SECONDS_PER_DAY);
+
+			let call = replace_call(period, alias, new_account.clone(), since);
+			let tx_ext = signed_replacement(holder, period, alias, &new_account, since);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(crate::extension::CustomValidity::InvalidStmtStorePeriod.into())
+			);
+		});
+	}
+
+	#[test]
+	fn extension_rejects_a_signed_replacement_of_another_call() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(630);
+			let new_account = id_to_account(631);
+			let (period, alias) = claim_slot_for(63, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			let call = RuntimeCall::Resources(crate::Call::set_statement_store_account {
 				period,
 				seq: 0,
-				target_account: id_to_account(551),
+				target_account: new_account.clone(),
 			});
-			let second_msg =
-				sp_runtime::traits::TxBaseImplication((extension_version, &second_call))
-					.using_encoded(sp_io::hashing::blake2_256);
-			let (second_proof, _) = MockCrypto::create(commitment, &secret, &context, &second_msg)
-				.expect("second proof should build");
-			let second_tx_ext = crate::extension::AsResources::<Test>::new(Some(
-				crate::extension::AsResourcesInfo::RegisterStatementStoreAllowance(
-					second_proof,
-					0,
-					0,
-					crate::types::MembershipCollection::LitePeople,
-				),
-			));
+			let tx_ext = signed_replacement(holder, period, alias, &new_account, since);
+			assert_eq!(
+				validate_resources_ext(&tx_ext, &call),
+				Err(sp_runtime::transaction_validity::InvalidTransaction::Call.into())
+			);
+		});
+	}
 
-			assert_ok!(second_tx_ext.dispatch_transaction(
-				SystemOrigin::None.into(),
-				second_call.clone(),
-				&second_call.get_dispatch_info(),
+	#[test]
+	fn extension_rejects_a_signed_replacement_from_a_signed_origin() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(640);
+			let new_account = id_to_account(641);
+			let (period, alias) = claim_slot_for(64, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			let call = replace_call(period, alias, new_account.clone(), since);
+			let tx_ext = signed_replacement(holder.clone(), period, alias, &new_account, since);
+			let result = tx_ext.validate_only(
+				RuntimeOrigin::signed(holder),
+				&call,
+				&call.get_dispatch_info(),
 				0,
-				extension_version,
-			));
-
-			// Old account allowance is gone, new account has it.
-			let accounts_allowance = <Test as Config>::AccountsApiAllowance::get();
-			assert_eq!(get_allowance(id_to_account(550)), StatementAllowance::default());
-			assert_eq!(get_allowance(id_to_account(551)), accounts_allowance);
+				TransactionSource::External,
+				0,
+			);
+			assert_eq!(
+				result.map(|_| ()),
+				Err(sp_runtime::transaction_validity::InvalidTransaction::BadSigner.into())
+			);
 		});
 	}
 
@@ -3060,6 +3734,7 @@ mod stmt_store_allowance {
 					account_id: target.clone(),
 					seq: 0,
 					since: TestClock::now().as_secs(),
+					allowance: accounts_allowance.clone().into(),
 				}),
 			);
 			assert_eq!(get_allowance(&target), accounts_allowance);
@@ -3077,6 +3752,216 @@ mod stmt_store_allowance {
 				None,
 			);
 			assert_eq!(get_allowance(&target), StatementAllowance::default());
+		});
+	}
+
+	#[test]
+	fn offchain_worker_waits_for_an_ongoing_migration() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let now = TestClock::now().as_secs();
+			let period = Resources::stmt_store_period_from_timestamp(now);
+			let target = id_to_account(730);
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(73),
+				period,
+				0,
+				target.clone(),
+			));
+			let notification_period = Resources::notification_period_from_timestamp(now);
+			let reference = NotificationReference { period: notification_period, seq: 0 };
+			assert_ok!(Resources::set_notification_statement_account_for_sequence(
+				notification_origin(73),
+				reference,
+				target.clone(),
+			));
+			let grace_secs: u64 =
+				<<Test as Config>::StmtStoreGraceWindow as Get<u32>>::get() as u64;
+			let slot_expiry = (period as u64 + 1) * SECONDS_PER_DAY + grace_secs;
+			let notification_expiry = Resources::notification_expiration_time(notification_period);
+			set_time_sec(slot_expiry.max(notification_expiry) + 1);
+
+			// Both entries are now clearable.
+			MigrationOngoing::set(&true);
+			advance_to_block(2);
+			assert!(StatementStoreAllowances::<Test>::contains_key(
+				BigEndianU32::from(period),
+				id_to_alias(73)
+			));
+			assert!(NotificationRegistrationByAlias::<Test>::contains_key(id_to_alias(73)));
+
+			MigrationOngoing::set(&false);
+			advance_to_block(3);
+			assert!(!StatementStoreAllowances::<Test>::contains_key(
+				BigEndianU32::from(period),
+				id_to_alias(73)
+			));
+			assert!(!NotificationRegistrationByAlias::<Test>::contains_key(id_to_alias(73)));
+		});
+	}
+
+	#[test]
+	fn cleanup_revokes_the_recorded_allowance_after_an_allowance_change() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			let target = id_to_account(710);
+			let base = StatementAllowance { max_size: 10_000, max_count: 100 };
+			increase_allowance_by(&target, base.clone());
+			let granted = <Test as Config>::AccountsApiAllowance::get();
+
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(71),
+				period,
+				0,
+				target.clone(),
+			));
+			assert_eq!(get_allowance(&target), base.clone().saturating_add(granted.clone()));
+			let entry =
+				StatementStoreAllowances::<Test>::get(BigEndianU32::from(period), id_to_alias(71))
+					.expect("allowance entry should exist");
+			assert_eq!(StatementAllowance::from(entry.allowance), granted);
+
+			let raised =
+				granted.saturating_add(StatementAllowance { max_size: 4096, max_count: 3 });
+			AccountsApiAllowance::set(&raised);
+
+			let grace_secs: u64 =
+				<<Test as Config>::StmtStoreGraceWindow as Get<u32>>::get() as u64;
+			set_time_sec((period as u64 + 1) * SECONDS_PER_DAY + grace_secs + 1);
+			assert_ok!(Resources::clear_expired_stmt_store_allowances(
+				SystemOrigin::Authorized.into(),
+				period,
+				id_to_alias(71),
+			));
+
+			assert_eq!(get_allowance(&target), base);
+		});
+	}
+
+	#[test]
+	fn replacement_revokes_the_recorded_allowance_after_an_allowance_change() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			let old_target = id_to_account(720);
+			let new_target = id_to_account(721);
+			let base = StatementAllowance { max_size: 10_000, max_count: 100 };
+			increase_allowance_by(&old_target, base.clone());
+			let granted = <Test as Config>::AccountsApiAllowance::get();
+
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(72),
+				period,
+				0,
+				old_target.clone(),
+			));
+			assert_eq!(get_allowance(&old_target), base.clone().saturating_add(granted.clone()));
+
+			let raised =
+				granted.saturating_add(StatementAllowance { max_size: 4096, max_count: 3 });
+			AccountsApiAllowance::set(&raised);
+
+			next_second();
+			assert_ok!(Resources::replace_statement_store_account(
+				stmt_store_holder_origin(72),
+				period,
+				id_to_alias(72),
+				new_target.clone(),
+				entry_since(period, id_to_alias(72)),
+			));
+
+			assert_eq!(get_allowance(&old_target), base);
+			assert_eq!(get_allowance(&new_target), raised);
+			let entry =
+				StatementStoreAllowances::<Test>::get(BigEndianU32::from(period), id_to_alias(72))
+					.expect("allowance entry should exist");
+			assert_eq!(entry.account_id, new_target);
+			assert_eq!(StatementAllowance::from(entry.allowance), raised);
+		});
+	}
+
+	#[test]
+	fn cleanup_revokes_each_entry_at_its_recorded_allowance() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			let target = id_to_account(740);
+			let base = StatementAllowance { max_size: 10_000, max_count: 100 };
+			increase_allowance_by(&target, base.clone());
+			let granted = <Test as Config>::AccountsApiAllowance::get();
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(74),
+				period,
+				0,
+				target.clone(),
+			));
+
+			let raised = granted
+				.clone()
+				.saturating_add(StatementAllowance { max_size: 4096, max_count: 3 });
+			AccountsApiAllowance::set(&raised);
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(75),
+				period,
+				1,
+				target.clone(),
+			));
+			assert_eq!(
+				get_allowance(&target),
+				base.clone().saturating_add(granted).saturating_add(raised)
+			);
+
+			let grace_secs: u64 =
+				<<Test as Config>::StmtStoreGraceWindow as Get<u32>>::get() as u64;
+			set_time_sec((period as u64 + 1) * SECONDS_PER_DAY + grace_secs + 1);
+			assert_ok!(Resources::clear_expired_stmt_store_allowances(
+				SystemOrigin::Authorized.into(),
+				period,
+				id_to_alias(74),
+			));
+
+			assert_eq!(
+				StatementStoreAllowances::<Test>::iter_prefix(BigEndianU32::from(period)).count(),
+				0
+			);
+			assert_eq!(get_allowance(&target), base);
+		});
+	}
+
+	#[test]
+	fn replacement_with_the_same_account_is_rejected() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			let target = id_to_account(760);
+			let granted = <Test as Config>::AccountsApiAllowance::get();
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(76),
+				period,
+				0,
+				target.clone(),
+			));
+			let entry =
+				StatementStoreAllowances::<Test>::get(BigEndianU32::from(period), id_to_alias(76))
+					.expect("allowance entry should exist");
+			next_second();
+
+			assert_noop!(
+				Resources::replace_statement_store_account(
+					stmt_store_holder_origin(76),
+					period,
+					id_to_alias(76),
+					target.clone(),
+					entry.since,
+				),
+				Error::<Test>::StmtStoreReplacementSameAccount
+			);
+			assert_eq!(get_allowance(&target), granted);
+			assert_eq!(
+				StatementStoreAllowances::<Test>::get(BigEndianU32::from(period), id_to_alias(76)),
+				Some(entry)
+			);
 		});
 	}
 
@@ -3109,7 +3994,7 @@ mod stmt_store_allowance {
 	}
 
 	#[test]
-	fn replacement_within_cooldown_is_rejected() {
+	fn replacement_in_the_same_second_is_rejected() {
 		new_test_ext().execute_with(|| {
 			set_time_sec(SECONDS_PER_DAY + 100);
 			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
@@ -3121,17 +4006,14 @@ mod stmt_store_allowance {
 				id_to_account(900),
 			));
 
-			// Same alias trying to replace before cooldown elapses.
-			let cooldown =
-				<<Test as Config>::StmtStoreReplacementCooldown as Get<u32>>::get() as u64;
-			advance_time_sec(cooldown - 1);
-
+			// The entry was written at this timestamp.
 			assert_noop!(
-				Resources::set_statement_store_account(
-					stmt_store_slot_origin(90),
+				Resources::replace_statement_store_account(
+					stmt_store_holder_origin(90),
 					period,
-					0,
+					id_to_alias(90),
 					id_to_account(901),
+					TestClock::now().as_secs(),
 				),
 				Error::<Test>::StmtStoreReplacementTooEarly
 			);
@@ -3139,7 +4021,7 @@ mod stmt_store_allowance {
 	}
 
 	#[test]
-	fn replacement_after_cooldown_succeeds_and_swaps_allowance() {
+	fn replacement_in_a_later_second_succeeds_and_swaps_allowance() {
 		new_test_ext().execute_with(|| {
 			System::set_block_number(1);
 			set_time_sec(SECONDS_PER_DAY + 100);
@@ -3152,50 +4034,352 @@ mod stmt_store_allowance {
 			assert_ok!(Resources::set_statement_store_account(
 				stmt_store_slot_origin(91),
 				period,
-				0,
+				3,
 				target_a.clone(),
 			));
 
 			let accounts_allowance = <Test as Config>::AccountsApiAllowance::get();
 			assert_eq!(get_allowance(&target_a), accounts_allowance);
 
-			// Advance past the cooldown.
-			let cooldown =
-				<<Test as Config>::StmtStoreReplacementCooldown as Get<u32>>::get() as u64;
-			advance_time_sec(cooldown + 1);
-
-			assert_ok!(Resources::set_statement_store_account(
-				stmt_store_slot_origin(91),
+			next_second();
+			assert_ok!(Resources::replace_statement_store_account(
+				stmt_store_holder_origin(91),
 				period,
-				1,
+				alias,
 				target_b.clone(),
+				entry_since(period, alias),
 			));
 
 			// Old account's allowance is revoked, new account's is granted.
 			assert_eq!(get_allowance(&target_a), StatementAllowance::default());
 			assert_eq!(get_allowance(&target_b), accounts_allowance);
 
-			// Reverse lookup for the old account/seq is gone; new entry exists.
+			// Reverse lookup moves to the new account under the slot's sequence.
 			assert_eq!(
 				StmtStoreAllowanceByAccount::<Test>::get(
 					&target_a,
-					(BigEndianU32::from(period), 0u32, alias),
+					(BigEndianU32::from(period), 3u32, alias),
 				),
 				None,
 			);
 			assert_eq!(
 				StmtStoreAllowanceByAccount::<Test>::get(
 					&target_b,
-					(BigEndianU32::from(period), 1u32, alias),
+					(BigEndianU32::from(period), 3u32, alias),
 				),
 				Some(()),
 			);
 
-			// Stored entry now points at target_b with seq 1.
+			// The entry keeps its sequence and records the new timestamp.
 			let entry =
 				StatementStoreAllowances::<Test>::get(BigEndianU32::from(period), alias).unwrap();
 			assert_eq!(entry.account_id, target_b);
-			assert_eq!(entry.seq, 1);
+			assert_eq!(entry.seq, 3);
+			assert_eq!(entry.since, TestClock::now().as_secs());
+		});
+	}
+
+	#[test]
+	fn claim_of_an_occupied_slot_is_rejected() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			let holder = id_to_account(920);
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(92),
+				period,
+				0,
+				holder.clone(),
+			));
+			next_second();
+
+			assert_noop!(
+				Resources::set_statement_store_account(
+					stmt_store_slot_origin(92),
+					period,
+					0,
+					id_to_account(921),
+				),
+				Error::<Test>::StmtStoreSlotAlreadyClaimed
+			);
+			assert_eq!(get_allowance(&holder), <Test as Config>::AccountsApiAllowance::get());
+			assert_eq!(get_allowance(id_to_account(921)), StatementAllowance::default());
+		});
+	}
+
+	#[test]
+	fn replacement_with_a_stale_since_witness_is_rejected() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(99),
+				period,
+				0,
+				id_to_account(990),
+			));
+			let since = entry_since(period, id_to_alias(99));
+			next_second();
+
+			assert_noop!(
+				Resources::replace_statement_store_account(
+					stmt_store_holder_origin(99),
+					period,
+					id_to_alias(99),
+					id_to_account(991),
+					since - 1,
+				),
+				Error::<Test>::StmtStoreReplacementSinceMismatch
+			);
+		});
+	}
+
+	#[test]
+	fn replacement_of_a_missing_entry_is_rejected() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+
+			assert_noop!(
+				Resources::replace_statement_store_account(
+					stmt_store_holder_origin(93),
+					period,
+					id_to_alias(93),
+					id_to_account(930),
+					0,
+				),
+				Error::<Test>::StmtStoreEntryNotFound
+			);
+		});
+	}
+
+	#[test]
+	fn replacement_rejects_an_origin_for_another_alias() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(94),
+				period,
+				0,
+				id_to_account(940),
+			));
+			next_second();
+
+			assert_noop!(
+				Resources::replace_statement_store_account(
+					stmt_store_holder_origin(95),
+					period,
+					id_to_alias(94),
+					id_to_account(941),
+					0,
+				),
+				sp_runtime::DispatchError::BadOrigin
+			);
+		});
+	}
+
+	#[test]
+	fn replacement_rejects_the_proof_origin_and_claim_rejects_the_holder_origin() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			assert_noop!(
+				Resources::set_statement_store_account(
+					stmt_store_holder_origin(97),
+					period,
+					0,
+					id_to_account(970),
+				),
+				sp_runtime::DispatchError::BadOrigin
+			);
+			assert_ok!(Resources::set_statement_store_account(
+				stmt_store_slot_origin(97),
+				period,
+				0,
+				id_to_account(970),
+			));
+			next_second();
+			assert_noop!(
+				Resources::replace_statement_store_account(
+					stmt_store_slot_origin(97),
+					period,
+					id_to_alias(97),
+					id_to_account(971),
+					0,
+				),
+				sp_runtime::DispatchError::BadOrigin
+			);
+		});
+	}
+
+	#[test]
+	fn replacement_cannot_run_twice_in_one_block() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(980);
+			let second = id_to_account(981);
+			let third = id_to_account(982);
+			let (period, alias) = claim_slot_for(98, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+
+			let call = replace_call(period, alias, second.clone(), since);
+			let tx_ext = signed_replacement(holder, period, alias, &second, since);
+			assert_ok!(tx_ext.dispatch_transaction(
+				SystemOrigin::None.into(),
+				call.clone(),
+				&call.get_dispatch_info(),
+				0,
+				0,
+			));
+
+			// The new holder signs over the new entry timestamp in the same second.
+			let again_call = replace_call(period, alias, third.clone(), TestClock::now().as_secs());
+			let again_tx_ext = signed_replacement(
+				second.clone(),
+				period,
+				alias,
+				&third,
+				TestClock::now().as_secs(),
+			);
+			assert_eq!(
+				again_tx_ext
+					.dispatch_transaction(
+						SystemOrigin::None.into(),
+						again_call.clone(),
+						&again_call.get_dispatch_info(),
+						0,
+						0,
+					)
+					.map(|_| ()),
+				Err(crate::extension::CustomValidity::StmtStoreReplacementTooEarly.into())
+			);
+			assert_eq!(get_allowance(&second), <Test as Config>::AccountsApiAllowance::get());
+			assert_eq!(get_allowance(&third), StatementAllowance::default());
+		});
+	}
+
+	#[test]
+	fn cleanup_after_a_replacement_revokes_the_new_holder_only() {
+		new_test_ext().execute_with(|| {
+			let holder = id_to_account(990);
+			let new_account = id_to_account(991);
+			let (period, alias) = claim_slot_for(99, holder.clone());
+			let since = TestClock::now().as_secs();
+			next_second();
+			let call = replace_call(period, alias, new_account.clone(), since);
+			let tx_ext = signed_replacement(holder.clone(), period, alias, &new_account, since);
+			assert_ok!(tx_ext.dispatch_transaction(
+				SystemOrigin::None.into(),
+				call.clone(),
+				&call.get_dispatch_info(),
+				0,
+				0,
+			));
+			let base = StatementAllowance { max_size: 10_000, max_count: 100 };
+			increase_allowance_by(&holder, base.clone());
+
+			let grace = <<Test as Config>::StmtStoreGraceWindow as Get<u32>>::get() as u64;
+			set_time_sec(u64::from(period + 1) * SECONDS_PER_DAY + grace + 1);
+			assert_ok!(Resources::clear_expired_stmt_store_allowances(
+				frame_system::RawOrigin::Authorized.into(),
+				period,
+				alias,
+			));
+
+			assert_eq!(get_allowance(&new_account), StatementAllowance::default());
+			assert_eq!(get_allowance(&holder), base);
+			assert_eq!(
+				StatementStoreAllowances::<Test>::get(BigEndianU32::from(period), alias),
+				None
+			);
+			assert_eq!(StmtStoreAllowanceByAccount::<Test>::iter_prefix(&holder).count(), 0);
+			assert_eq!(StmtStoreAllowanceByAccount::<Test>::iter_prefix(&new_account).count(), 0);
+			assert_eq!(cleared_slots(), vec![alias]);
+		});
+	}
+
+	#[test]
+	fn cleanup_notifies_only_the_cleared_slots() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			for id in [120u64, 121] {
+				assert_ok!(Resources::set_statement_store_account(
+					stmt_store_slot_origin(id),
+					period,
+					0,
+					id_to_account(1000 + id),
+				));
+			}
+			StmtStoreCleanupLimit::set(&1);
+
+			let grace = <<Test as Config>::StmtStoreGraceWindow as Get<u32>>::get() as u64;
+			set_time_sec(u64::from(period + 1) * SECONDS_PER_DAY + grace + 1);
+			assert_ok!(Resources::clear_expired_stmt_store_allowances(
+				frame_system::RawOrigin::Authorized.into(),
+				period,
+				id_to_alias(120),
+			));
+
+			let cleared = cleared_slots();
+			assert_eq!(cleared.len(), 1);
+			let period_key = BigEndianU32::from(period);
+			let remaining = StatementStoreAllowances::<Test>::iter_prefix(period_key)
+				.map(|(alias, _)| alias)
+				.collect::<Vec<_>>();
+			assert_eq!(remaining.len(), 1);
+			assert_ne!(remaining[0], cleared[0]);
+		});
+	}
+
+	#[test]
+	fn cleanup_notifies_each_cleared_slot() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+			for id in [120u64, 121] {
+				assert_ok!(Resources::set_statement_store_account(
+					stmt_store_slot_origin(id),
+					period,
+					0,
+					id_to_account(1000 + id),
+				));
+			}
+			assert_eq!(cleared_slots(), Vec::<Alias>::new());
+
+			let grace = <<Test as Config>::StmtStoreGraceWindow as Get<u32>>::get() as u64;
+			set_time_sec(u64::from(period + 1) * SECONDS_PER_DAY + grace + 1);
+			assert_ok!(Resources::clear_expired_stmt_store_allowances(
+				frame_system::RawOrigin::Authorized.into(),
+				period,
+				id_to_alias(120),
+			));
+
+			let mut cleared = cleared_slots();
+			cleared.sort();
+			let mut expected = vec![id_to_alias(120), id_to_alias(121)];
+			expected.sort();
+			assert_eq!(cleared, expected);
+		});
+	}
+
+	#[test]
+	fn replacement_rejects_bad_origin() {
+		new_test_ext().execute_with(|| {
+			set_time_sec(SECONDS_PER_DAY + 100);
+			let period = Resources::stmt_store_period_from_timestamp(TestClock::now().as_secs());
+
+			assert_noop!(
+				Resources::replace_statement_store_account(
+					RuntimeOrigin::signed(id_to_account(1)),
+					period,
+					id_to_alias(96),
+					id_to_account(960),
+					0,
+				),
+				sp_runtime::DispatchError::BadOrigin
+			);
 		});
 	}
 
@@ -3524,51 +4708,6 @@ mod dynamic_parameters {
 	}
 
 	#[test]
-	fn stmt_store_replacement_cooldown_applies_to_existing_entries() {
-		new_test_ext().execute_with(|| {
-			set_time_sec(SECONDS_PER_DAY + 100);
-			let claimed_at = TestClock::now().as_secs();
-			let period = Resources::stmt_store_period_from_timestamp(claimed_at);
-			let cooldown = StmtStoreReplacementCooldown::get();
-
-			assert_ok!(Resources::set_statement_store_account(
-				stmt_store_slot_origin(60),
-				period,
-				0,
-				id_to_account(600),
-			));
-
-			// Past the cooldown the entry was created under, but within the raised one.
-			StmtStoreReplacementCooldown::set(&(cooldown * 2));
-			set_time_sec(claimed_at + cooldown as u64 + 1);
-			assert_noop!(
-				Resources::set_statement_store_account(
-					stmt_store_slot_origin(60),
-					period,
-					1,
-					id_to_account(601),
-				),
-				Error::<Test>::StmtStoreReplacementTooEarly
-			);
-
-			// Lowering the cooldown allows the replacement at the same time.
-			StmtStoreReplacementCooldown::set(&(cooldown / 2));
-			assert_ok!(Resources::set_statement_store_account(
-				stmt_store_slot_origin(60),
-				period,
-				1,
-				id_to_account(601),
-			));
-			let entry =
-				StatementStoreAllowances::<Test>::get(BigEndianU32::from(period), id_to_alias(60))
-					.expect("entry exists");
-			assert_eq!(entry.account_id, id_to_account(601));
-			assert_eq!(get_allowance(id_to_account(600)), StatementAllowance::default());
-			assert_eq!(get_allowance(id_to_account(601)), AccountsApiAllowance::get());
-		});
-	}
-
-	#[test]
 	fn stmt_store_grace_window_moves_the_cleanup_threshold() {
 		new_test_ext().execute_with(|| {
 			set_time_sec(SECONDS_PER_DAY + 100);
@@ -3786,6 +4925,41 @@ mod dynamic_parameters {
 			);
 		});
 	}
+
+	#[test]
+	fn allowance_view_functions_follow_their_parameters() {
+		new_test_ext().execute_with(|| {
+			let accounts_api = StatementAllowance { max_size: 2048, max_count: 3 };
+			let notification = StatementAllowance { max_size: 256, max_count: 5 };
+			AccountsApiAllowance::set(&accounts_api);
+			NotificationAllowance::set(&notification);
+
+			assert_eq!(Resources::get_accounts_api_allowance(), accounts_api);
+			assert_eq!(Resources::get_notification_allowance(), notification);
+		});
+	}
+
+	#[test]
+	fn statement_limit_and_long_term_storage_view_functions_return_their_parameters() {
+		new_test_ext().execute_with(|| {
+			assert_eq!(
+				Resources::get_lite_person_statement_limit(),
+				StatementAllowance { max_size: 4 * 1024, max_count: 10 }
+			);
+			assert_eq!(
+				Resources::get_person_statement_limit(),
+				StatementAllowance { max_size: 16 * 1024, max_count: 50 }
+			);
+			assert_eq!(
+				Resources::get_long_term_storage_allowance_for_people(),
+				LongTermStorageAllocation { transactions: 32, bytes: 64 * 1024 * 1024 }
+			);
+			assert_eq!(
+				Resources::get_long_term_storage_allowance_for_lite_people(),
+				LongTermStorageAllocation { transactions: 8, bytes: 2 * 1024 * 1024 }
+			);
+		});
+	}
 }
 
 /// Verify that the default mock configuration passes all integrity checks,
@@ -3813,4 +4987,396 @@ fn signing_context_constant_is_the_context_the_pallet_verifies() {
 		crate::Pallet::<Test>::account_signing_payload(b"msg"),
 		[&expected[..], b"msg"].concat()
 	);
+}
+
+mod migration {
+	use super::*;
+	use crate::migration::v1::{v0, Cursor, RecordGrantedAllowances};
+	use frame_support::{
+		migrations::{SteppedMigration, SteppedMigrationError},
+		traits::{GetStorageVersion, StorageVersion},
+		weights::{Weight, WeightMeter},
+	};
+	use indiv_support::utils::BigEndianU32;
+
+	/// The version 0 statement store entries as `(period, alias id)`. Two share a period, so the
+	/// migration must resume inside a period as well as across periods.
+	const V0_ENTRIES: [(u32, u64); 3] = [(1, 1), (1, 3), (2, 2)];
+
+	fn set_up_v0() {
+		seed_v0_entries();
+		seed_v0_registrations();
+		StorageVersion::new(0).put::<Resources>();
+		assert_eq!(migrated_entries(), 0);
+		assert_eq!(migrated_registrations(), 0);
+	}
+
+	fn seed_v0_entries() {
+		for (period, i) in V0_ENTRIES {
+			v0::StatementStoreAllowances::<Test>::insert(
+				BigEndianU32::from(period),
+				id_to_alias(i),
+				v0::StmtStoreAllowanceEntry {
+					account_id: id_to_account(100 + i),
+					seq: i as u32,
+					since: 10 * i,
+				},
+			);
+		}
+	}
+
+	fn seed_v0_registrations() {
+		for i in 1..=2u64 {
+			v0::NotificationRegistrationByAlias::<Test>::insert(
+				id_to_alias(10 + i),
+				v0::NotificationRegistration {
+					account_id: id_to_account(200 + i),
+					reference: NotificationReference { period: i as u32, seq: i as u8 },
+				},
+			);
+		}
+	}
+
+	/// The statement store entries that decode in the current layout.
+	fn migrated_entries() -> usize {
+		StatementStoreAllowances::<Test>::iter().count()
+	}
+
+	/// The notification registrations that decode in the current layout.
+	fn migrated_registrations() -> usize {
+		NotificationRegistrationByAlias::<Test>::iter().count()
+	}
+
+	fn stmt_step_weight() -> Weight {
+		<() as WeightInfo>::migrate_stmt_store_allowance_step()
+	}
+
+	fn notification_step_weight() -> Weight {
+		<() as WeightInfo>::migrate_notification_registration_step()
+	}
+
+	#[test]
+	fn migration_records_the_current_allowances() {
+		new_test_ext().execute_with(|| {
+			set_up_v0();
+			let mut meter = WeightMeter::new();
+
+			assert_eq!(RecordGrantedAllowances::<Test>::step(None, &mut meter), Ok(None));
+
+			assert_eq!(Resources::on_chain_storage_version(), 1);
+			for (period, i) in V0_ENTRIES {
+				assert_eq!(
+					StatementStoreAllowances::<Test>::get(
+						BigEndianU32::from(period),
+						id_to_alias(i)
+					),
+					Some(crate::types::StmtStoreAllowanceEntry {
+						account_id: id_to_account(100 + i),
+						seq: i as u32,
+						since: 10 * i,
+						allowance: <Test as Config>::AccountsApiAllowance::get().into(),
+					})
+				);
+			}
+			for i in 1..=2u64 {
+				assert_eq!(
+					NotificationRegistrationByAlias::<Test>::get(id_to_alias(10 + i)),
+					Some(crate::types::NotificationRegistration {
+						account_id: id_to_account(200 + i),
+						reference: NotificationReference { period: i as u32, seq: i as u8 },
+						allowance: <Test as Config>::NotificationAllowance::get().into(),
+					})
+				);
+			}
+		});
+	}
+
+	#[test]
+	fn migration_step_weight_covers_one_entry_or_registration() {
+		new_test_ext().execute_with(|| {
+			set_up_v0();
+
+			// The two entries of period 1 come in hash order, so only their period is known.
+			let mut meter = WeightMeter::with_limit(stmt_step_weight());
+			let cursor = RecordGrantedAllowances::<Test>::step(None, &mut meter).unwrap();
+			assert!(matches!(
+				cursor,
+				Some(Cursor::StmtStore(Some((period, _)))) if period == BigEndianU32::from(1u32)
+			));
+			assert_eq!(migrated_entries(), 1);
+
+			let mut meter = WeightMeter::with_limit(stmt_step_weight());
+			let cursor = RecordGrantedAllowances::<Test>::step(cursor, &mut meter).unwrap();
+			assert!(matches!(
+				cursor,
+				Some(Cursor::StmtStore(Some((period, _)))) if period == BigEndianU32::from(1u32)
+			));
+			assert_eq!(migrated_entries(), 2);
+
+			let mut meter = WeightMeter::with_limit(stmt_step_weight());
+			let cursor = RecordGrantedAllowances::<Test>::step(cursor, &mut meter).unwrap();
+			assert_eq!(
+				cursor,
+				Some(Cursor::StmtStore(Some((BigEndianU32::from(2u32), id_to_alias(2)))))
+			);
+			assert_eq!(migrated_entries(), 3);
+
+			let mut meter = WeightMeter::with_limit(stmt_step_weight());
+			let cursor = RecordGrantedAllowances::<Test>::step(cursor, &mut meter).unwrap();
+			assert_eq!(cursor, Some(Cursor::Notification(None)));
+			assert_eq!(migrated_registrations(), 0);
+
+			let mut meter = WeightMeter::with_limit(notification_step_weight());
+			let cursor = RecordGrantedAllowances::<Test>::step(cursor, &mut meter).unwrap();
+			assert!(matches!(cursor, Some(Cursor::Notification(Some(_)))));
+			assert_eq!(migrated_registrations(), 1);
+
+			let mut meter = WeightMeter::with_limit(notification_step_weight());
+			let cursor = RecordGrantedAllowances::<Test>::step(cursor, &mut meter).unwrap();
+			assert!(matches!(cursor, Some(Cursor::Notification(Some(_)))));
+			assert_eq!(migrated_registrations(), 2);
+			assert_eq!(Resources::on_chain_storage_version(), 0);
+
+			let mut meter = WeightMeter::with_limit(notification_step_weight());
+			assert_eq!(RecordGrantedAllowances::<Test>::step(cursor, &mut meter), Ok(None));
+			assert_eq!(Resources::on_chain_storage_version(), 1);
+		});
+	}
+
+	#[test]
+	fn migration_step_requires_the_weight_of_one_entry_or_registration() {
+		new_test_ext().execute_with(|| {
+			set_up_v0();
+
+			let required = stmt_step_weight();
+			let mut meter =
+				WeightMeter::with_limit(required.saturating_sub(Weight::from_parts(1, 0)));
+			assert_eq!(
+				RecordGrantedAllowances::<Test>::step(None, &mut meter),
+				Err(SteppedMigrationError::InsufficientWeight { required })
+			);
+
+			let required = notification_step_weight();
+			let mut meter =
+				WeightMeter::with_limit(required.saturating_sub(Weight::from_parts(1, 0)));
+			assert_eq!(
+				RecordGrantedAllowances::<Test>::step(Some(Cursor::Notification(None)), &mut meter),
+				Err(SteppedMigrationError::InsufficientWeight { required })
+			);
+			assert_eq!(migrated_entries(), 0);
+			assert_eq!(migrated_registrations(), 0);
+		});
+	}
+
+	#[test]
+	fn migration_completes_on_empty_maps() {
+		new_test_ext().execute_with(|| {
+			StorageVersion::new(0).put::<Resources>();
+
+			let mut meter = WeightMeter::with_limit(stmt_step_weight());
+			let cursor = RecordGrantedAllowances::<Test>::step(None, &mut meter).unwrap();
+			assert_eq!(cursor, Some(Cursor::Notification(None)));
+			assert_eq!(Resources::on_chain_storage_version(), 0);
+
+			let mut meter = WeightMeter::with_limit(notification_step_weight());
+			assert_eq!(RecordGrantedAllowances::<Test>::step(cursor, &mut meter), Ok(None));
+			assert_eq!(Resources::on_chain_storage_version(), 1);
+		});
+	}
+
+	#[test]
+	fn migration_records_registrations_without_entries() {
+		new_test_ext().execute_with(|| {
+			seed_v0_registrations();
+			StorageVersion::new(0).put::<Resources>();
+			let mut meter = WeightMeter::new();
+
+			assert_eq!(RecordGrantedAllowances::<Test>::step(None, &mut meter), Ok(None));
+
+			assert_eq!(migrated_registrations(), 2);
+			assert_eq!(Resources::on_chain_storage_version(), 1);
+		});
+	}
+
+	#[test]
+	fn migration_records_entries_without_registrations() {
+		new_test_ext().execute_with(|| {
+			seed_v0_entries();
+			StorageVersion::new(0).put::<Resources>();
+			let mut meter = WeightMeter::new();
+
+			assert_eq!(RecordGrantedAllowances::<Test>::step(None, &mut meter), Ok(None));
+
+			assert_eq!(migrated_entries(), V0_ENTRIES.len());
+			assert_eq!(Resources::on_chain_storage_version(), 1);
+		});
+	}
+
+	#[test]
+	fn migration_skips_a_chain_past_version_0() {
+		new_test_ext().execute_with(|| {
+			set_up_v0();
+			StorageVersion::new(1).put::<Resources>();
+			let mut meter = WeightMeter::with_limit(stmt_step_weight());
+
+			assert_eq!(RecordGrantedAllowances::<Test>::step(None, &mut meter), Ok(None));
+
+			assert_eq!(meter.consumed(), Weight::zero());
+			assert_eq!(migrated_entries(), 0);
+			assert_eq!(migrated_registrations(), 0);
+		});
+	}
+
+	/// Sets up version 0 state, takes the pre-upgrade state and runs the migration to completion.
+	#[cfg(feature = "try-runtime")]
+	fn migrate_with_pre_upgrade_state() -> Vec<u8> {
+		set_up_v0();
+		let state = RecordGrantedAllowances::<Test>::pre_upgrade().unwrap();
+		let mut meter = WeightMeter::new();
+		assert_eq!(RecordGrantedAllowances::<Test>::step(None, &mut meter), Ok(None));
+		state
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_accept_a_complete_migration() {
+		new_test_ext().execute_with(|| {
+			let state = migrate_with_pre_upgrade_state();
+
+			assert_ok!(RecordGrantedAllowances::<Test>::post_upgrade(state));
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_lost_entry() {
+		new_test_ext().execute_with(|| {
+			let state = migrate_with_pre_upgrade_state();
+			StatementStoreAllowances::<Test>::remove(BigEndianU32::from(1u32), id_to_alias(1));
+
+			assert_eq!(
+				RecordGrantedAllowances::<Test>::post_upgrade(state),
+				Err("the migration must keep every statement store allowance entry".into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_lost_registration() {
+		new_test_ext().execute_with(|| {
+			let state = migrate_with_pre_upgrade_state();
+			NotificationRegistrationByAlias::<Test>::remove(id_to_alias(11));
+
+			assert_eq!(
+				RecordGrantedAllowances::<Test>::post_upgrade(state),
+				Err("the migration must keep every notification registration".into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_an_entry_without_an_allowance() {
+		new_test_ext().execute_with(|| {
+			let state = migrate_with_pre_upgrade_state();
+			v0::StatementStoreAllowances::<Test>::insert(
+				BigEndianU32::from(1u32),
+				id_to_alias(1),
+				v0::StmtStoreAllowanceEntry { account_id: id_to_account(101), seq: 1, since: 10 },
+			);
+
+			assert_eq!(
+				RecordGrantedAllowances::<Test>::post_upgrade(state),
+				Err("a statement store allowance entry must decode with its allowance".into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_registration_without_an_allowance() {
+		new_test_ext().execute_with(|| {
+			let state = migrate_with_pre_upgrade_state();
+			v0::NotificationRegistrationByAlias::<Test>::insert(
+				id_to_alias(11),
+				v0::NotificationRegistration {
+					account_id: id_to_account(201),
+					reference: NotificationReference { period: 1, seq: 1 },
+				},
+			);
+
+			assert_eq!(
+				RecordGrantedAllowances::<Test>::post_upgrade(state),
+				Err("a notification registration must decode with its allowance".into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_changed_accounts_api_allowance() {
+		new_test_ext().execute_with(|| {
+			let state = migrate_with_pre_upgrade_state();
+			let raised = <Test as Config>::AccountsApiAllowance::get()
+				.saturating_add(StatementAllowance { max_size: 1, max_count: 1 });
+			AccountsApiAllowance::set(&raised);
+
+			assert_eq!(
+				RecordGrantedAllowances::<Test>::post_upgrade(state),
+				Err("a statement store allowance entry must keep its fields and record the \
+				     accounts API allowance"
+					.into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_changed_notification_allowance() {
+		new_test_ext().execute_with(|| {
+			let state = migrate_with_pre_upgrade_state();
+			let raised = <Test as Config>::NotificationAllowance::get()
+				.saturating_add(StatementAllowance { max_size: 1, max_count: 1 });
+			NotificationAllowance::set(&raised);
+
+			assert_eq!(
+				RecordGrantedAllowances::<Test>::post_upgrade(state),
+				Err("a notification registration must keep its fields and record the \
+				     notification allowance"
+					.into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_wrong_storage_version() {
+		new_test_ext().execute_with(|| {
+			let state = migrate_with_pre_upgrade_state();
+			StorageVersion::new(0).put::<Resources>();
+
+			assert_eq!(
+				RecordGrantedAllowances::<Test>::post_upgrade(state),
+				Err("the storage version must be 1 after the migration".into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_skip_a_migrated_chain() {
+		new_test_ext().execute_with(|| {
+			set_up_v0();
+			StorageVersion::new(1).put::<Resources>();
+
+			let state = RecordGrantedAllowances::<Test>::pre_upgrade().unwrap();
+			let mut meter = WeightMeter::new();
+			assert_eq!(RecordGrantedAllowances::<Test>::step(None, &mut meter), Ok(None));
+			assert_ok!(RecordGrantedAllowances::<Test>::post_upgrade(state));
+
+			assert_eq!(migrated_entries(), 0);
+			assert_eq!(migrated_registrations(), 0);
+		});
+	}
 }

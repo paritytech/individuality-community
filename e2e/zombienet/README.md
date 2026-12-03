@@ -23,7 +23,7 @@ testing, init-state tests, and (future) the OCW tx-banning suite.
     release tag in `.github/env` (`POLKADOT_RELEASE_VERSION`+`POLKADOT_RELEASE_PATCH`). Built rather
     than downloaded because the `rococo-local`/`westend-local` relay chains need the runtime's
     `fast_runtime_binary` wasm that prebuilt release binaries omit — the script builds polkadot
-    `--features fast-runtime`. First run clones polkadot-sdk + compiles (~30–60 min); a per-ref cache
+    `--features fast-runtime`. First run clones polkadot-sdk + compiles (~15-30 min); a per-ref cache
     under `.tools/cache` makes re-runs instant. **macOS needs LLVM/libclang** (`brew install llvm`;
     the script auto-detects `LIBCLANG_PATH`).
   - `zombie-cli` is **downloaded + sha256-verified** at `ZOMBIENET_SDK_VERSION` (pinned in `.github/env`).
@@ -53,7 +53,7 @@ cd e2e
 pnpm install --frozen-lockfile
 
 # bootstrap scripts require `dot` from polkadot-cli
-npm install -g polkadot-cli@1.19.0
+npm install -g polkadot-cli@1.25.0
 ```
 
 Build the network inputs:
@@ -107,8 +107,8 @@ Only run the suite once that command prints:
 
 In the successful local run used to verify this README, the time from starting `bash
 scripts/03-spawn.sh` to starting `pnpm --filter @individuality-e2e/suite-initialization-tests run
-test` was about **43m36s** on a **MacBook Pro M4**. Treat that as a machine-specific data point, not
-as a guarantee; the readiness probe above is the source of truth.
+test` was about **56m30s** on a **MacBook Pro M4 Pro**. Treat that as a machine-specific data point,
+not as a guarantee; the readiness probe above is the source of truth.
 
 ```bash
 # Terminal C — only after terminal B exits successfully and the readiness check matches

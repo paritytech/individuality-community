@@ -22,6 +22,9 @@
 //! `NotificationPeriodDuration`, and a slot is an allowance identifier valid only within that
 //! period. A notification allowance authorizes a statement account to publish a notification
 //! without revealing the member's identity.
+//!
+//! `Call::replace_statement_store_account` pays no transaction fee. A runtime must rate-limit
+//! `Origin::StmtStoreHolder`, for example with the origin restriction pallet.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -45,6 +48,7 @@ pub use weights::WeightInfo;
 
 use frame_support::{
 	dispatch::DispatchResultWithPostInfo,
+	migrations::MultiStepMigrator,
 	traits::{EnsureOriginWithArg, IsSubType, OriginTrait, UnixTime},
 };
 use frame_system::offchain::{CreateAuthorizedTransaction, SubmitTransaction};
@@ -65,6 +69,18 @@ use types::{
 };
 use verifiable::GenerateVerifiable;
 
+/// Notified when the cleanup removes a statement store slot entry.
+pub trait OnStmtStoreSlotCleared {
+	/// Called inside `clear_expired_stmt_store_allowances` for each drained entry, with the
+	/// alias the entry was keyed by. The cost must stay constant per call, since that
+	/// benchmark covers it.
+	fn on_cleared(alias: &Alias);
+}
+
+impl OnStmtStoreSlotCleared for () {
+	fn on_cleared(_alias: &Alias) {}
+}
+
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
@@ -76,9 +92,10 @@ pub mod pallet {
 	const LOG_TARGET: &str = "runtime::indiv-pallet-resources";
 	pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
 
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 	/// The prefix of the message a lite consumer account signs in [`Call::register_person`].
 	pub const REGISTER_PERSON_MSG_PREFIX: &[u8] = b"pop:resources:register_person";
+
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -135,8 +152,7 @@ pub mod pallet {
 
 		/// The Statement Store allowance for the accounts API.
 		///
-		/// Changing this value requires a migration that updates the existing state.
-		#[pallet::constant]
+		/// This parameter can be changed at any time.
 		type AccountsApiAllowance: Get<StatementAllowance>;
 
 		/// Maximum number of statement store slots a person can claim within one period.
@@ -157,12 +173,6 @@ pub mod pallet {
 		/// This parameter can be changed at any time.
 		type StmtStoreCleanupLimit: Get<u32>;
 
-		/// Minimum time, in seconds, that must pass before an alias can replace its own
-		/// statement store allowance entry within the same period.
-		///
-		/// This parameter can be changed at any time.
-		type StmtStoreReplacementCooldown: Get<u32>;
-
 		/// Extra time, in seconds, during which statement-store allowances from an ended period
 		/// remain active before cleanup may revoke them.
 		///
@@ -173,8 +183,7 @@ pub mod pallet {
 
 		/// The Statement Store allowance for notification statement registration.
 		///
-		/// Changing this value requires a migration that updates the existing state.
-		#[pallet::constant]
+		/// This parameter can be changed at any time.
 		type NotificationAllowance: Get<StatementAllowance>;
 
 		/// Highest valid notification slot identifier for a person within one period.
@@ -227,10 +236,15 @@ pub mod pallet {
 		/// The source of time.
 		type Clock: UnixTime;
 
-		/// Signature type for ensuring ownership of provided accounts in case of registrations
-		/// through alias.
+		/// Signature type that proves ownership of a statement account, on registration through
+		/// an alias and on replacement of a statement store slot by its holder.
 		type OffchainSignature: Verify<Signer: IdentifyAccount<AccountId = Self::AccountId>>
-			+ Parameter;
+			+ Parameter
+			+ Send
+			+ Sync;
+
+		/// Hook run by the statement store slot cleanup, see [`OnStmtStoreSlotCleared`].
+		type OnStmtStoreSlotCleared: OnStmtStoreSlotCleared;
 
 		/// The limit for the statement store usage for lite people.
 		type LitePersonStatementLimit: Get<StatementAllowance>;
@@ -303,6 +317,10 @@ pub mod pallet {
 		/// A long-term storage claim origin, produced by the `AsResources` transaction extension.
 		/// Carries the anonymous alias and the collection used for proof verification.
 		LongTermStorageClaim(Alias, MembershipCollection),
+		/// A statement store slot holder origin, produced by the `AsResources` transaction
+		/// extension after validating the signature of the account that holds the slot of the
+		/// alias. It carries no proof of personhood.
+		StmtStoreHolder(Alias),
 	}
 
 	/// Accounts used to identify consumers mapped to their consumer information.
@@ -413,6 +431,14 @@ pub mod pallet {
 		},
 		/// Expired long-term storage aliases have been cleared for a period.
 		LongTermStorageAliasesCleared { period: u32, count: u32 },
+		/// The statement account holding a statement store slot was replaced.
+		StmtStoreAccountReplaced {
+			alias: Alias,
+			period: u32,
+			seq: u32,
+			previous_account: T::AccountId,
+			new_account: T::AccountId,
+		},
 	}
 
 	#[pallet::error]
@@ -443,16 +469,29 @@ pub mod pallet {
 		NotificationRegistrationNotExpired,
 		/// Notification registration already exists for the alias/context.
 		NotificationRegistrationAlreadyExists,
-		/// The replacement cooldown has not elapsed since the entry was last set.
+		/// The statement store slot entry was written at the current timestamp.
 		StmtStoreReplacementTooEarly,
 		/// The provided `limit` exceeds `LongTermStorageCleanupLimit`.
 		LongTermStorageCleanupLimitExceeded,
+		/// The statement store slot already has an entry for this period.
+		StmtStoreSlotAlreadyClaimed,
+		/// No statement store allowance entry exists for the alias in this period.
+		StmtStoreEntryNotFound,
+		/// The statement account already holds the statement store slot.
+		StmtStoreReplacementSameAccount,
+		/// The `since` witness differs from the timestamp recorded in the slot entry.
+		StmtStoreReplacementSinceMismatch,
 	}
 
 	#[pallet::hooks]
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
 		fn offchain_worker(block_number: BlockNumberFor<T>) {
 			if !(block_number % T::OffchainWorkerInterval::get()).is_zero() {
+				return;
+			}
+			// Blocks hold only inherents while a multi-block migration runs. Entries that the
+			// migration has not reached yet do not decode.
+			if <T as frame_system::Config>::MultiBlockMigrator::ongoing() {
 				return;
 			}
 
@@ -546,14 +585,6 @@ pub mod pallet {
 				"LiteStmtStoreSlotsPerPeriod must be <= StmtStoreSlotsPerPeriod",
 			);
 			assert!(T::StmtStoreCleanupLimit::get() > 0, "StmtStoreCleanupLimit must be non-zero",);
-			assert!(
-				T::StmtStoreReplacementCooldown::get() > 0,
-				"StmtStoreReplacementCooldown must be non-zero",
-			);
-			assert!(
-				(T::StmtStoreReplacementCooldown::get() as u64) <= SECONDS_PER_DAY,
-				"StmtStoreReplacementCooldown must be at most one day (the period length)",
-			);
 			assert!(T::StmtStoreGraceWindow::get() > 0, "StmtStoreGraceWindow must be non-zero",);
 			assert!(
 				T::LongTermStoragePeriodDuration::get() > 0,
@@ -660,20 +691,23 @@ pub mod pallet {
 
 			// Marking the alias as used.
 			AccountOfAlias::<T>::insert(alias, &linked_lite_identity);
+
+			Self::set_consumer_allowance(
+				&linked_lite_identity,
+				&mut linked_consumer_info,
+				T::PersonStatementLimit::get(),
+			);
 			// Setting the consumer's record.
 			Consumers::<T>::insert(&linked_lite_identity, linked_consumer_info);
-
-			// Increasing the allowance by the difference between the lite person allowance the user
-			// already has and the full person allowance they now have.
-			let allowance =
-				T::PersonStatementLimit::get().saturating_sub(T::LitePersonStatementLimit::get());
-			increase_allowance_by(linked_lite_identity.clone().into(), allowance);
 
 			Self::deposit_event(Event::PersonRegistered { alias, account: linked_lite_identity });
 			Ok(Pays::No.into())
 		}
 
 		/// Update a person's authorization by ensuring they can still authenticate as people.
+		///
+		/// The person receives the current `PersonStatementLimit` as allowance, so a person picks
+		/// up a changed limit on the next touch.
 		///
 		/// This call must be performed at least `MinPersonAuthUpdateInterval` seconds after the
 		/// last update in order to prevent spam.
@@ -683,10 +717,9 @@ pub mod pallet {
 			// Ensure this is a person.
 			let alias = T::EnsurePerson::ensure_origin(origin, &Self::resources_context())?;
 			let account = AccountOfAlias::<T>::get(alias).ok_or(Error::<T>::NotRegistered)?;
-			let consumer_info = Consumers::<T>::get(&account).ok_or(Error::<T>::NotRegistered)?;
-			let Credibility::Person { last_update, demoted: was_demoted, .. } =
-				consumer_info.credibility
-			else {
+			let mut consumer_info =
+				Consumers::<T>::get(&account).ok_or(Error::<T>::NotRegistered)?;
+			let Credibility::Person { last_update, .. } = consumer_info.credibility else {
 				return Err(Error::<T>::NotFullPerson.into());
 			};
 			// Ensure the authorization is old enough to be touched.
@@ -696,22 +729,14 @@ pub mod pallet {
 				Error::<T>::TouchNotReady
 			);
 
-			// Set the consumer's updated record.
-			Consumers::<T>::insert(
+			Self::set_consumer_allowance(
 				&account,
-				ConsumerInfo {
-					credibility: Credibility::Person { alias, last_update: now, demoted: false },
-					..consumer_info
-				},
+				&mut consumer_info,
+				T::PersonStatementLimit::get(),
 			);
-
-			if was_demoted {
-				// A person's allowance should be given back.
-				let person_allowance = T::PersonStatementLimit::get();
-				let lite_person_allowance = T::LitePersonStatementLimit::get();
-				let remaining_allowance = person_allowance.saturating_sub(lite_person_allowance);
-				increase_allowance_by(account.clone().into(), remaining_allowance);
-			}
+			consumer_info.credibility =
+				Credibility::Person { alias, last_update: now, demoted: false };
+			Consumers::<T>::insert(&account, consumer_info);
 
 			Self::deposit_event(Event::PersonAuthorizationTouched { account });
 			Ok(Pays::No.into())
@@ -746,18 +771,16 @@ pub mod pallet {
 		#[pallet::weight(<T as Config>::WeightInfo::demote_auth_expired())]
 		pub fn demote_auth_expired(origin: OriginFor<T>, account: T::AccountId) -> DispatchResult {
 			ensure_authorized(origin)?;
-			let consumer_info = Self::validate_demotion(&account)?;
+			let mut consumer_info = Self::validate_demotion(&account)?;
 			if let Credibility::Person { alias, last_update, .. } = consumer_info.credibility {
-				let allowance = T::PersonStatementLimit::get()
-					.saturating_sub(T::LitePersonStatementLimit::get());
-				decrease_allowance_by(account.clone().into(), allowance);
-				Consumers::<T>::insert(
+				Self::set_consumer_allowance(
 					&account,
-					ConsumerInfo {
-						credibility: Credibility::Person { alias, last_update, demoted: true },
-						..consumer_info
-					},
+					&mut consumer_info,
+					T::LitePersonStatementLimit::get(),
 				);
+				consumer_info.credibility =
+					Credibility::Person { alias, last_update, demoted: true };
+				Consumers::<T>::insert(&account, consumer_info);
 			}
 			Self::deposit_event(Event::PersonDemoted { account });
 			Ok(())
@@ -795,10 +818,15 @@ pub mod pallet {
 
 			Self::validate_notification_registration(alias, &account_id)?;
 
-			increase_allowance_by(account_id.clone().into(), T::NotificationAllowance::get());
+			let allowance = T::NotificationAllowance::get();
+			increase_allowance_by(account_id.clone().into(), allowance.clone());
 			NotificationRegistrationByAlias::<T>::insert(
 				alias,
-				types::NotificationRegistration { account_id: account_id.clone(), reference },
+				types::NotificationRegistration {
+					account_id: account_id.clone(),
+					reference,
+					allowance: allowance.into(),
+				},
 			);
 			NotificationAliasByAccount::<T>::insert(&account_id, alias);
 
@@ -834,9 +862,15 @@ pub mod pallet {
 		) -> DispatchResultWithPostInfo {
 			ensure_authorized(origin)?;
 			let alias = Self::notification_alias_for_account(&account)?;
-			NotificationRegistrationByAlias::<T>::remove(alias);
+			let Some(registration) = NotificationRegistrationByAlias::<T>::take(alias) else {
+				log::error!(
+					target: LOG_TARGET,
+					"notification storage corruption: missing registration for alias {alias:?} mapped from account {account:?}",
+				);
+				return Err(Error::<T>::InvalidNotificationSequence.into());
+			};
 			NotificationAliasByAccount::<T>::remove(&account);
-			decrease_allowance_by(account.clone().into(), T::NotificationAllowance::get());
+			decrease_allowance_by(account.clone().into(), registration.allowance.into());
 
 			Self::deposit_event(Event::NotificationStmtUsageRemoved { account });
 			Ok(Pays::No.into())
@@ -847,7 +881,8 @@ pub mod pallet {
 		/// The origin must be `Origin::StmtStoreAlias`, produced by the `AsResources`
 		/// (`RegisterStatementStoreAllowance(..)`) transaction extension after proof validation.
 		/// On success, increases the statement allowance for `target_account` and stores the
-		/// mapping in `StatementStoreAllowances`.
+		/// mapping in `StatementStoreAllowances`. Fails if the slot already has an entry in this
+		/// period. [`Call::replace_statement_store_account`] moves a slot to another account.
 		///
 		/// Parameters:
 		/// * `period`: day number since Unix epoch. Must be in the accepted period window.
@@ -863,41 +898,73 @@ pub mod pallet {
 		) -> DispatchResultWithPostInfo {
 			let alias = Self::ensure_stmt_store_alias(origin)?;
 			let period_key = BigEndianU32::from(period);
-			let now = T::Clock::now().as_secs();
-
-			// If an entry already exists for this alias in this period, the cooldown
-			// since `existing.since` must have elapsed before it can be replaced.
-			if let Some(existing) = StatementStoreAllowances::<T>::get(period_key, alias) {
-				ensure!(
-					now > existing
-						.since
-						.saturating_add(T::StmtStoreReplacementCooldown::get() as u64),
-					Error::<T>::StmtStoreReplacementTooEarly
-				);
-				// Revoke the old allowance and clear the reverse lookup.
-				decrease_allowance_by(
-					existing.account_id.clone().into(),
-					T::AccountsApiAllowance::get(),
-				);
-				StmtStoreAllowanceByAccount::<T>::remove(
-					&existing.account_id,
-					(period_key, existing.seq, alias),
-				);
-			}
-
-			// Grant the statement store allowance to the target account.
-			increase_allowance_by(target_account.clone().into(), T::AccountsApiAllowance::get());
-			StatementStoreAllowances::<T>::insert(
-				period_key,
-				alias,
-				StmtStoreAllowanceEntry { account_id: target_account.clone(), seq, since: now },
+			// Sanity check, should be covered already by the extension granting the origin.
+			ensure!(
+				!StatementStoreAllowances::<T>::contains_key(period_key, alias),
+				Error::<T>::StmtStoreSlotAlreadyClaimed
 			);
-			StmtStoreAllowanceByAccount::<T>::insert(&target_account, (period_key, seq, alias), ());
+
+			Self::grant_stmt_store_slot(period_key, alias, seq, target_account.clone());
 			Self::deposit_event(Event::StmtStoreAllowanceSet {
 				alias,
 				period,
 				seq,
 				account: target_account,
+			});
+			Ok(().into())
+		}
+
+		/// Move a claimed statement store slot to another statement account.
+		///
+		/// The origin must be `Origin::StmtStoreHolder`, produced by the `AsResources`
+		/// (`ReplaceStatementStoreAccount(..)`) transaction extension after it verifies the
+		/// signature of the account that holds the slot. Revokes that account's allowance and
+		/// grants the current allowance to `new_account`.
+		///
+		/// The entry timestamp must be earlier than the current timestamp, so submit after a
+		/// block whose timestamp is later than the one in the entry.
+		///
+		/// Parameters:
+		/// * `period`: day number since Unix epoch. Must be the current period.
+		/// * `alias`: the alias the slot was claimed under. Must match the origin.
+		/// * `new_account`: statement account that takes over the slot.
+		/// * `since`: the timestamp recorded in the slot's entry. Must match the entry.
+		#[pallet::call_index(14)]
+		#[pallet::weight(<T as Config>::WeightInfo::replace_statement_store_account())]
+		pub fn replace_statement_store_account(
+			origin: OriginFor<T>,
+			period: u32,
+			alias: Alias,
+			new_account: T::AccountId,
+			since: u64,
+		) -> DispatchResultWithPostInfo {
+			ensure!(Self::ensure_stmt_store_holder(origin)? == alias, DispatchError::BadOrigin);
+			let period_key = BigEndianU32::from(period);
+			let existing = StatementStoreAllowances::<T>::get(period_key, alias)
+				.ok_or(Error::<T>::StmtStoreEntryNotFound)?;
+			// Sanity checks, should be covered already by the extension granting the origin.
+			ensure!(
+				existing.account_id != new_account,
+				Error::<T>::StmtStoreReplacementSameAccount
+			);
+			ensure!(existing.since == since, Error::<T>::StmtStoreReplacementSinceMismatch);
+			ensure!(
+				T::Clock::now().as_secs() > existing.since,
+				Error::<T>::StmtStoreReplacementTooEarly
+			);
+
+			decrease_allowance_by(existing.account_id.clone().into(), existing.allowance.into());
+			StmtStoreAllowanceByAccount::<T>::remove(
+				&existing.account_id,
+				(period_key, existing.seq, alias),
+			);
+			Self::grant_stmt_store_slot(period_key, alias, existing.seq, new_account.clone());
+			Self::deposit_event(Event::StmtStoreAccountReplaced {
+				alias,
+				period,
+				seq: existing.seq,
+				previous_account: existing.account_id,
+				new_account,
 			});
 			Ok(().into())
 		}
@@ -927,14 +994,12 @@ pub mod pallet {
 			for (alias, entry) in
 				StatementStoreAllowances::<T>::drain_prefix(period_key).take(limit as usize)
 			{
-				decrease_allowance_by(
-					entry.account_id.clone().into(),
-					T::AccountsApiAllowance::get(),
-				);
+				decrease_allowance_by(entry.account_id.clone().into(), entry.allowance.into());
 				StmtStoreAllowanceByAccount::<T>::remove(
 					entry.account_id,
 					(period_key, entry.seq, alias),
 				);
+				T::OnStmtStoreSlotCleared::on_cleared(&alias);
 				count = count.saturating_add(1);
 			}
 
@@ -1077,11 +1142,6 @@ pub mod pallet {
 			T::StmtStoreCleanupLimit::get()
 		}
 
-		/// Returns the current value of [`Config::StmtStoreReplacementCooldown`].
-		pub fn get_stmt_store_replacement_cooldown() -> u32 {
-			T::StmtStoreReplacementCooldown::get()
-		}
-
 		/// Returns the current value of [`Config::StmtStoreGraceWindow`].
 		pub fn get_stmt_store_grace_window() -> u32 {
 			T::StmtStoreGraceWindow::get()
@@ -1097,9 +1157,41 @@ pub mod pallet {
 			T::LiteNotificationSlotsPerPeriod::get()
 		}
 
+		/// Returns the current value of [`Config::AccountsApiAllowance`].
+		pub fn get_accounts_api_allowance() -> StatementAllowance {
+			T::AccountsApiAllowance::get()
+		}
+
+		/// Returns the current value of [`Config::NotificationAllowance`].
+		pub fn get_notification_allowance() -> StatementAllowance {
+			T::NotificationAllowance::get()
+		}
+
+		/// Returns the current value of [`Config::LitePersonStatementLimit`].
+		pub fn get_lite_person_statement_limit() -> StatementAllowance {
+			T::LitePersonStatementLimit::get()
+		}
+
+		/// Returns the current value of [`Config::PersonStatementLimit`].
+		///
+		/// The value is the whole limit of a person. It includes the lite person limit.
+		pub fn get_person_statement_limit() -> StatementAllowance {
+			T::PersonStatementLimit::get()
+		}
+
 		/// Returns the current value of [`Config::LongTermStorageClaimsPerPeriod`].
 		pub fn get_long_term_storage_claims_per_period() -> u8 {
 			T::LongTermStorageClaimsPerPeriod::get()
+		}
+
+		/// Returns the current value of [`Config::LongTermStorageAllowanceForPeople`].
+		pub fn get_long_term_storage_allowance_for_people() -> LongTermStorageAllocation {
+			T::LongTermStorageAllowanceForPeople::get()
+		}
+
+		/// Returns the current value of [`Config::LongTermStorageAllowanceForLitePeople`].
+		pub fn get_long_term_storage_allowance_for_lite_people() -> LongTermStorageAllocation {
+			T::LongTermStorageAllowanceForLitePeople::get()
 		}
 
 		/// Returns the current value of [`Config::LongTermStorageCleanupLimit`].
@@ -1301,6 +1393,29 @@ pub mod pallet {
 			Self::build_context(personhood::statement_store_slot(period, seq))
 		}
 
+		/// Grant the current accounts API allowance to `target_account` for a statement store
+		/// slot and record the entry and its reverse lookup.
+		fn grant_stmt_store_slot(
+			period_key: BigEndianU32,
+			alias: Alias,
+			seq: u32,
+			target_account: T::AccountId,
+		) {
+			let allowance = T::AccountsApiAllowance::get();
+			increase_allowance_by(target_account.clone().into(), allowance.clone());
+			StatementStoreAllowances::<T>::insert(
+				period_key,
+				alias,
+				StmtStoreAllowanceEntry {
+					account_id: target_account.clone(),
+					seq,
+					since: T::Clock::now().as_secs(),
+					allowance: allowance.into(),
+				},
+			);
+			StmtStoreAllowanceByAccount::<T>::insert(&target_account, (period_key, seq, alias), ());
+		}
+
 		/// Compute the statement store period from a timestamp.
 		///
 		/// The period is the day number since the Unix epoch (`now_secs / 86400`).
@@ -1329,6 +1444,13 @@ pub mod pallet {
 		fn ensure_stmt_store_alias(origin: OriginFor<T>) -> Result<Alias, DispatchError> {
 			match origin.into_caller().try_into() {
 				Ok(Origin::StmtStoreAlias(alias)) => Ok(alias),
+				_ => Err(DispatchError::BadOrigin),
+			}
+		}
+
+		fn ensure_stmt_store_holder(origin: OriginFor<T>) -> Result<Alias, DispatchError> {
+			match origin.into_caller().try_into() {
+				Ok(Origin::StmtStoreHolder(alias)) => Ok(alias),
 				_ => Err(DispatchError::BadOrigin),
 			}
 		}
@@ -1479,18 +1601,47 @@ pub mod pallet {
 		) -> Result<(), Error<T>> {
 			// Must not already be registered.
 			ensure!(!Consumers::<T>::contains_key(&account), Error::<T>::AlreadyRegistered);
+			// A new lite person has been registered, so the initial allowance should be given.
+			let allowance = T::LitePersonStatementLimit::get();
+			increase_allowance_by(account.clone().into(), allowance.clone());
 			// Set the consumer's record.
 			Consumers::<T>::insert(
 				&account,
-				ConsumerInfo { identifier_key, credibility: Credibility::Lite },
+				ConsumerInfo {
+					identifier_key,
+					credibility: Credibility::Lite,
+					allowance: allowance.into(),
+				},
 			);
 			frame_system::Pallet::<T>::inc_sufficients(&account);
 
-			// A new lite person has been registered, so the initial allowance should be given
-			increase_allowance_by(account.clone().into(), T::LitePersonStatementLimit::get());
-
 			Self::deposit_event(Event::LitePersonRegistered { account });
 			Ok(())
+		}
+
+		/// Replace the personhood statement allowance of `account` with `allowance` and record it
+		/// in `info`. The caller writes `info` back to [`Consumers`].
+		///
+		/// It grants before it revokes, because a depleted dimension removes the whole allowance
+		/// of the account.
+		fn set_consumer_allowance(
+			account: &T::AccountId,
+			info: &mut ConsumerInfo,
+			allowance: StatementAllowance,
+		) {
+			increase_allowance_by(account.clone().into(), allowance.clone());
+			decrease_allowance_by(account.clone().into(), info.allowance.clone().into());
+			info.allowance = allowance.into();
+		}
+
+		/// The personhood statement allowance that a consumer with `credibility` holds under the
+		/// current limits.
+		pub(crate) fn credibility_allowance(credibility: &Credibility) -> StatementAllowance {
+			match credibility {
+				Credibility::Person { demoted: false, .. } => T::PersonStatementLimit::get(),
+				Credibility::Lite | Credibility::Person { demoted: true, .. } =>
+					T::LitePersonStatementLimit::get(),
+			}
 		}
 
 		fn validate_demotion(account: &T::AccountId) -> Result<ConsumerInfo, Error<T>> {

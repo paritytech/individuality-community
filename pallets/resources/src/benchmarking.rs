@@ -19,15 +19,20 @@
 #![allow(unused)]
 
 use super::*;
-use crate::Pallet as Resources;
+use crate::{
+	migration::{self, v1::RecordGrantedAllowances, v2::RecordConsumerAllowances},
+	Pallet as Resources,
+};
 use codec::{Decode, Encode};
 use core::time::Duration;
 use frame_benchmarking::v2::{benchmarks, *};
 use frame_support::{
 	assert_ok,
 	dispatch::{DispatchInfo, PostDispatchInfo},
+	migrations::SteppedMigration,
 	pallet_prelude::Authorize,
-	traits::{EnsureOrigin, IsSubType},
+	traits::{EnsureOrigin, IsSubType, StorageVersion},
+	weights::WeightMeter,
 	BoundedVec,
 };
 use frame_system::{pallet_prelude::BlockNumberFor, RawOrigin as SystemOrigin};
@@ -179,7 +184,11 @@ mod benches {
 		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(1000));
 
 		let (lite_account, _) = <T as Config>::BenchmarkHelper::sign_message(b"mock");
-		let info = ConsumerInfo { identifier_key, credibility: Credibility::Lite };
+		let info = ConsumerInfo {
+			identifier_key,
+			credibility: Credibility::Lite,
+			allowance: T::LitePersonStatementLimit::get().into(),
+		};
 		Consumers::<T>::insert(&lite_account, info);
 		frame_system::Pallet::<T>::inc_sufficients(&lite_account);
 
@@ -214,7 +223,11 @@ mod benches {
 			panic!("origin was created with `try_successful_origin`; qed");
 		};
 
-		let info = ConsumerInfo { identifier_key, credibility: Credibility::Lite };
+		let info = ConsumerInfo {
+			identifier_key,
+			credibility: Credibility::Lite,
+			allowance: T::LitePersonStatementLimit::get().into(),
+		};
 		Consumers::<T>::insert(&account, info);
 		frame_system::Pallet::<T>::inc_sufficients(&account);
 
@@ -227,7 +240,7 @@ mod benches {
 			1000 + T::PersonAuthDuration::get() as u64 + 1,
 		));
 
-		// Demote the person so we benchmark the worst case (was_demoted path).
+		// Demote the person so the touch replaces a different allowance.
 		assert_ok!(Pallet::<T>::demote_auth_expired(
 			SystemOrigin::Authorized.into(),
 			account.clone()
@@ -260,6 +273,7 @@ mod benches {
 		let consumer_info = ConsumerInfo {
 			identifier_key: [0u8; 65],
 			credibility: Credibility::Person { alias, last_update: 0, demoted: false },
+			allowance: T::PersonStatementLimit::get().into(),
 		};
 		Consumers::<T>::insert(&caller, consumer_info);
 
@@ -285,10 +299,12 @@ mod benches {
 		let consumer_info = ConsumerInfo {
 			identifier_key: [0u8; 65],
 			credibility: Credibility::Person { alias, last_update: 0, demoted: false },
+			allowance: T::PersonStatementLimit::get().into(),
 		};
 		let mut post_consumer_info = consumer_info.clone();
 		post_consumer_info.credibility =
 			Credibility::Person { alias, last_update: 0, demoted: true };
+		post_consumer_info.allowance = post_allowance.clone().into();
 		Consumers::<T>::insert(&account, consumer_info);
 		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(
 			T::PersonAuthDuration::get() as u64 + 1,
@@ -312,6 +328,7 @@ mod benches {
 			ConsumerInfo {
 				identifier_key: [0u8; 65],
 				credibility: Credibility::Person { alias, last_update: 0, demoted: false },
+				allowance: T::PersonStatementLimit::get().into(),
 			},
 		);
 		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(
@@ -530,8 +547,6 @@ mod benches {
 
 	#[benchmark]
 	fn set_statement_store_account() -> Result<(), BenchmarkError> {
-		// Worst case: replacement of an existing entry after the cooldown has elapsed.
-		// This exercises the read-existing + revoke-old + insert-new code path.
 		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(
 			pallet::SECONDS_PER_DAY + 1000,
 		));
@@ -541,26 +556,6 @@ mod benches {
 		let seq = 0u32;
 		let alias: Alias = [10u8; 32];
 		let period_key = indiv_support::utils::BigEndianU32::from(period);
-
-		// Pre-populate an existing entry with the same alias and a different target.
-		let old_target: T::AccountId = account("old-target", 0, 0);
-		let old_seq = 1u32;
-		let initial_since = <T as Config>::Clock::now().as_secs();
-		increase_allowance_by(old_target.clone().into(), T::AccountsApiAllowance::get().into());
-		StatementStoreAllowances::<T>::insert(
-			period_key,
-			alias,
-			crate::types::StmtStoreAllowanceEntry {
-				account_id: old_target.clone(),
-				seq: old_seq,
-				since: initial_since,
-			},
-		);
-		StmtStoreAllowanceByAccount::<T>::insert(&old_target, (period_key, old_seq, alias), ());
-
-		// Advance past the replacement cooldown.
-		let cooldown = T::StmtStoreReplacementCooldown::get() as u64;
-		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(initial_since + cooldown + 1));
 
 		let origin =
 			<T as frame_system::Config>::RuntimeOrigin::from(crate::Origin::StmtStoreAlias(alias));
@@ -575,13 +570,64 @@ mod benches {
 		assert_eq!(entry.seq, seq);
 		assert_eq!(
 			StmtStoreAllowanceByAccount::<T>::get(&target_account, (period_key, seq, alias)),
-			Some(()),
+			Some(())
 		);
-		// Old reverse lookup must be gone.
+		assert_eq!(get_allowance(target_account.into()), T::AccountsApiAllowance::get());
+
+		Ok(())
+	}
+
+	#[benchmark]
+	fn replace_statement_store_account() -> Result<(), BenchmarkError> {
+		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(
+			pallet::SECONDS_PER_DAY + 1000,
+		));
+
+		let period =
+			Pallet::<T>::stmt_store_period_from_timestamp(<T as Config>::Clock::now().as_secs());
+		let seq = 1u32;
+		let alias: Alias = [10u8; 32];
+		let period_key = indiv_support::utils::BigEndianU32::from(period);
+
+		let old_target: T::AccountId = account("old-target", 0, 0);
+		let initial_since = <T as Config>::Clock::now().as_secs();
+		increase_allowance_by(old_target.clone().into(), T::AccountsApiAllowance::get().into());
+		StatementStoreAllowances::<T>::insert(
+			period_key,
+			alias,
+			crate::types::StmtStoreAllowanceEntry {
+				account_id: old_target.clone(),
+				seq,
+				since: initial_since,
+				allowance: T::AccountsApiAllowance::get().into(),
+			},
+		);
+		StmtStoreAllowanceByAccount::<T>::insert(&old_target, (period_key, seq, alias), ());
+
+		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(initial_since + 1));
+
+		let origin =
+			<T as frame_system::Config>::RuntimeOrigin::from(crate::Origin::StmtStoreHolder(alias));
+		let new_account: T::AccountId = whitelisted_caller();
+
+		#[extrinsic_call]
+		_(origin, period, alias, new_account.clone(), initial_since);
+
+		let entry = StatementStoreAllowances::<T>::get(period_key, alias)
+			.expect("allowance entry should be stored");
+		assert_eq!(entry.account_id, new_account.clone());
+		assert_eq!(entry.seq, seq);
 		assert_eq!(
-			StmtStoreAllowanceByAccount::<T>::get(&old_target, (period_key, old_seq, alias)),
-			None,
+			StmtStoreAllowanceByAccount::<T>::get(&new_account, (period_key, seq, alias)),
+			Some(())
 		);
+		assert_eq!(
+			StmtStoreAllowanceByAccount::<T>::get(&old_target, (period_key, seq, alias)),
+			None
+		);
+		assert_eq!(get_allowance(old_target.into()), StatementAllowance::default());
+		assert_eq!(get_allowance(new_account.into()), T::AccountsApiAllowance::get());
+
 		Ok(())
 	}
 
@@ -639,7 +685,12 @@ mod benches {
 		StatementStoreAllowances::<T>::insert(
 			past_period_key,
 			alias,
-			crate::types::StmtStoreAllowanceEntry { account_id: acc.clone(), seq: 0, since: 0 },
+			crate::types::StmtStoreAllowanceEntry {
+				account_id: acc.clone(),
+				seq: 0,
+				since: 0,
+				allowance: T::AccountsApiAllowance::get().into(),
+			},
 		);
 		StmtStoreAllowanceByAccount::<T>::insert(&acc, (past_period_key, 0u32, alias), ());
 
@@ -663,8 +714,6 @@ mod benches {
 
 	#[benchmark]
 	fn as_stmt_store_allowance_tx_ext() -> Result<(), BenchmarkError> {
-		// Worst case: extension validates a replacement proof, which performs the extra
-		// storage read of the existing entry to check the cooldown.
 		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(
 			pallet::SECONDS_PER_DAY + 1000,
 		));
@@ -699,24 +748,6 @@ mod benches {
 			indiv_pallet_people::CryptoOf::<T>::create(commitment, &secret, &context, &msg)
 				.map_err(|_| BenchmarkError::Stop("failed to create lite proof"))?;
 
-		// Pre-populate an existing entry under the same alias so the extension exercises
-		// the cooldown branch.
-		let period_key = indiv_support::utils::BigEndianU32::from(period);
-		let initial_since = <T as Config>::Clock::now().as_secs();
-		let existing_target: T::AccountId = account("existing-target", 0, 0);
-		StatementStoreAllowances::<T>::insert(
-			period_key,
-			alias,
-			crate::types::StmtStoreAllowanceEntry {
-				account_id: existing_target,
-				seq: 1,
-				since: initial_since,
-			},
-		);
-		// Advance past the replacement cooldown so validation succeeds.
-		let cooldown = T::StmtStoreReplacementCooldown::get() as u64;
-		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(initial_since + cooldown + 1));
-
 		let tx_ext = crate::extension::AsResources::<T>::new(Some(
 			crate::extension::AsResourcesInfo::RegisterStatementStoreAllowance(
 				proof,
@@ -724,6 +755,59 @@ mod benches {
 				0,
 				crate::types::MembershipCollection::LitePeople,
 			),
+		));
+		let len = call.encode().len();
+
+		#[block]
+		{
+			tx_ext
+				.test_run(SystemOrigin::None.into(), &call, &Default::default(), len, 0, |_| {
+					Ok(Default::default())
+				})
+				.unwrap()?;
+		}
+
+		Ok(())
+	}
+
+	#[benchmark]
+	fn as_replace_stmt_store_account_tx_ext() -> Result<(), BenchmarkError> {
+		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(
+			pallet::SECONDS_PER_DAY + 1000,
+		));
+		let period =
+			Pallet::<T>::stmt_store_period_from_timestamp(<T as Config>::Clock::now().as_secs());
+		let seq = 0u32;
+		let alias: Alias = [10u8; 32];
+		let period_key = indiv_support::utils::BigEndianU32::from(period);
+
+		let (holder, _) = <T as Config>::BenchmarkHelper::sign_message(b"mock");
+		let initial_since = <T as Config>::Clock::now().as_secs();
+		StatementStoreAllowances::<T>::insert(
+			period_key,
+			alias,
+			crate::types::StmtStoreAllowanceEntry {
+				account_id: holder,
+				seq,
+				since: initial_since,
+				allowance: T::AccountsApiAllowance::get().into(),
+			},
+		);
+		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(initial_since + 1));
+
+		let new_account: T::AccountId = account("new-target", 0, 0);
+		let call: <T as frame_system::Config>::RuntimeCall =
+			crate::Call::<T>::replace_statement_store_account {
+				period,
+				alias,
+				new_account: new_account.clone(),
+				since: initial_since,
+			}
+			.into();
+		let msg = TxBaseImplication((0u8, &call)).using_encoded(sp_io::hashing::blake2_256);
+		let (_, signature) = <T as Config>::BenchmarkHelper::sign_message(&msg);
+		let tx_ext = crate::extension::AsResources::<T>::new(Some(
+			crate::extension::AsResourcesInfo::ReplaceStatementStoreAccount(signature),
 		));
 		let len = call.encode().len();
 
@@ -914,48 +998,150 @@ mod benches {
 	}
 
 	#[benchmark]
-	fn migrate_v1_translate_consumer() -> Result<(), BenchmarkError> {
-		use crate::migration::{v0, MigrateV0ToV1};
-
+	fn migrate_stmt_store_allowance_step() {
 		let account: T::AccountId = whitelisted_caller();
-		v0::Consumers::<T>::insert(
-			&account,
-			v0::ConsumerInfo {
-				identifier_key: [0u8; 65],
-				full_username: Some(BoundedVec::truncate_from([b'b'; 32].to_vec())),
-				lite_username: BoundedVec::truncate_from([b'a'; 32].to_vec()),
-				credibility: Credibility::Person {
-					alias: [1u8; 32],
-					last_update: 0,
-					demoted: false,
+		for i in 0..2u8 {
+			migration::v1::v0::StatementStoreAllowances::<T>::insert(
+				indiv_support::utils::BigEndianU32::from(i as u32),
+				[30u8 + i; 32],
+				migration::v1::v0::StmtStoreAllowanceEntry {
+					account_id: account.clone(),
+					seq: 0,
+					since: 0,
 				},
-			},
-		);
+			);
+		}
+		StorageVersion::new(0).put::<Pallet<T>>();
+		let mut keys = migration::v1::v0::StatementStoreAllowances::<T>::iter_keys();
+		let first = keys.next().expect("two entries are seeded");
+		let second = keys.next().expect("two entries are seeded");
+		let mut meter =
+			WeightMeter::with_limit(<T as Config>::WeightInfo::migrate_stmt_store_allowance_step());
+		let start = Some(migration::v1::Cursor::StmtStore(Some(first)));
+		let cursor;
 
 		#[block]
 		{
-			MigrateV0ToV1::<T>::translate_next(None);
+			cursor = RecordGrantedAllowances::<T>::step(start, &mut meter).unwrap();
 		}
 
-		assert!(Consumers::<T>::get(&account).is_some());
-		Ok(())
+		assert_eq!(cursor, Some(migration::v1::Cursor::StmtStore(Some(second))));
+		assert_eq!(
+			StatementStoreAllowances::<T>::get(second.0, second.1),
+			Some(crate::types::StmtStoreAllowanceEntry {
+				account_id: account,
+				seq: 0,
+				since: 0,
+				allowance: T::AccountsApiAllowance::get().into(),
+			})
+		);
 	}
 
 	#[benchmark]
-	fn migrate_v1_clear_username_entry() -> Result<(), BenchmarkError> {
-		use crate::migration::v0;
-
+	fn migrate_notification_registration_step() {
 		let account: T::AccountId = whitelisted_caller();
-		let username: v0::Username = BoundedVec::truncate_from([b'a'; 32].to_vec());
-		v0::UsernameOwnerOf::<T>::insert(&username, &account);
+		let reference = crate::types::NotificationReference { period: 1, seq: 0 };
+		for i in 0..2u8 {
+			migration::v1::v0::NotificationRegistrationByAlias::<T>::insert(
+				[32u8 + i; 32],
+				migration::v1::v0::NotificationRegistration {
+					account_id: account.clone(),
+					reference,
+				},
+			);
+		}
+		StorageVersion::new(0).put::<Pallet<T>>();
+		let mut keys = migration::v1::v0::NotificationRegistrationByAlias::<T>::iter_keys();
+		let first = keys.next().expect("two registrations are seeded");
+		let second = keys.next().expect("two registrations are seeded");
+		let mut meter = WeightMeter::with_limit(
+			<T as Config>::WeightInfo::migrate_notification_registration_step(),
+		);
+		let start = Some(migration::v1::Cursor::Notification(Some(first)));
+		let cursor;
 
 		#[block]
 		{
-			v0::UsernameOwnerOf::<T>::clear(1, None);
+			cursor = RecordGrantedAllowances::<T>::step(start, &mut meter).unwrap();
 		}
 
-		assert!(!v0::UsernameOwnerOf::<T>::contains_key(&username));
-		Ok(())
+		assert_eq!(cursor, Some(migration::v1::Cursor::Notification(Some(second))));
+		assert_eq!(
+			NotificationRegistrationByAlias::<T>::get(second),
+			Some(crate::types::NotificationRegistration {
+				account_id: account,
+				reference,
+				allowance: T::NotificationAllowance::get().into(),
+			})
+		);
+	}
+
+	#[benchmark]
+	fn migrate_username_entry_step() {
+		// The largest username storage entry is a reservation queue of 10 accounts. No runtime
+		// configured a longer queue.
+		let queue = (0..10)
+			.map(|i| (account::<T::AccountId>("reserver", i, 0), 0u64))
+			.collect::<alloc::vec::Vec<_>>();
+		for i in 0..2u8 {
+			migration::v2::v1::UsernameReservationQueue::<T>::insert(
+				migration::v2::v1::Username::try_from([b'a' + i; 32].to_vec()).unwrap(),
+				queue.clone(),
+			);
+		}
+		StorageVersion::new(1).put::<Pallet<T>>();
+		let mut meter =
+			WeightMeter::with_limit(<T as Config>::WeightInfo::migrate_username_entry_step());
+		let start = Some(migration::v2::Cursor::UsernameReservationQueue);
+		let cursor;
+
+		#[block]
+		{
+			cursor = RecordConsumerAllowances::<T>::step(start, &mut meter).unwrap();
+		}
+
+		assert_eq!(cursor, Some(migration::v2::Cursor::UsernameReservationQueue));
+		assert_eq!(migration::v2::v1::UsernameReservationQueue::<T>::iter_keys().count(), 1);
+	}
+
+	#[benchmark]
+	fn migrate_consumer_allowances_step() {
+		let credibility = Credibility::Person { alias: [1u8; 32], last_update: 0, demoted: false };
+		let username = migration::v2::v1::Username::try_from([b'a'; 32].to_vec()).unwrap();
+		for i in 0..2u8 {
+			migration::v2::v1::Consumers::<T>::insert(
+				account::<T::AccountId>("consumer", i.into(), 0),
+				migration::v2::v1::ConsumerInfo {
+					identifier_key: [0u8; 65],
+					full_username: Some(username.clone()),
+					lite_username: username.clone(),
+					credibility: credibility.clone(),
+				},
+			);
+		}
+		StorageVersion::new(1).put::<Pallet<T>>();
+		let mut keys = migration::v2::v1::Consumers::<T>::iter_keys();
+		let first = keys.next().expect("two consumers are seeded");
+		let second = keys.next().expect("two consumers are seeded");
+		let mut meter =
+			WeightMeter::with_limit(<T as Config>::WeightInfo::migrate_consumer_allowances_step());
+		let start = Some(migration::v2::Cursor::Consumers(Some(first)));
+		let cursor;
+
+		#[block]
+		{
+			cursor = RecordConsumerAllowances::<T>::step(start, &mut meter).unwrap();
+		}
+
+		assert_eq!(cursor, Some(migration::v2::Cursor::Consumers(Some(second.clone()))));
+		assert_eq!(
+			Consumers::<T>::get(&second),
+			Some(ConsumerInfo {
+				identifier_key: [0u8; 65],
+				credibility,
+				allowance: T::PersonStatementLimit::get().into(),
+			})
+		);
 	}
 
 	impl_benchmark_test_suite!(Pallet, crate::mock::new_test_ext(), crate::mock::Test);
