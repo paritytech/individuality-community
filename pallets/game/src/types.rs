@@ -531,7 +531,7 @@ impl GroupsSetting {
 }
 
 /// The maximum number of airdrop events that can be scheduled alongside one game.
-pub const MAX_GAME_AIRDROPS: u8 = 16;
+pub const MAX_GAME_AIRDROPS: u8 = 1;
 
 /// One airdrop event to schedule alongside a game, with its timing relative to the game play
 /// time.
