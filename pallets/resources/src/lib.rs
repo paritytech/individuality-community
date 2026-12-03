@@ -390,37 +390,26 @@ pub mod pallet {
 
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
-	// Index 5 and index 7 are not in use. They were the indices of the username events.
 	pub enum Event<T: Config> {
 		/// A person has registered as a consumer.
-		#[codec(index = 0)]
 		PersonRegistered { alias: Alias, account: T::AccountId },
 		/// A lite person has registered as a consumer.
-		#[codec(index = 1)]
 		LitePersonRegistered { account: T::AccountId },
 		/// Notification statement usage has been assigned for a sequence.
-		#[codec(index = 2)]
 		NotificationStmtUsageSet { alias: Alias, period: u32, seq: u8, account: T::AccountId },
 		/// Notification statement usage has been removed.
-		#[codec(index = 3)]
 		NotificationStmtUsageRemoved { account: T::AccountId },
 		/// A person's authorization was touched.
-		#[codec(index = 4)]
 		PersonAuthorizationTouched { account: T::AccountId },
 		/// A consumer's identifier key was updated.
-		#[codec(index = 6)]
 		IdentifierKeyUpdated { account: T::AccountId },
 		/// An anonymous statement store allowance was granted.
-		#[codec(index = 8)]
 		StmtStoreAllowanceSet { alias: Alias, period: u32, seq: u32, account: T::AccountId },
 		/// Expired statement store allowances were cleaned up.
-		#[codec(index = 9)]
 		StmtStoreAllowancesCleared { period: u32, first_key: Alias, count: u32 },
 		/// A full person was demoted due to expired authorization.
-		#[codec(index = 10)]
 		PersonDemoted { account: T::AccountId },
 		/// Long-term storage has been claimed for an account.
-		#[codec(index = 11)]
 		LongTermStorageClaimed {
 			alias: Alias,
 			period: u32,
@@ -430,7 +419,6 @@ pub mod pallet {
 		},
 		/// A long-term storage claim was accepted but the downstream allocation failed. The alias
 		/// is still marked spent for the period.
-		#[codec(index = 12)]
 		LongTermStorageAllocationFailed {
 			alias: Alias,
 			period: u32,
@@ -439,10 +427,8 @@ pub mod pallet {
 			collection: MembershipCollection,
 		},
 		/// Expired long-term storage aliases have been cleared for a period.
-		#[codec(index = 13)]
 		LongTermStorageAliasesCleared { period: u32, count: u32 },
 		/// The statement account holding a statement store slot was replaced.
-		#[codec(index = 14)]
 		StmtStoreAccountReplaced {
 			alias: Alias,
 			period: u32,
