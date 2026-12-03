@@ -41,7 +41,8 @@ pragma solidity ^0.8.30;
 /// contract checks that @custom:function ownerOf returns `address(this)` and does not wait for an
 /// event. A contract that credits senders records each claimant before the push, when
 /// @custom:function ownerOf still returns the claimant, and credits only tokens it has a record
-/// for. Anyone can raise a contract's @custom:function balanceOf and extend its
+/// for. It refuses a record while @custom:function locked returns true, because the pledgee of a
+/// pledged token can seize it in. Anyone can raise a contract's @custom:function balanceOf and extend its
 /// @custom:function tokenOfOwnerByIndex list, so a contract does not base its logic on either.
 /// Approvals are not supported, so @custom:function approve and @custom:function setApprovalForAll revert, @custom:function getApproved
 /// returns the zero address and @custom:function isApprovedForAll returns false.

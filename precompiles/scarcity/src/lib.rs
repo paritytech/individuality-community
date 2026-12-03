@@ -183,6 +183,10 @@
 //!   contract checks that `ownerOf(tokenId)` names it and that the nonce is one above the record. A
 //!   token that moved again, for example in a sale, gets no credit.
 //! - A failed fee-less dispatch also raises the nonce, so the claimant then records again.
+//! - The contract refuses a record while `locked()` answers true. The claimant cannot push such a
+//!   token, and the pledgee of a pledged token can seize it into the contract, which the nonce
+//!   check cannot tell from a push. A pledge raises the nonce, so a record made before the pledge
+//!   never matches a later seize.
 //!
 //! The `StakeVault` fixture in `indiv-precompile-fixtures` follows these rules.
 //!

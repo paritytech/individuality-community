@@ -5919,6 +5919,7 @@ mod evm_fixture {
 				returns (address player, uint64 stateNonce, uint8 status);
 
 			error NotHolder();
+			error TokenLocked();
 			error NotReserved();
 			error NotReceived();
 			error NotStaker();
@@ -6069,6 +6070,58 @@ mod evm_fixture {
 				IStakeVault::NotHolder {},
 			);
 			assert_eq!(world.entry(token), (Address::ZERO, 0));
+		});
+	}
+
+	/// A pledgee seizes into the vault, but the vault never credits the holder for it. The holder
+	/// cannot reserve a pledged token, and a reservation made before the pledge does not match the
+	/// seize, because the pledge raises the nonce.
+	#[test]
+	fn stake_vault_never_credits_a_seize_to_the_holder() {
+		let code = fixture_code("StakeVault");
+		new_test_ext().execute_with(|| {
+			MockNow::set(PLEDGE_NOW);
+			let world = StakeWorld::new(code);
+			let (_, early, early_token) = world.player(0xB1);
+			let (_, late, late_token) = world.player(0xB2);
+			world.reserve(&early, early_token);
+			for holder in [&early, &late] {
+				let nft = NftsByOwner::<Test>::take(holder).unwrap();
+				let origin = RuntimeOrigin::from(indiv_pallet_scarcity::Origin::<Test>::Nft {
+					owner: holder.clone(),
+					nft,
+				});
+				assert_ok!(Scarcity::pledge(origin, world.alice.clone(), PLEDGE_UNTIL));
+			}
+
+			world.reverts_with(
+				&late,
+				IStakeVault::reserveCall { tokenId: U256::from(late_token) }.abi_encode(),
+				IStakeVault::TokenLocked {},
+			);
+			for token in [early_token, late_token] {
+				call_ok(
+					&world.alice,
+					collection_address(world.collection),
+					IScarcityCollection::seizeCall {
+						tokenId: U256::from(token),
+						to: alloy_address(world.vault),
+					}
+					.abi_encode(),
+				);
+				assert_eq!(
+					Instances::<Test>::get(token),
+					Some(Location::Contract {
+						holder: contract_account(world.vault),
+						collection: world.collection
+					})
+				);
+				world.reverts_with(
+					&world.alice,
+					StakeWorld::confirm_input(&[token]),
+					IStakeVault::NotReserved {},
+				);
+			}
 		});
 	}
 
