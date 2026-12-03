@@ -22,10 +22,10 @@ import type { PeopleApi, Submit, Sudo, Untyped } from "./chain.ts";
  * The granularity of the chain's clock, in seconds.
  *
  * Every game deadline is compared against `UnixTime::now()`, the block timestamp. On this network
- * that timestamp advances in 12-second jumps. Two parachain blocks share a value, then it steps. A
- * phase is measured in ticks of this size, not in blocks.
+ * that timestamp advances in 24-second jumps. Four parachain blocks share a value, then it steps.
+ * A phase is measured in ticks of this size, not in blocks.
  */
-export const CLOCK_TICK = 12;
+export const CLOCK_TICK = 24;
 
 /**
  * Game phase durations in seconds, expressed in whole clock ticks.
