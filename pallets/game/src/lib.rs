@@ -1042,7 +1042,7 @@ pub mod pallet {
 		///
 		/// A new or archived account signs up with [`Pallet::sign_up_with_account_lite_invite`].
 		///
-		/// `airdrops` enters the player into the airdrop draws of the game, see [`AirdropVrfs`].
+		/// `airdrops` enters the player into the airdrop draw of the game, see [`AirdropVrfs`].
 		///
 		/// The origin must be signed by an account, or, be signed by an account and use
 		/// `ScoreAsParticipant` extension.
@@ -1083,7 +1083,7 @@ pub mod pallet {
 		///   message is the `blake2_256` hash of `"pop:game:stmt_account_for_alias:"` concatenated
 		///   to the alias. The base of the message is in `proof_of_ownership_msg_base`. The
 		///   statement account signs [`Pallet::account_signing_payload`] of the hash.
-		/// - `airdrops`: the entries into the airdrop draws of the game, see [`AirdropVrfs`].
+		/// - `airdrops`: the entry into the airdrop draw of the game, see [`AirdropVrfs`].
 		#[pallet::call_index(2)]
 		#[pallet::weight(<T as Config>::WeightInfo::sign_up_with_alias(
 			airdrops.as_ref().map_or(0, AirdropVrfs::count) as u32
@@ -1117,7 +1117,7 @@ pub mod pallet {
 		/// A lite person invites one account, ever: the first account they sign up this way is the
 		/// only one they can play with, even after it stopped playing.
 		///
-		/// `airdrops` enters the player into the airdrop draws of the game, see [`AirdropVrfs`].
+		/// `airdrops` enters the player into the airdrop draw of the game, see [`AirdropVrfs`].
 		#[pallet::call_index(21)]
 		#[pallet::weight(<T as Config>::WeightInfo::sign_up_with_account_lite_invite(
 			airdrops.as_ref().map_or(0, AirdropVrfs::count) as u32

@@ -1582,7 +1582,7 @@ pub fn sign_up_with_lite_invite(
 }
 
 /// Signs the new or archived `account` up for the current game with a lite invite, and enters it
-/// into the airdrop draws with `airdrops`.
+/// into the airdrop draw with `airdrops`.
 ///
 /// Each account has its own lite person, whose alias is the bytes of the account.
 pub fn sign_up_with_lite_invite_for_airdrops(

@@ -5827,15 +5827,15 @@ mod airdrop {
 		});
 	}
 
-	// The airdrop entries are optional, also when the game schedules airdrops.
+	// The airdrop entry is optional, also when the game schedules an airdrop.
 	#[test]
-	fn lite_invite_accepts_no_airdrop_with_scheduled_events() {
+	fn lite_invite_accepts_no_airdrop_with_a_scheduled_event() {
 		new_test_ext().execute_with(|| {
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(2),
+				airdrops: test_airdrops(1),
 				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
@@ -6282,67 +6282,65 @@ mod airdrop {
 	}
 
 	#[test]
-	fn cancel_game_cancels_all_scheduled_airdrops() {
+	fn cancel_game_cancels_the_scheduled_airdrop() {
 		new_test_ext().execute_with(|| {
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(3),
+				airdrops: test_airdrops(1),
 				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
-			let game_index = GameIndex::<Test>::get();
-			// The airdrop events are scheduled but not yet started.
-			for airdrop_index in 0..3 {
-				let event_id = Game::airdrop_event_id(game_index, airdrop_index);
-				assert!(matches!(
-					AirdropEvents::<Test>::get(event_id).expect("event scheduled").status,
-					Status::Scheduled,
-				));
-			}
+			let event_id = Game::airdrop_event_id(GameIndex::<Test>::get(), 0);
+			// The airdrop event is scheduled but not yet started.
+			assert!(matches!(
+				AirdropEvents::<Test>::get(event_id).expect("event scheduled").status,
+				Status::Scheduled,
+			));
 			assert_ok!(Game::cancel_game(RuntimeOrigin::root()));
-			// Cancelling not-yet-started events drops every one of them and releases their prize
-			// allocations.
-			for airdrop_index in 0..3 {
-				let event_id = Game::airdrop_event_id(game_index, airdrop_index);
-				assert!(AirdropEvents::<Test>::get(event_id).is_none());
-			}
+			// Cancelling a not-yet-started event drops it and releases its prize allocation.
+			assert!(AirdropEvents::<Test>::get(event_id).is_none());
 		});
 	}
 
 	#[test]
-	fn new_game_schedules_multiple_airdrops_with_per_index_timing() {
+	fn new_game_schedules_the_airdrop_at_its_draw_offset() {
 		new_test_ext().execute_with(|| {
 			System::set_block_number(1);
+			let draw_offset = 86_400;
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(3),
+				airdrops: vec![GameAirdrop {
+					draw_offset,
+					claim_window: TEST_AIRDROP_CLAIM_WINDOW as u32,
+					prize: test_airdrop_prize(),
+				}]
+				.try_into()
+				.expect("one airdrop is within MAX_GAME_AIRDROPS"),
 				tenure_claim_window: 0,
 			};
 			let now = <Test as crate::Config>::UnixTime::now().as_secs();
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
 			let game = GameStorage::<Test>::get().expect("game exists");
-			assert_eq!(game.airdrops_scheduled, 3);
+			assert_eq!(game.airdrops_scheduled, 1);
 
-			for airdrop_index in 0..3u8 {
-				let event_id = Game::airdrop_event_id(game_index, airdrop_index);
-				let event = AirdropEvents::<Test>::get(event_id).expect("event scheduled");
-				// Registration opens immediately, the draw happens at its per-index offset and
-				// the claim window runs from the draw.
-				let draw_time = 10 + airdrop_index as u64 * 86_400;
-				assert_eq!(event.info.registration_starts, now);
-				assert_eq!(event.info.draw_time, draw_time);
-				assert_eq!(event.info.end_time, draw_time + TEST_AIRDROP_CLAIM_WINDOW);
-				assert_eq!(event.info.prize, test_airdrop_prize());
-				System::assert_has_event(
-					crate::Event::<Test>::AirdropScheduled { game_index, airdrop_index, event_id }
-						.into(),
-				);
-			}
+			let event_id = Game::airdrop_event_id(game_index, 0);
+			let event = AirdropEvents::<Test>::get(event_id).expect("event scheduled");
+			// Registration opens immediately, the draw happens at the airdrop's offset and the
+			// claim window runs from the draw.
+			let draw_time = 10 + draw_offset as u64;
+			assert_eq!(event.info.registration_starts, now);
+			assert_eq!(event.info.draw_time, draw_time);
+			assert_eq!(event.info.end_time, draw_time + TEST_AIRDROP_CLAIM_WINDOW);
+			assert_eq!(event.info.prize, test_airdrop_prize());
+			System::assert_has_event(
+				crate::Event::<Test>::AirdropScheduled { game_index, airdrop_index: 0, event_id }
+					.into(),
+			);
 		});
 	}
 
@@ -6373,11 +6371,11 @@ mod airdrop {
 		});
 	}
 
-	/// Occupy the event id of airdrop index 1 of the upcoming game so its scheduling fails
-	/// with `DuplicateEventId`, and return that foreign event's id.
-	fn occupy_next_game_airdrop_index_1() -> indiv_pallet_airdrop::types::EventId {
+	/// Occupy the event id of the airdrop of the upcoming game so its scheduling fails with
+	/// `DuplicateEventId`, and return that foreign event's id.
+	fn occupy_next_game_airdrop_event() -> indiv_pallet_airdrop::types::EventId {
 		let next_game_index = GameIndex::<Test>::get() + 1;
-		let occupied = Game::airdrop_event_id(next_game_index, 1);
+		let occupied = Game::airdrop_event_id(next_game_index, 0);
 		AirdropEvents::<Test>::insert(
 			occupied,
 			ActiveEvent {
@@ -6397,47 +6395,36 @@ mod airdrop {
 	}
 
 	#[test]
-	fn schedule_failure_stops_at_first_failing_airdrop() {
+	fn schedule_failure_emits_airdrop_schedule_failed() {
 		new_test_ext().execute_with(|| {
 			System::set_block_number(1);
-			let occupied = occupy_next_game_airdrop_index_1();
+			let occupied = occupy_next_game_airdrop_event();
 
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(3),
+				airdrops: test_airdrops(1),
 				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
 
-			// Scheduling stops at the failing index: only the prefix (index 0) is scheduled,
-			// index 2 is not attempted.
+			// The game exists without its airdrop and reports the failure.
 			let game = GameStorage::<Test>::get().expect("game exists");
-			assert_eq!(game.airdrops_scheduled, 1);
-			assert!(AirdropEvents::<Test>::get(Game::airdrop_event_id(game_index, 2)).is_none());
+			assert_eq!(game.airdrops_scheduled, 0);
 			System::assert_has_event(
 				crate::Event::<Test>::AirdropScheduleFailed {
 					game_index,
-					airdrop_index: 1,
+					airdrop_index: 0,
 					error: indiv_pallet_airdrop::Error::<Test>::DuplicateEventId.into(),
 				}
 				.into(),
 			);
 
-			// A sign-up registers into exactly the scheduled prefix; the foreign event occupying
-			// index 1's id is never touched.
-			open_airdrop_events(game_index, 1);
-			assert_ok!(sign_up_with_lite_invite_for_airdrops(
-				ALICE,
-				Some(alice_airdrop_vrfs(game_index, 1))
-			));
-			let slot = alice_event_slot(game_index, 0);
-			assert!(AirdropRegistrations::<Test>::contains_key(
-				Game::airdrop_event_id(game_index, 0),
-				slot,
-			));
+			// A sign-up registers into no event; the foreign event occupying the airdrop's id is
+			// never touched.
+			assert_ok!(sign_up_with_lite_invite_for_airdrops(ALICE, Some(account_proofs(0))));
 			assert!(AirdropRegistrations::<Test>::iter_prefix(occupied).next().is_none());
 		});
 	}
@@ -6471,24 +6458,20 @@ mod airdrop {
 	#[test]
 	fn cancellation_only_touches_scheduled_airdrops() {
 		new_test_ext().execute_with(|| {
-			// Same partial-failure setup: index 1's id is occupied by a foreign event, so only
-			// index 0 is scheduled.
-			let occupied = occupy_next_game_airdrop_index_1();
+			// The airdrop's id is occupied by a foreign event, so the game schedules no airdrop.
+			let occupied = occupy_next_game_airdrop_event();
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(3),
+				airdrops: test_airdrops(1),
 				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
-			let game_index = GameIndex::<Test>::get();
 
 			assert_ok!(Game::cancel_game(RuntimeOrigin::root()));
 
-			// The scheduled event (index 0) is cancelled and dropped; the foreign event
-			// occupying index 1's id must not be cancelled with it.
-			assert!(AirdropEvents::<Test>::get(Game::airdrop_event_id(game_index, 0)).is_none());
+			// The foreign event occupying the airdrop's id must not be cancelled with the game.
 			assert!(matches!(
 				AirdropEvents::<Test>::get(occupied).expect("foreign event untouched").status,
 				Status::Scheduled,
@@ -6497,13 +6480,13 @@ mod airdrop {
 	}
 
 	#[test]
-	fn shuffle_deadline_cancellation_cancels_all_airdrops() {
+	fn shuffle_deadline_cancellation_cancels_the_airdrop() {
 		new_test_ext().execute_with(|| {
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(2),
+				airdrops: test_airdrops(1),
 				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
@@ -6522,92 +6505,29 @@ mod airdrop {
 				GameStorage::<Test>::get().expect("game cancelling").state,
 				GameState::Cancelling { .. },
 			));
-			for airdrop_index in 0..2 {
-				let event_id = Game::airdrop_event_id(game_index, airdrop_index);
-				assert!(AirdropEvents::<Test>::get(event_id).is_none());
-			}
+			assert!(AirdropEvents::<Test>::get(Game::airdrop_event_id(game_index, 0)).is_none());
 		});
 	}
 
 	#[test]
-	fn sign_up_registers_into_every_scheduled_event() {
+	fn sign_up_fails_when_the_scheduled_event_is_not_accepting() {
 		new_test_ext().execute_with(|| {
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(3),
+				airdrops: test_airdrops(1),
 				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
-			open_airdrop_events(game_index, 3);
 
-			// Account path: one VRF per event, each landing at its own per-event slot.
-			assert_ok!(sign_up_with_lite_invite_for_airdrops(
-				ALICE,
-				Some(alice_airdrop_vrfs(game_index, 3))
-			));
-
-			// Alias path: one proof per event; the mock member service derives the slot from
-			// the encoded registration entry, so it is the same in every event.
-			let alias: Alias = [0xAA; 32];
-			let stmt_account = id_to_account(0xA11A5);
-			assert_ok!(Game::sign_up_with_alias(
-				runtime_origin_for_alias(&alias),
-				DEFAULT_IDENTIFIER_KEY,
-				stmt_account.clone(),
-				StatementSignature(stmt_account),
-				Some(alias_proofs(3)),
-			));
-			let alias_entry = RegistrationEntry::<AccountId32>::Alias { alias };
-			let alias_slot = BigEndianU256::from(sp_io::hashing::blake2_256(&alias_entry.encode()));
-
-			for airdrop_index in 0..3 {
-				let event_id = Game::airdrop_event_id(game_index, airdrop_index);
-				assert_eq!(
-					AirdropRegistrations::<Test>::get(
-						event_id,
-						alice_event_slot(game_index, airdrop_index),
-					),
-					Some(RegistrationEntry::Account { account_id: ALICE }),
-				);
-				assert_eq!(
-					AirdropRegistrations::<Test>::get(event_id, alias_slot),
-					Some(alias_entry.clone()),
-				);
-			}
-		});
-	}
-
-	#[test]
-	fn sign_up_fails_when_one_scheduled_event_not_accepting() {
-		new_test_ext().execute_with(|| {
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(3),
-				tenure_claim_window: 0,
-			};
-			assert_ok!(Game::new_game(&schedule));
-			let game_index = GameIndex::<Test>::get();
-			// Open only indices 0 and 2; index 1 stays `Scheduled` and rejects registrations.
-			set_event_status(
-				Game::airdrop_event_id(game_index, 0),
-				Status::Registering { total_participants: 0 },
-			);
-			set_event_status(
-				Game::airdrop_event_id(game_index, 2),
-				Status::Registering { total_participants: 0 },
-			);
-
-			// The whole sign-up fails and leaves no trace, including the registration the
-			// airdrop pallet already wrote into event 0 before failing on event 1.
+			// The event stays `Scheduled`, so it rejects the registration and the whole sign-up
+			// fails.
 			assert_noop!(
 				sign_up_with_lite_invite_for_airdrops(
 					ALICE,
-					Some(alice_airdrop_vrfs(game_index, 3))
+					Some(alice_airdrop_vrfs(game_index, 1))
 				),
 				indiv_pallet_airdrop::Error::<Test>::NotAcceptingRegistrations,
 			);
@@ -6622,21 +6542,19 @@ mod airdrop {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(2),
+				airdrops: test_airdrops(1),
 				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
-			open_airdrop_events(game_index, 2);
+			open_airdrop_events(game_index, 1);
 
-			// Entries are bound positionally: swapping the two per-event VRFs must be rejected
-			// when the first entry (bound to event 1) is verified against event 0.
-			let (_public, signature_0) = alice_event_vrf(game_index, 0);
+			// Entries are bound to their event: a VRF bound to the event id of airdrop index 1 must
+			// be rejected when it is verified against the event of index 0.
 			let (_public, signature_1) = alice_event_vrf(game_index, 1);
-			let swapped =
-				crate::AirdropVrfs::Account(vec![signature_1, signature_0].try_into().unwrap());
+			let misbound = crate::AirdropVrfs::Account(vec![signature_1].try_into().unwrap());
 			assert_noop!(
-				sign_up_with_lite_invite_for_airdrops(ALICE, Some(swapped)),
+				sign_up_with_lite_invite_for_airdrops(ALICE, Some(misbound)),
 				indiv_pallet_airdrop::Error::<Test>::InvalidVrfProof,
 			);
 		});
@@ -6649,19 +6567,16 @@ mod airdrop {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(2),
+				airdrops: test_airdrops(1),
 				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
-			open_airdrop_events(game_index, 2);
+			open_airdrop_events(game_index, 1);
 
-			// One entry for two scheduled events: rejected before any verification.
+			// No entry for one scheduled event: rejected before any verification.
 			assert_noop!(
-				sign_up_with_lite_invite_for_airdrops(
-					ALICE,
-					Some(alice_airdrop_vrfs(game_index, 1))
-				),
+				sign_up_with_lite_invite_for_airdrops(ALICE, Some(account_proofs(0))),
 				Error::<Test>::InvalidAirdropVrfCount,
 			);
 		});
@@ -6793,16 +6708,16 @@ mod airdrop {
 		assert_eq!(
 			charged(Call::sign_up_with_account {
 				identifier_key: DEFAULT_IDENTIFIER_KEY,
-				airdrops: Some(account_proofs(2)),
+				airdrops: Some(account_proofs(1)),
 			}),
-			<MockWeightInfo as WeightInfo>::sign_up_with_account_not_recognized(2),
+			<MockWeightInfo as WeightInfo>::sign_up_with_account_not_recognized(1),
 		);
 		assert_eq!(
 			charged(Call::sign_up_with_account {
 				identifier_key: DEFAULT_IDENTIFIER_KEY,
-				airdrops: Some(alias_proofs(3)),
+				airdrops: Some(alias_proofs(1)),
 			}),
-			<MockWeightInfo as WeightInfo>::sign_up_with_account_recognized(3),
+			<MockWeightInfo as WeightInfo>::sign_up_with_account_recognized(1),
 		);
 		assert_eq!(
 			charged(Call::sign_up_with_account {
@@ -6817,9 +6732,9 @@ mod airdrop {
 			charged(Call::sign_up_with_account_lite_invite {
 				account: ALICE,
 				identifier_key: DEFAULT_IDENTIFIER_KEY,
-				airdrops: Some(account_proofs(2)),
+				airdrops: Some(account_proofs(1)),
 			}),
-			<MockWeightInfo as WeightInfo>::sign_up_with_account_lite_invite(2),
+			<MockWeightInfo as WeightInfo>::sign_up_with_account_lite_invite(1),
 		);
 		assert_eq!(
 			charged(Call::sign_up_with_account_lite_invite {
@@ -6836,9 +6751,9 @@ mod airdrop {
 				identifier_key: DEFAULT_IDENTIFIER_KEY,
 				statement_account: stmt_account.clone(),
 				sig: StatementSignature(stmt_account),
-				airdrops: Some(alias_proofs(2)),
+				airdrops: Some(alias_proofs(1)),
 			}),
-			<MockWeightInfo as WeightInfo>::sign_up_with_alias(2),
+			<MockWeightInfo as WeightInfo>::sign_up_with_alias(1),
 		);
 	}
 
@@ -7864,23 +7779,24 @@ mod game_steps {
 				GameState::Shuffle { step: ShuffleStep::Step1Insert { last_iteration: None } }
 			);
 
-			// Cancel branch: nobody signed up for a game with two airdrops.
+			// Cancel branch: nobody signed up for a game without an airdrop. The declared weight
+			// covers one airdrop, so this charge is below it.
 			crate::Game::<Test>::kill();
 			Players::<Test>::remove(AccountOrPerson::<AccountId32>::Account(ALICE));
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 2000,
 				rounds: 1,
 				max_group_size: 2,
-				airdrops: test_airdrops(2),
+				airdrops: Default::default(),
 				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game = crate::Game::<Test>::get().unwrap();
-			assert_eq!(game.airdrops_scheduled, 2);
+			assert_eq!(game.airdrops_scheduled, 0);
 			set_time(game.registration_ends.into());
 			assert_step_charges(
 				Call::<Test>::end_registration { game_index: game.index, discriminator: 0 },
-				MockWeightInfo::end_registration_cancel(2),
+				MockWeightInfo::end_registration_cancel(0),
 			);
 			assert!(matches!(
 				crate::Game::<Test>::get().unwrap().state,

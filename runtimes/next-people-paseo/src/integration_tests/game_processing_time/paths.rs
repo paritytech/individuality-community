@@ -24,7 +24,7 @@ use indiv_support::crypto::BandersnatchSuite;
 use verifiable::ring::ring_signature_size;
 
 /// The airdrop entry counts of the airdrop sweep.
-const AIRDROP_COUNTS: [u8; 5] = [0, 1, 2, 4, MAX_GAME_AIRDROPS];
+const AIRDROP_COUNTS: [u8; 2] = [0, MAX_GAME_AIRDROPS];
 
 /// The airdrop entries of a sign-up.
 type Airdrops = AirdropVrfs<indiv_pallet_airdrop::ProofOf<Runtime>>;
@@ -372,7 +372,7 @@ fn sign_up_with_alias(player: &sr25519::Pair, airdrops: Option<Airdrops>) -> Run
 	})
 }
 
-/// A lite invite signs up a new player, whose airdrop entries are VRFs. `AsLiteAliasWithProof`
+/// A lite invite signs up a new player, whose airdrop entry is a VRF. `AsLiteAliasWithProof`
 /// only dispatches `set_alias_account`, so a lite alias signs up through its account.
 fn sign_up_with_account_lite_invite(airdrops: Option<Airdrops>) -> RuntimeCall {
 	RuntimeCall::Game(indiv_pallet_game::Call::sign_up_with_account_lite_invite {
