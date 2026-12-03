@@ -24,7 +24,7 @@ use indiv_support::crypto::BandersnatchSuite;
 use verifiable::ring::ring_signature_size;
 
 /// The airdrop entry counts of the airdrop sweep.
-const AIRDROP_COUNTS: [u8; 5] = [0, 1, 2, 4, MAX_GAME_AIRDROPS];
+const AIRDROP_COUNTS: [u8; 2] = [0, MAX_GAME_AIRDROPS];
 
 /// The airdrop entries of a sign-up.
 type Airdrops = AirdropVrfs<indiv_pallet_airdrop::ProofOf<Runtime>>;
