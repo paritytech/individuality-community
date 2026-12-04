@@ -122,6 +122,13 @@ pub mod pallet {
 		])
 	}
 
+	/// The storage default for [`PersonhoodThreshold`]: the highest threshold a schedule can
+	/// specify.
+	#[pallet::type_value]
+	pub fn DefaultPersonhoodThreshold() -> u8 {
+		MAX_PERSONHOOD_THRESHOLD
+	}
+
 	/// Default absence-grace tiers, used as the storage default for
 	/// [`AbsenceGraceSchedule`] until governance overrides them via
 	/// [`Pallet::set_absence_grace_schedule`].
@@ -235,8 +242,12 @@ pub mod pallet {
 		StorageMap<_, Blake2_128Concat, AccountOrPerson<T::AccountId>, Participant<BalanceOf<T>>>;
 
 	/// The score threshold required to reach personhood.
+	///
+	/// `update_thresholds()` computes it at the start of every attendance report session. Until the
+	/// first session the value is [`DefaultPersonhoodThreshold`], so that a participant that never
+	/// attended a game cannot reach personhood.
 	#[pallet::storage]
-	pub type PersonhoodThreshold<T> = StorageValue<_, u8, ValueQuery>;
+	pub type PersonhoodThreshold<T> = StorageValue<_, u8, ValueQuery, DefaultPersonhoodThreshold>;
 
 	/// Runtime-configurable schedule of personhood-threshold tiers, sorted by
 	/// ascending `population_size_threshold`. Each tier specifies the score a
