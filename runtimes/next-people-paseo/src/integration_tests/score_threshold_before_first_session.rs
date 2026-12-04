@@ -27,40 +27,6 @@ use sp_runtime::DispatchError;
 /// The number of blocks after which a cancelled game must be removed.
 const MAX_CANCELLING_BLOCKS: u32 = 100;
 
-/// Registers the lite person `lite_pair` and binds the account of `player` to their alias in the
-/// score context.
-fn bind_player_to_lite_person(lite_pair: &sr25519::Pair, player: &sr25519::Pair) {
-	let lite_secret = register_lite_person_for_integration(lite_pair);
-	let set_alias = indiv_pallet_people_lite::Call::<Runtime>::set_alias_account {
-		account: pair_to_account_id(player),
-		valid_at_block: frame_system::Pallet::<Runtime>::block_number(),
-	};
-	let uxt = build_as_lite_alias_with_proof_ext(&lite_secret, score_context(), set_alias.into());
-	Executive::apply_extrinsic(uxt)
-		.expect("the alias setup transaction is valid")
-		.expect("the alias setup dispatch succeeds");
-}
-
-/// Signs `player` up for the current game with a lite invite.
-///
-/// A lite person must have bound `player` to their alias in the score context, see
-/// [`bind_player_to_lite_person`].
-fn exec_lite_invite(player: &sr25519::Pair, identifier_key: [u8; 65]) {
-	let lite_invite = indiv_pallet_game::Call::<Runtime>::sign_up_with_account_lite_invite {
-		account: pair_to_account_id(player),
-		identifier_key,
-		airdrops: None,
-	};
-	let uxt = build_people_lite_auth_ext(
-		player,
-		indiv_pallet_people_lite::PeopleLiteAuthData::AsLiteAliasWithAccount,
-		lite_invite.into(),
-	);
-	Executive::apply_extrinsic(uxt)
-		.expect("the lite invite transaction is valid")
-		.expect("the lite invite dispatch succeeds");
-}
-
 /// Schedules one game and advances to the start of its registration phase.
 fn open_game_registration() -> GameScheduleOf<Runtime> {
 	reduce_game_phase_durations();
