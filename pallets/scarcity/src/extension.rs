@@ -70,7 +70,8 @@
 //! restores the NFT under the next state nonce and locks no key: the holder did not sign, and the
 //! delegate's key is not the one that holds the NFT. The last state nonce cannot advance, so the
 //! restore leaves it and the same transaction validates again. An instance reaches that nonce
-//! only after 2^64 dispatches.
+//! only after 2^64 dispatches. A backoff lock on the holder's key does not stop the delegate, and
+//! a successful seize removes it.
 
 use crate::{pallet::*, weights::WeightInfo, Config, DelegateSigners, Nft, NftOf, Transferability};
 use codec::{Decode, DecodeWithMemTracking, Encode};

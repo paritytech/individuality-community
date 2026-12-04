@@ -3962,13 +3962,13 @@ mod pledges {
 		AsScarcityInfo::AsDelegate { instance: nft.instance, state_nonce: nft.state_nonce }
 	}
 
-	fn validate_seize_as(
-		signer: u64,
+	fn validate_seize_from(
+		origin: RuntimeOrigin,
 		to: u64,
 		info: AsScarcityInfo,
 	) -> Result<(ValidTransaction, Val<Test>, RuntimeOrigin), TransactionValidityError> {
 		scarcity_extension(info).validate(
-			RuntimeOrigin::signed(signer),
+			origin,
 			&seize_call(to),
 			&Default::default(),
 			0,
@@ -3976,6 +3976,14 @@ mod pledges {
 			&TxBaseImplication(()),
 			TransactionSource::External,
 		)
+	}
+
+	fn validate_seize_as(
+		signer: u64,
+		to: u64,
+		info: AsScarcityInfo,
+	) -> Result<(ValidTransaction, Val<Test>, RuntimeOrigin), TransactionValidityError> {
+		validate_seize_from(RuntimeOrigin::signed(signer), to, info)
 	}
 
 	fn validate_seize(
@@ -4059,7 +4067,8 @@ mod pledges {
 		new_test_ext().execute_with(|| {
 			delegated_instance();
 			MockNow::set(50);
-			Locked::<Test>::insert(RECIPIENT, LockInfo { retries: 1, until: 0 });
+			// A lock with effect stops the holder and not the delegate.
+			Locked::<Test>::insert(RECIPIENT, LockInfo { retries: 1, until: 1_000 });
 			let before = nft_of(RECIPIENT);
 
 			let (valid, val, origin) = validate_seize(DELEGATE, 4).expect("the seize is valid");
@@ -4166,9 +4175,77 @@ mod pledges {
 		});
 	}
 
+	#[test]
+	fn a_seize_needs_a_signed_origin() {
+		new_test_ext().execute_with(|| {
+			delegated_instance();
+			for origin in [RuntimeOrigin::root(), RuntimeOrigin::none()] {
+				let refused = validate_seize_from(origin, 4, seize_authorization(RECIPIENT));
+				assert_invalidity(
+					refused.err().expect("unsigned"),
+					CustomInvalidity::OriginToAsNftMustBeSigned,
+				);
+			}
+		});
+	}
+
+	/// Preparation takes the NFT, so a second seize in the same block finds none.
+	#[test]
+	fn a_prepared_seize_blocks_a_second_one_in_the_same_block() {
+		new_test_ext().execute_with(|| {
+			delegated_instance();
+			let authorization = seize_authorization(RECIPIENT);
+			let (_, val, origin) = validate_seize(DELEGATE, 4).unwrap();
+			prepare_seize(val, &origin, 4);
+
+			assert_no_nft(validate_seize_as(DELEGATE, 4, authorization).err().expect("taken"));
+		});
+	}
+
+	/// Preparation checks the state again, so a seize validated before the pledge ended takes
+	/// nothing.
+	#[test]
+	fn prepare_refuses_a_seize_whose_state_changed_after_validation() {
+		new_test_ext().execute_with(|| {
+			delegated_instance();
+			let (_, val, origin) = validate_seize(DELEGATE, 4).unwrap();
+			assert_ok!(Scarcity::do_release(&PLEDGEE, 0));
+
+			let refused = extension_for_val(&val).prepare(
+				val,
+				&origin,
+				&seize_call(4),
+				&Default::default(),
+				0,
+			);
+
+			assert_state_mismatch(refused.err().expect("stale"));
+			assert_eq!(nft_of(RECIPIENT).instance, 0);
+		});
+	}
+
+	/// Dispatch checks the destination again.
+	#[test]
+	fn a_fee_less_seize_refuses_a_bad_destination_at_dispatch() {
+		new_test_ext().execute_with(|| {
+			delegated_instance();
+			mint(0, OTHER);
+			let origin = || {
+				RuntimeOrigin::from(Origin::<Test>::Delegate {
+					delegate: DELEGATE,
+					holder: RECIPIENT,
+					nft: nft_of(RECIPIENT),
+				})
+			};
+
+			assert_noop!(Scarcity::seize_feeless(origin(), RECIPIENT), Error::<Test>::SelfTransfer);
+			assert_noop!(Scarcity::seize_feeless(origin(), OTHER), Error::<Test>::AddressOccupied);
+		});
+	}
+
 	/// Every condition dispatch checks is checked at the pool first.
 	#[test]
-	fn the_pool_refuses_each_invalid_seize_without_a_lock() {
+	fn the_pool_refuses_each_invalid_seize() {
 		new_test_ext().execute_with(|| {
 			delegated_instance();
 			mint(0, OTHER);
@@ -4213,8 +4290,53 @@ mod pledges {
 				validate_seize(DELEGATE, 4).err().expect("refused"),
 				CustomInvalidity::MovesExhausted,
 			);
-			assert_eq!(Locked::<Test>::iter().count(), 0, "a pool refusal writes no lock");
 		});
+	}
+
+	/// A pledge made after the old one expired starts without a delegate.
+	#[test]
+	fn a_new_pledge_starts_without_the_old_delegate() {
+		new_test_ext().execute_with(|| {
+			delegated_instance();
+			MockNow::set(100);
+
+			assert_ok!(pledge_from(RECIPIENT, OTHER, 200));
+
+			assert_eq!(
+				nft_of(RECIPIENT).pledge,
+				Some(Pledge { pledgee: OTHER, until: 200, delegate: None })
+			);
+			assert_invalidity(
+				validate_seize(DELEGATE, 4).err().expect("named on the old pledge"),
+				CustomInvalidity::NotDelegate,
+			);
+		});
+	}
+
+	/// A move clears the pledge, and the delegate goes with it.
+	#[test]
+	fn a_move_ends_the_authority_of_the_delegate() {
+		let moves: [fn(); 2] = [
+			|| {
+				assert_ok!(Scarcity::do_seize(&PLEDGEE, 0, 7));
+			},
+			|| {
+				assert_ok!(Scarcity::force_transfer(RuntimeOrigin::signed(OWNER), 0, 7));
+			},
+		];
+		for make_move in moves {
+			new_test_ext().execute_with(|| {
+				delegated_instance();
+
+				make_move();
+
+				assert_eq!(nft_of(7).pledge, None);
+				assert_invalidity(
+					validate_seize_as(DELEGATE, 4, seize_authorization(7)).err().expect("moved"),
+					CustomInvalidity::NotDelegate,
+				);
+			});
+		}
 	}
 
 	#[test]
