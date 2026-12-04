@@ -140,8 +140,8 @@ pub enum CustomInvalidity {
 	/// unknown. Reported separately from [`Self::Soulbound`] because the cause is broken state
 	/// rather than a property of the token.
 	UnknownItem = 7,
-	/// The instance has spent its feeless moves. The holder refills them with a paid
-	/// [`Call::transfer_by_holder`].
+	/// The instance has spent its feeless moves. A paid move refills them: the holder's
+	/// [`Call::transfer_by_holder`], or the pledgee's seize while a pledge has effect.
 	MovesExhausted = 8,
 	/// The instance carries a pledge with effect, so its holder cannot move or burn it.
 	Pledged = 9,

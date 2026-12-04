@@ -21,7 +21,8 @@ import "../../scarcity/sol/IScarcityCollection.sol";
 /// @title PledgeGame
 /// @notice A winner-takes-all round staked with pledges. Each player pledges a token to this
 /// contract, anyone reports the pledge with `join`, and the operator settles: the winner's stake
-/// is released and every other stake moves to the winner.
+/// is released and every other stake goes to the winner, who seizes it as delegate or claims it
+/// from this contract.
 /// @dev The tokens never leave their holders' keys before settlement, so the contract keeps no
 /// custody until then. A round that is never settled ends when the pledges expire, and the players
 /// keep their stakes. The operator settles in one of two ways:

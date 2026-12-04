@@ -86,12 +86,13 @@
 //! than following the lock events.
 //!
 //! The pledgee can name a delegate with `setDelegate`. The delegate seizes the token natively and
-//! fee-less, with its own key, into an empty key it picks. That seize emits no log either. The
+//! fee-less, with its own key, into an empty key or a contract it picks. That seize emits no log
+//! either, and no function reports the delegate: the pallet's `PledgeDelegated` event does. The
 //! precompile identifies the delegate by its address, like the pledgee. `setDelegate` stores the
 //! account the address resolves to, and [`ReviveDelegates`] lets the key that has the address sign
 //! the seize. A holder address read from `ownerOf` therefore names the holder's purse key, also
-//! after a reap removed the registration of that key. `setDelegate` refuses a contract, because no
-//! contract signs the native seize.
+//! after a reap removed the registration of that key. `setDelegate` refuses a contract, because
+//! no contract signs the native seize.
 //!
 //! `name()`, `symbol()`, `tokenURI()`, ERC-7572 `contractURI()` and ERC-2981 `royaltyInfo()`
 //! read reserved metadata keys rather than dedicated pallet fields, so a collection opts into
@@ -385,10 +386,11 @@ pub const ERR_CONTRACT_DELEGATE: &str =
 /// Growth is one entry per occupation that reaches a fresh key, over mints and both moves. A mint
 /// is gated by the instance deposit, which is refunded on burn, so mint-and-burn cycles
 /// accumulate entries against one recycled deposit; the claims path is bounded by its tree
-/// leaves, each claimable once. The holder move is gated by neither, because it is fee-less, so a
-/// token walking through fresh keys writes an unpaid entry at every hop. That is the price of the
-/// alternative: an unregistered holder reads as holding nothing under `balanceOf`, and its
-/// address resolves to a different account, so any call taking a holder address is misdirected.
+/// leaves, each claimable once. The holder's transfer and the delegate's seize are gated by
+/// neither, because they are fee-less, so a token walking through fresh keys writes an unpaid
+/// entry at every hop. That is the price of the alternative: an unregistered holder reads as
+/// holding nothing under `balanceOf`, and its address resolves to a different account, so any
+/// call taking a holder address is misdirected.
 ///
 /// A runtime opts out by wiring `()`; this deliberately does not consult `AutoMap`, which
 /// governs account-driven registration rather than this.

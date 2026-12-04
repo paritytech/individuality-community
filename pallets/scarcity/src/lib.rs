@@ -518,7 +518,7 @@ pub mod pallet {
 		Clone, PartialEq, Eq, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo, MaxEncodedLen,
 	)]
 	pub struct Pledge<AccountId> {
-		/// The only account that can seize or release the instance while the pledge has effect.
+		/// The account that can seize or release the instance and name its delegate.
 		pub pledgee: AccountId,
 		/// Unix seconds at which the pledge stops having effect. The pledge has effect while the
 		/// current time is below this value.
@@ -782,7 +782,7 @@ pub mod pallet {
 			delegate: Option<T::AccountId>,
 		},
 		/// The delegate of a pledge moved the pledged instance from its holder to another purse
-		/// key.
+		/// key or a contract.
 		SeizedByDelegate {
 			instance: InstanceId,
 			collection: CollectionId,
