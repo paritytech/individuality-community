@@ -427,7 +427,7 @@ fn benchmark_helper_signs_with_sr25519() {
 /// the extension version and call, then the explicit and implicit data of the later extensions.
 fn resources_inherited_implication(call: &RuntimeCall, tx_ext: &TxExtensionV1) -> impl Encode {
 	let following = (
-		(tx_ext.0 .0 .10.clone(), tx_ext.0 .0 .11.clone()),
+		(tx_ext.0 .0 .9.clone(), tx_ext.0 .0 .10.clone()),
 		tx_ext.0 .1.clone(),
 		tx_ext.0 .2.clone(),
 		tx_ext.0 .3.clone(),
@@ -464,7 +464,7 @@ fn build_signed_replacement_ext(
 	let msg =
 		resources_inherited_implication(&call, &tx_ext).using_encoded(sp_io::hashing::blake2_256);
 	let signature: MultiSignature = holder.sign(&msg).into();
-	tx_ext.0 .0 .9 = indiv_pallet_resources::extension::AsResources::new(Some(
+	tx_ext.0 .0 .8 = indiv_pallet_resources::extension::AsResources::new(Some(
 		indiv_pallet_resources::extension::AsResourcesInfo::ReplaceStatementStoreAccount(signature),
 	));
 	finalize_uxt(call, tx_ext)
