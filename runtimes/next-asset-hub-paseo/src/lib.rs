@@ -82,7 +82,7 @@ use governance::{pallet_custom_origins, GeneralAdmin, StakingAdmin, Treasurer, T
 use indiv_precompile_nft_claims::NftClaimsMinter;
 use indiv_precompile_personhood::PersonhoodCheck;
 use indiv_precompile_scarcity::{ScarcityCollection, ScarcityFactory};
-use pallet_assets_precompiles::{InlineIdConfig, ERC20};
+use pallet_assets_precompiles::{Erc20TransferLogsCallback, InlineIdConfig, ERC20};
 use pallet_nomination_pools::PoolId;
 use paseo_runtime_constants::{
 	system_parachain::PEOPLE_ID,
@@ -413,6 +413,12 @@ parameter_types! {
 /// We allow root to execute privileged asset operations.
 pub type AssetsForceOrigin = EnsureRoot<AccountId>;
 
+/// Precompile address identifiers (embedded at bytes [16..18] of the H160 address).
+const TRUST_BACKED_ASSETS_PRECOMPILE: u16 = 0x0120;
+#[allow(dead_code)]
+const FOREIGN_ASSETS_PRECOMPILE: u16 = 0x0220;
+const POOL_ASSETS_PRECOMPILE: u16 = 0x0320;
+
 // Called "Trust Backed" assets because these are generally registered by some account, and users of
 // the asset assume it has some claimed backing. The pallet is called `Assets` in
 // `construct_runtime` to avoid breaking changes on storage reads.
@@ -436,7 +442,11 @@ impl pallet_assets::Config<TrustBackedAssetsInstance> for Runtime {
 	type Holder = AssetsHolder;
 	type Extra = ();
 	type WeightInfo = weights::pallet_assets_local::WeightInfo<Runtime>;
-	type CallbackHandle = ();
+	type CallbackHandle = Erc20TransferLogsCallback<
+		Runtime,
+		InlineIdConfig<{ TRUST_BACKED_ASSETS_PRECOMPILE }>,
+		TrustBackedAssetsInstance,
+	>;
 	type AssetIdAllocator = pallet_assets::AutoIncAssetId<Runtime, TrustBackedAssetsInstance>;
 	type AssetAccountDeposit = AssetAccountDeposit;
 	type RemoveItemsLimit = frame_support::traits::ConstU32<1000>;
@@ -1223,7 +1233,11 @@ impl pallet_assets::Config<PoolAssetsInstance> for Runtime {
 	type Freezer = ();
 	type Holder = ();
 	type Extra = ();
-	type CallbackHandle = ();
+	type CallbackHandle = Erc20TransferLogsCallback<
+		Runtime,
+		InlineIdConfig<{ POOL_ASSETS_PRECOMPILE }>,
+		PoolAssetsInstance,
+	>;
 	type AssetIdAllocator = ();
 	type WeightInfo = weights::pallet_assets_pool::WeightInfo<Runtime>;
 	#[cfg(feature = "runtime-benchmarks")]
@@ -1412,10 +1426,14 @@ impl pallet_revive::Config for Runtime {
 	// TODO(#840): use `weights::pallet_revive::WeightInfo` here
 	type WeightInfo = pallet_revive::weights::SubstrateWeight<Self>;
 	type Precompiles = (
-		ERC20<Self, InlineIdConfig<0x120>, TrustBackedAssetsInstance>,
-		// We will add ForeignAssetsInstance at <0x220> once we have Location to Id mapping
-		// ERC20<Self, InlineIdConfig<0x220>, ForeignAssetsInstance>,
-		ERC20<Self, InlineIdConfig<0x320>, PoolAssetsInstance>,
+		ERC20<Self, InlineIdConfig<{ TRUST_BACKED_ASSETS_PRECOMPILE }>, TrustBackedAssetsInstance>,
+		// We will add ForeignAssetsInstance once we wire the Location to Id mapping
+		// ERC20<
+		// 	Self,
+		// 	ForeignIdConfig<{ FOREIGN_ASSETS_PRECOMPILE }, Self, ForeignAssetsInstance>,
+		// 	ForeignAssetsInstance,
+		// >,
+		ERC20<Self, InlineIdConfig<{ POOL_ASSETS_PRECOMPILE }>, PoolAssetsInstance>,
 		XcmPrecompile<Self>,
 		PersonhoodCheck<Self>,
 		ScarcityCollection<Self, 0x0520>,
@@ -3372,7 +3390,6 @@ mod benches {
 		[pallet_asset_rate, AssetRate]
 		[pallet_dap, Dap]
 		[pallet_pgas_allowance, PgasAllowance]
-		[pallet_indices, Indices]
 		[polkadot_runtime_common::claims, Claims]
 
 		// Individuality
