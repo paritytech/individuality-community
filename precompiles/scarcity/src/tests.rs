@@ -4928,6 +4928,7 @@ mod evm_fixture {
 			function stakeCount() external view returns (uint256 count);
 			error NotPledgedHere();
 			error PledgeTooShort();
+			error NoFeelessMove();
 			error AlreadyJoined();
 			error Settled();
 			error NotOperator();
@@ -5224,6 +5225,33 @@ mod evm_fixture {
 					IPledgeGame::PledgeTooShort::SELECTOR,
 					&alloc::format!("{compiler}: a pledge that ends at the deadline"),
 				);
+			});
+		}
+	}
+
+	/// `join` refuses a stake whose pledge spent its last feeless move, which the winner's seize
+	/// needs.
+	#[test]
+	fn join_refuses_a_stake_without_a_feeless_move() {
+		for (compiler, code) in pledge_game_codes() {
+			new_test_ext().execute_with(|| {
+				let game = Game::new(code);
+				let [spent, fresh] = &game.players;
+				let maximum_moves: u16 =
+					<Test as indiv_pallet_scarcity::Config>::MaximumMoves::get();
+				NftsByOwner::<Test>::mutate(&spent.account, |nft| {
+					nft.as_mut().expect("the player holds a token").moves = maximum_moves - 1;
+				});
+				for player in &game.players {
+					game.pledge_to_game(player);
+				}
+
+				assert_custom_error(
+					&game.join(&game.alice, spent.token),
+					IPledgeGame::NoFeelessMove::SELECTOR,
+					compiler,
+				);
+				assert!(!game.join(&game.alice, fresh.token).did_revert(), "{compiler}");
 			});
 		}
 	}

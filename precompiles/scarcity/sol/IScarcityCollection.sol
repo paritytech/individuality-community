@@ -62,7 +62,9 @@ pragma solidity ^0.8.30;
 /// any claim window, and that the token is a stake it accepts. It credits
 /// @custom:function ownerOf, never `msg.sender`, because anyone can report a pledge. It seizes
 /// before `until`, into its own custody or into a key it names, or it names the recipient as
-/// delegate and leaves the seize to it within the same window.
+/// delegate and leaves the seize to it within the same window. A delegate's seize spends a feeless
+/// move, so such a contract counts a pledge only while @custom:function instanceInfo reports one
+/// left.
 /// @custom:reverts "unknown collection"
 /// @custom:reverts "this precompile does not accept value"
 /// @custom:reverts "illegal to call this pre-compile via delegate call"

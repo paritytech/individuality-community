@@ -31,6 +31,7 @@ import "../../scarcity/sol/IScarcityCollection.sol";
 ///   the winner takes each prize out with `claimPrize`. The winner names no keys in advance.
 /// The contract follows the rules `IScarcityCollection` sets for contracts that take pledges:
 /// - `join` counts a token only when the pledge names this contract and outlives `deadline`.
+/// - `join` counts a token only while it has a feeless move left, which the winner's seize spends.
 /// - `join` credits `ownerOf`, never `msg.sender`, so a front-run `join` credits the holder.
 /// - Settlement runs while every pledge still has effect, or it reverts as a whole. After `settle`,
 ///   the winner seizes before the pledges expire, or the losers keep their stakes.
@@ -60,6 +61,8 @@ contract PledgeGame {
     error NotPledgedHere();
     /// @notice The token's pledge ends before the round can settle.
     error PledgeTooShort();
+    /// @notice The token has no feeless move left for the winner's seize.
+    error NoFeelessMove();
     /// @notice The token already counts as a stake.
     error AlreadyJoined();
     /// @notice The round holds `MAX_STAKES` stakes.
@@ -83,7 +86,8 @@ contract PledgeGame {
 
     /// @notice Count a token pledged to this contract as a stake of its holder.
     /// @dev Anyone may call, because the pledge is the holder's consent and the credit goes to
-    /// `ownerOf`.
+    /// `ownerOf`. The holder cannot move a pledged token, so a feeless move that is left now is
+    /// still left when the winner seizes.
     /// @param tokenId The pledged token.
     function join(uint256 tokenId) external {
         if (settled) revert Settled();
@@ -92,6 +96,8 @@ contract PledgeGame {
         (address pledgee, uint64 until) = collection.pledgeOf(tokenId);
         if (pledgee != address(this)) revert NotPledgedHere();
         if (until <= deadline) revert PledgeTooShort();
+        (,,,, uint16 feelessMovesLeft) = collection.instanceInfo(tokenId);
+        if (feelessMovesLeft == 0) revert NoFeelessMove();
         stakerOf[tokenId] = collection.ownerOf(tokenId);
         stakes.push(tokenId);
     }
