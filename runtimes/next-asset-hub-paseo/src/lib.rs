@@ -1163,6 +1163,9 @@ impl indiv_pallet_scarcity::Config for Runtime {
 	// Matches Coinage's `MaximumAge`: the feeless moves one mint buys, after which a move is paid
 	// for and the budget refills.
 	type MaximumMoves = ConstU16<16>;
+	// Thirty days: long enough for a tournament or a listing, short enough that a holder who
+	// pledged to a contract that never acts gets the instance back within a month.
+	type MaxPledgeDuration = ConstU64<{ 30 * 24 * 60 * 60 }>;
 	// Clears a collection's nft-claims minter registration when the collection is deleted, so no
 	// registration outlives the collection it names.
 	type OnCollectionDeleted = indiv_pallet_nft_claims::ClearCollectionMinter<Runtime>;
@@ -3256,7 +3259,11 @@ pub mod migrations {
 	pub type SingleBlockMigrations = (Unreleased, Permanent);
 
 	/// MBM migrations to apply on runtime upgrade.
-	pub type MbmMigrations = (indiv_pallet_scarcity::migration::v3::MigrateToLocations<Runtime>,);
+	pub type MbmMigrations = (
+		indiv_pallet_scarcity::migration::v3::MigrateToLocations<Runtime>,
+		// After the location migration, which reads only the instance of a purse NFT.
+		indiv_pallet_scarcity::migration::v4::MigrateToPledges<Runtime>,
+	);
 }
 
 /// Executive: handles dispatch to the various modules.
