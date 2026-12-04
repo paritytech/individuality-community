@@ -641,7 +641,7 @@ pub trait GameTimes<T: Config> {
 	}
 }
 
-fn configured_phases<T: Config>() -> PhaseDurationValues {
+pub(crate) fn configured_phases<T: Config>() -> PhaseDurationValues {
 	StoredPhaseDurations::<T>::get().unwrap_or_else(T::DefaultPhaseDurations::get)
 }
 
