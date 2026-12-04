@@ -778,18 +778,26 @@ where
 	}
 
 	/// Name the account that may seize a pledged token fee-less, on its pledgee's authority.
+	///
+	/// Refuses a contract, because the delegate signs the native seize and no contract signs.
 	fn set_delegate(
 		collection: CollectionId,
 		call: &IScarcityCollection::setDelegateCall,
 		env: &mut impl Ext<T = T>,
 	) -> Result<Vec<u8>, Error> {
-		// Collection-membership validation reads, the delegate's reverse address mapping and the
-		// clock.
-		charge_reads(env, 4)?;
+		// Collection-membership validation reads, the delegate's reverse address mapping, its
+		// contract entry and the clock.
+		charge_reads(env, 5)?;
 		let (_, nft) = live_instance::<T>(collection, &call.tokenId)?;
 		let pledgee = Self::ensure_pledgee(&nft, env)?;
-		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::set_delegate())?;
 		let delegate = (call.delegate != Address::ZERO).then(|| account_of::<T>(&call.delegate));
+		if delegate
+			.as_ref()
+			.is_some_and(<T as indiv_pallet_scarcity::Config>::ContractAccounts::is_contract)
+		{
+			return Err(revert(ERR_CONTRACT_DELEGATE));
+		}
+		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::set_delegate())?;
 		Scarcity::<T>::do_set_delegate(&pledgee, nft.instance, delegate)
 			.map_err(revert_scarcity::<T>)?;
 		Ok(Vec::new())

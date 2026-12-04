@@ -417,12 +417,14 @@ interface IScarcityCollection {
     /// own key signs, into an empty key it picks, until the pledge ends. That seize spends one of
     /// the token's feeless moves and refills none. The zero address removes the delegate. The
     /// delegate acts by its address, so the key of an account that is unmapped when it is named
-    /// still seizes. A game names the winner's stake key, so the winner's wallet takes each prize
-    /// into a fresh key without a fee.
+    /// still seizes. A contract cannot be the delegate, because no contract signs the native call;
+    /// the pledgee moves the token to a contract with @custom:function seize. A game names the
+    /// winner's stake key, so the winner's wallet takes each prize into a fresh key without a fee.
     /// @param tokenId The pledged instance.
     /// @param delegate The account that may seize the instance, or the zero address for none.
     /// @custom:reverts "unknown token"
     /// @custom:reverts "caller holds no pledge on this token"
+    /// @custom:reverts "delegate is a contract: the delegate signs the native seize, which a contract cannot"
     function setDelegate(uint256 tokenId, address delegate) external;
 
     /// @notice Define a new immutable item in this collection with shared metadata defaults.

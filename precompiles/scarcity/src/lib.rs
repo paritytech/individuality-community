@@ -90,7 +90,8 @@
 //! precompile identifies the delegate by its address, like the pledgee. `setDelegate` stores the
 //! account the address resolves to, and [`ReviveDelegates`] lets the key that has the address sign
 //! the seize. A holder address read from `ownerOf` therefore names the holder's purse key, also
-//! after a reap removed the registration of that key.
+//! after a reap removed the registration of that key. `setDelegate` refuses a contract, because no
+//! contract signs the native seize.
 //!
 //! `name()`, `symbol()`, `tokenURI()`, ERC-7572 `contractURI()` and ERC-2981 `royaltyInfo()`
 //! read reserved metadata keys rather than dedicated pallet fields, so a collection opts into
@@ -363,6 +364,9 @@ pub const ERR_CONTRACT_HOLDING: &str =
 /// Revert reason when the holder moves a token that carries a pledge with effect.
 pub const ERR_PLEDGED: &str =
 	"token is pledged: only the pledgee can move it until the pledge ends";
+/// Revert reason when a pledgee names a contract as its delegate.
+pub const ERR_CONTRACT_DELEGATE: &str =
+	"delegate is a contract: the delegate signs the native seize, which a contract cannot";
 
 /// Registers a purse key's address when an instance arrives at it, for `indiv-pallet-scarcity`'s
 /// [`OnPurseOccupied`](indiv_pallet_scarcity::OnPurseOccupied) hook.

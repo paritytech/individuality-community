@@ -5186,6 +5186,34 @@ mod evm_fixture {
 		assert_eq!(output.data.get(..4), Some(&selector[..]), "{case}: wrong revert {output:?}");
 	}
 
+	/// `setDelegate` refuses a contract, which cannot sign the native seize.
+	#[test]
+	fn set_delegate_refuses_a_contract() {
+		new_test_ext().execute_with(|| {
+			// Deployed first: the balances of the pledge world saturate the total issuance, and an
+			// instantiation then overflows.
+			let alice = id_to_account(1);
+			map_account(&alice);
+			let vault = deploy(&alice, fixture_code("TokenVault"));
+			let world = PledgeWorld::new();
+			world.pledge_natively();
+
+			call_reverted_with(
+				&world.pledgee,
+				world.target,
+				IScarcityCollection::setDelegateCall {
+					tokenId: world.token,
+					delegate: alloy_address(vault),
+				}
+				.abi_encode(),
+				ERR_CONTRACT_DELEGATE,
+			);
+
+			let pledge = NftsByOwner::<Test>::get(&world.holder).unwrap().pledge.unwrap();
+			assert_eq!(pledge.delegate, None);
+		});
+	}
+
 	/// Two players pledge and join, settling releases the winner's stake and names the winner's
 	/// stake key the delegate of the loser's, and the winner seizes it fee-less into a fresh key.
 	#[test]

@@ -111,6 +111,8 @@ contract PledgeGame {
     /// other stake.
     /// @dev The winner's key holds its own stake, so it cannot receive a prize. As delegate it
     /// seizes each prize into a fresh key with the native fee-less call, while the pledges last.
+    /// Reverts for a winner that is a contract, which cannot sign that call; `settleIntoCustody`
+    /// serves such a winner.
     /// @param winningToken The stake whose holder wins.
     function settle(uint256 winningToken) external {
         if (msg.sender != operator) revert NotOperator();
