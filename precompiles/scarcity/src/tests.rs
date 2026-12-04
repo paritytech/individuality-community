@@ -17,9 +17,13 @@
 use super::*;
 use crate::mock::*;
 
-use frame_support::{assert_ok, traits::Currency};
+use frame_support::{
+	assert_ok,
+	dispatch::{DispatchResultWithPostInfo, GetDispatchInfo},
+	traits::Currency,
+};
 use indiv_pallet_scarcity::{
-	extension::{AsScarcity, AsScarcityInfo},
+	extension::{AsScarcity, AsScarcityInfo, CustomInvalidity},
 	ContractNftCount, Instances, Location,
 };
 use pallet_revive::{
@@ -31,7 +35,7 @@ use pallet_revive::{
 	ExecConfig, TransactionLimits,
 };
 use sp_runtime::{
-	traits::{TransactionExtension, TxBaseImplication},
+	traits::{DispatchTransaction, TransactionExtension, TxBaseImplication},
 	transaction_validity::{TransactionSource, TransactionValidityError},
 	AccountId32,
 };
@@ -3753,6 +3757,19 @@ impl PledgeWorld {
 	}
 }
 
+/// The extension that authorizes the delegate's seize of the instance that `holder` holds now.
+fn delegate_authorization(holder: &AccountId32) -> AsScarcity<Test> {
+	let nft = NftsByOwner::<Test>::get(holder).expect("the holder holds the instance");
+	AsScarcity::new(Some(AsScarcityInfo::AsDelegate {
+		instance: nft.instance,
+		state_nonce: nft.state_nonce,
+	}))
+}
+
+fn seize_feeless_call(to: AccountId32) -> RuntimeCall {
+	RuntimeCall::Scarcity(indiv_pallet_scarcity::Call::seize_feeless { to })
+}
+
 /// The answer of `AsScarcity` when `signer` submits the delegate's seize of the instance that
 /// `holder` holds into `to`.
 fn validate_delegate_seize(
@@ -3760,14 +3777,10 @@ fn validate_delegate_seize(
 	holder: &AccountId32,
 	to: AccountId32,
 ) -> Result<(), TransactionValidityError> {
-	let nft = NftsByOwner::<Test>::get(holder).expect("the holder holds the instance");
-	let call = RuntimeCall::Scarcity(indiv_pallet_scarcity::Call::seize_feeless { to });
-	let authorization =
-		AsScarcityInfo::AsDelegate { instance: nft.instance, state_nonce: nft.state_nonce };
-	AsScarcity::<Test>::new(Some(authorization))
+	delegate_authorization(holder)
 		.validate(
 			RuntimeOrigin::signed(signer.clone()),
-			&call,
+			&seize_feeless_call(to),
 			&Default::default(),
 			0,
 			(),
@@ -3775,6 +3788,24 @@ fn validate_delegate_seize(
 			TransactionSource::External,
 		)
 		.map(|_| ())
+}
+
+/// Run the delegate's seize of the instance that `holder` holds into `to`, signed by `signer`,
+/// through validation, preparation, dispatch and post-dispatch of `AsScarcity`.
+fn seize_as_delegate(
+	signer: &AccountId32,
+	holder: &AccountId32,
+	to: AccountId32,
+) -> Result<DispatchResultWithPostInfo, TransactionValidityError> {
+	let call = seize_feeless_call(to);
+	let info = call.get_dispatch_info();
+	delegate_authorization(holder).dispatch_transaction(
+		RuntimeOrigin::signed(signer.clone()),
+		call,
+		&info,
+		0,
+		0,
+	)
 }
 
 #[test]
@@ -4243,6 +4274,48 @@ fn a_pledgee_that_maps_its_account_after_the_pledge_keeps_it() {
 			}
 		});
 	}
+}
+
+/// `setDelegate` stores the account its address resolves to, and the key that has the address
+/// signs the seize, whether or not the stored account is its own.
+#[test]
+fn the_key_that_has_the_delegate_address_signs_the_seize() {
+	new_test_ext().execute_with(|| {
+		let world = PledgeWorld::new();
+		world.pledge_natively();
+		let name = |delegate: &AccountId32| {
+			let delegate = address_of::<Test>(delegate);
+			call_ok(
+				&world.pledgee,
+				world.target,
+				IScarcityCollection::setDelegateCall { tokenId: world.token, delegate }
+					.abi_encode(),
+			);
+			NftsByOwner::<Test>::get(&world.holder)
+				.unwrap()
+				.pledge
+				.unwrap()
+				.delegate
+				.unwrap()
+		};
+		let validate =
+			|signer: &AccountId32| validate_delegate_seize(signer, &world.holder, purse(0xCC).1);
+		let not_delegate = Err(CustomInvalidity::NotDelegate.into());
+
+		let mapped = id_to_account(8);
+		map_account(&mapped);
+		assert_eq!(name(&mapped), mapped, "a mapped key is stored as its own account");
+		assert_eq!(validate(&mapped), Ok(()));
+
+		let late = id_to_account(7);
+		assert_ne!(name(&late), late, "an unmapped key is stored as the fallback account");
+		assert_eq!(validate(&late), Ok(()));
+		assert_eq!(validate(&mapped), not_delegate, "the replaced delegate");
+		assert_eq!(validate(&world.alice), not_delegate, "a key with another address");
+
+		map_account(&late);
+		assert_eq!(validate(&late), Ok(()), "the key keeps the delegation once it is mapped");
+	});
 }
 
 /// `forceTransfer` announces `Unlocked` when it clears a pledge with effect, and only then.
@@ -5001,6 +5074,8 @@ mod evm_fixture {
 		alice: AccountId32,
 		game: H160,
 		game_account: AccountId32,
+		collection: CollectionId,
+		item: indiv_pallet_scarcity::ItemIndex,
 		target: H160,
 		players: [Player; 2],
 	}
@@ -5020,7 +5095,23 @@ mod evm_fixture {
 				Player { address, account, token: U256::from(instance) }
 			});
 			let game_account = account_of::<Test>(&alloy_address(game));
-			Self { alice, game, game_account, target: collection_address(collection), players }
+			let target = collection_address(collection);
+			Self { alice, game, game_account, collection, item, target, players }
+		}
+
+		/// Mint a token of the round's collection to the native key `account`, which the mint
+		/// registers.
+		fn native_player(&self, account: AccountId32) -> Player {
+			let instance = indiv_pallet_scarcity::Pallet::<Test>::do_mint(
+				self.alice.clone(),
+				self.collection,
+				self.item,
+				account.clone(),
+				alloc::vec![],
+			)
+			.unwrap();
+			let address = <Test as pallet_revive::Config>::AddressMapper::to_address(&account);
+			Player { address, account, token: U256::from(instance) }
 		}
 
 		/// Pledge `player`'s token natively, as `AsScarcity` dispatches it: the record leaves the
@@ -5052,23 +5143,6 @@ mod evm_fixture {
 				self.game,
 				IPledgeGame::settleCall { winningToken: winner }.abi_encode(),
 			)
-		}
-
-		/// Seize `loser`'s stake into `to` as `delegate`, as `AsScarcity` dispatches the fee-less
-		/// call: the record leaves the holder's key before the call and the call writes it to `to`.
-		fn seize_as_delegate(
-			&self,
-			delegate: &AccountId32,
-			loser: &Player,
-			to: AccountId32,
-		) -> frame_support::dispatch::DispatchResultWithPostInfo {
-			let nft = NftsByOwner::<Test>::take(&loser.account).unwrap();
-			let origin = RuntimeOrigin::from(indiv_pallet_scarcity::Origin::<Test>::Delegate {
-				delegate: delegate.clone(),
-				holder: loser.account.clone(),
-				nft,
-			});
-			Scarcity::seize_feeless(origin, to)
 		}
 
 		fn settle_into_custody(
@@ -5146,7 +5220,8 @@ mod evm_fixture {
 					"{compiler}: the winner's stake key is the delegate"
 				);
 
-				assert_ok!(game.seize_as_delegate(&winner.account, loser, prize.clone()));
+				assert_ok!(seize_as_delegate(&winner.account, &loser.account, prize.clone())
+					.expect("the winner's seize is valid"));
 
 				let moved = NftsByOwner::<Test>::get(&prize).expect("the prize key holds a token");
 				assert_eq!(U256::from(moved.instance), loser.token, "{compiler}");
@@ -5158,6 +5233,49 @@ mod evm_fixture {
 					&game.settle(&game.alice, winner.token),
 					IPledgeGame::Settled::SELECTOR,
 					compiler,
+				);
+			});
+		}
+	}
+
+	/// A winner whose stake key lost its registration to a reap still seizes: `settle` names the
+	/// fallback account of the key's address, and the key signs for it.
+	#[test]
+	fn a_winner_whose_stake_key_was_reaped_still_seizes() {
+		for (compiler, code) in pledge_game_codes() {
+			new_test_ext().execute_with(|| {
+				let game = Game::new(code);
+				let [_, loser] = &game.players;
+				let winner = game.native_player(id_to_account(10));
+				for player in [&winner, loser] {
+					game.pledge_to_game(player);
+					assert!(!game.join(&game.alice, player.token).did_revert(), "{compiler}");
+				}
+				// The key receives funds and spends them all, and the reap removes its
+				// registration.
+				Balances::make_free_balance_be(&winner.account, 1_000_000);
+				Balances::make_free_balance_be(&winner.account, 0);
+				assert!(!<Test as pallet_revive::Config>::AddressMapper::is_mapped(
+					&winner.account
+				));
+
+				let settled = game.settle(&game.alice, winner.token);
+				assert!(!settled.did_revert(), "{compiler}: {settled:?}");
+				let staked = NftsByOwner::<Test>::get(&loser.account).expect("the loser holds");
+				let delegate = staked.pledge.and_then(|pledge| pledge.delegate);
+				assert_ne!(
+					delegate,
+					Some(winner.account.clone()),
+					"{compiler}: the pledge stores the fallback account"
+				);
+
+				let (_, prize) = purse(0xC1);
+				assert_ok!(seize_as_delegate(&winner.account, &loser.account, prize.clone())
+					.expect("the winner's key signs for the fallback account"));
+				assert_eq!(
+					NftsByOwner::<Test>::get(&prize).map(|nft| U256::from(nft.instance)),
+					Some(loser.token),
+					"{compiler}"
 				);
 			});
 		}

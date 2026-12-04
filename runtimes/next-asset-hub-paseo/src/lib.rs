@@ -1179,6 +1179,9 @@ impl indiv_pallet_scarcity::Config for Runtime {
 	// stakes. Every other key receives one while it holds none, and an address whose code is
 	// gone keeps what it held.
 	type ContractAccounts = indiv_precompile_scarcity::ReviveContracts<Runtime>;
+	// A contract names a delegate by its address. The key that has the address signs the seize,
+	// also while the address resolves to another account.
+	type DelegateSigners = indiv_precompile_scarcity::ReviveDelegates<Runtime>;
 }
 
 /// XCM router instance to BridgeHub with bridging capabilities for `Kusama` global

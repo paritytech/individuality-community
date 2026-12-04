@@ -150,6 +150,7 @@ impl indiv_pallet_scarcity::Config for Test {
 	// These tests store no metadata, so the runtime's ERC-721 policy would never be consulted.
 	type MetadataPolicy = ();
 	type ContractAccounts = ();
+	type DelegateSigners = ();
 }
 
 parameter_types! {

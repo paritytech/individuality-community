@@ -812,10 +812,7 @@ where
 	/// stored one. Both accounts have the same address, so the owner still acts as the pledgee.
 	fn pledgee_account(nft: &NftOf<T>, caller: &T::AccountId) -> Option<T::AccountId> {
 		Scarcity::<T>::live_pledge(nft, now::<T>())
-			.filter(|pledge| {
-				pledge.pledgee == *caller ||
-					address_of::<T>(&pledge.pledgee) == address_of::<T>(caller)
-			})
+			.filter(|pledge| same_address::<T>(&pledge.pledgee, caller))
 			.map(|pledge| pledge.pledgee.clone())
 	}
 

@@ -4109,6 +4109,37 @@ mod pledges {
 		});
 	}
 
+	/// A signer the runtime accepts for the delegate account seizes, and the event carries the
+	/// account the pledge stores.
+	#[test]
+	fn a_signer_the_runtime_accepts_acts_as_the_delegate() {
+		new_test_ext().execute_with(|| {
+			delegated_instance();
+			assert_invalidity(
+				validate_seize(OTHER, 4).err().expect("not accepted yet"),
+				CustomInvalidity::NotDelegate,
+			);
+			DelegateAliases::set(&vec![(DELEGATE, OTHER)]);
+
+			let (_, val, origin) = validate_seize(OTHER, 4).expect("the signer is accepted");
+			let pre = prepare_seize(val, &origin, 4);
+			assert_ok!(Scarcity::seize_feeless(origin, 4));
+			post_dispatch(pre, Ok(()));
+
+			assert_eq!(nft_of(4).instance, 0);
+			System::assert_has_event(
+				Event::<Test>::SeizedByDelegate {
+					instance: 0,
+					collection: 0,
+					from: RECIPIENT,
+					to: 4,
+					delegate: DELEGATE,
+				}
+				.into(),
+			);
+		});
+	}
+
 	/// A contract holds any number of tokens and runs no purse hook, so the seize refunds it.
 	#[test]
 	fn the_delegate_seizes_fee_less_into_a_contract() {

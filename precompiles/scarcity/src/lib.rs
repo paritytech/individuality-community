@@ -87,8 +87,10 @@
 //!
 //! The pledgee can name a delegate with `setDelegate`. The delegate seizes the token natively and
 //! fee-less, with its own key, into an empty key it picks. That seize emits no log either. The
-//! delegate is resolved to an account when it is named, so a holder address read from `ownerOf`
-//! names the holder's own purse key.
+//! precompile identifies the delegate by its address, like the pledgee. `setDelegate` stores the
+//! account the address resolves to, and [`ReviveDelegates`] lets the key that has the address sign
+//! the seize. A holder address read from `ownerOf` therefore names the holder's purse key, also
+//! after a reap removed the registration of that key.
 //!
 //! `name()`, `symbol()`, `tokenURI()`, ERC-7572 `contractURI()` and ERC-2981 `royaltyInfo()`
 //! read reserved metadata keys rather than dedicated pallet fields, so a collection opts into
@@ -236,7 +238,7 @@ use core::{marker::PhantomData, num::NonZero};
 
 use frame_support::traits::Get;
 use indiv_pallet_scarcity::{
-	CollectionId, CollectionMetadata, Collections, ContractAccounts, ContractNfts,
+	CollectionId, CollectionMetadata, Collections, ContractAccounts, ContractNfts, DelegateSigners,
 	Error as ScarcityError, InstanceId, InstanceMetadata, ItemMetadata, MetadataKeyOf,
 	MetadataValueOf, NftOf, NftsByOwner, Transferability,
 };
@@ -433,6 +435,23 @@ where
 	}
 }
 
+/// Answers `indiv-pallet-scarcity`'s `DelegateSigners` from `pallet-revive`: a signer acts as the
+/// delegate when both accounts have the same address.
+///
+/// `setDelegate` stores the account that the delegate address resolves to. For the address of a
+/// native key without a registration, that is the fallback account, which the key cannot sign
+/// for. The account of the key has the same address, so the key acts as the delegate.
+pub struct ReviveDelegates<T>(PhantomData<T>);
+
+impl<T> DelegateSigners<T::AccountId> for ReviveDelegates<T>
+where
+	T: pallet_revive::Config,
+{
+	fn is_signer(delegate: &T::AccountId, signer: &T::AccountId) -> bool {
+		same_address::<T>(delegate, signer)
+	}
+}
+
 /// Extract the collection id from a per-collection precompile address.
 fn collection_id_of(address: &[u8; 20]) -> CollectionId {
 	let bytes: [u8; 4] = address[0..4].try_into().expect("slice is 4 bytes; qed");
@@ -500,6 +519,12 @@ fn revert_scarcity<T: indiv_pallet_scarcity::Config>(e: DispatchError) -> Error 
 
 fn account_of<T: pallet_revive::Config>(address: &Address) -> T::AccountId {
 	<T as pallet_revive::Config>::AddressMapper::to_account_id(&H160(address.into_array()))
+}
+
+/// Whether `a` and `b` have the same address, as an unmapped key and the fallback account of its
+/// address do.
+fn same_address<T: pallet_revive::Config>(a: &T::AccountId, b: &T::AccountId) -> bool {
+	a == b || address_of::<T>(a) == address_of::<T>(b)
 }
 
 const LOG_TARGET: &str = "runtime::scarcity-precompile";

@@ -88,6 +88,7 @@
 //! key or a contract, with no fee. Like a holder's transfer, that seize spends a feeless move and
 //! refills nothing. A game names the winner's stake key the delegate of each loser's stake. The
 //! stake key already holds a token, so the winner seizes each stake into a fresh key.
+//! [`Config::DelegateSigners`] decides which signers act as the delegate account the pledge stores.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -264,6 +265,22 @@ impl<AccountId> ContractAccounts<AccountId> for () {
 
 	#[cfg(feature = "runtime-benchmarks")]
 	fn set_contract(_account: &AccountId) {}
+}
+
+/// Tells the pallet which signers act as the delegate of a pledge.
+///
+/// A contract environment specifies the delegate as an address, and the pledge stores the account
+/// that the address resolves to. That account can differ from the account of the key that has the
+/// address, and the key cannot sign for it.
+pub trait DelegateSigners<AccountId> {
+	/// Whether `signer` acts as `delegate`, the account that a pledge stores.
+	fn is_signer(delegate: &AccountId, signer: &AccountId) -> bool;
+}
+
+impl<AccountId: PartialEq> DelegateSigners<AccountId> for () {
+	fn is_signer(delegate: &AccountId, signer: &AccountId) -> bool {
+		delegate == signer
+	}
 }
 
 /// Decides whether a metadata pair may be stored.
@@ -916,7 +933,8 @@ pub mod pallet {
 		/// origin.
 		Nft { owner: T::AccountId, nft: NftOf<T> },
 		/// The pledged NFT is removed from `holder`'s key by `AsScarcity` before dispatch and held
-		/// by this origin for the pledge's `delegate`.
+		/// by this origin for the pledge's `delegate`. `delegate` is the account the pledge
+		/// stores, which is not the signer when [`Config::DelegateSigners`] accepts another one.
 		Delegate { delegate: T::AccountId, holder: T::AccountId, nft: NftOf<T> },
 	}
 
@@ -1028,6 +1046,10 @@ pub mod pallet {
 		/// The accounts that can hold more than one instance. Defaults to `()` for runtimes
 		/// without contracts.
 		type ContractAccounts: crate::ContractAccounts<Self::AccountId>;
+
+		/// The signers that act as the delegate of a pledge. Defaults to `()` for runtimes
+		/// without contracts, where only the delegate account signs.
+		type DelegateSigners: crate::DelegateSigners<Self::AccountId>;
 	}
 
 	#[pallet::call]

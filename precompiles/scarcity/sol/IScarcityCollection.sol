@@ -415,9 +415,10 @@ interface IScarcityCollection {
     /// @dev This precompile's own function, not part of any ERC standard. The caller must hold a
     /// pledge on the token with effect now. The delegate seizes with the native fee-less call its
     /// own key signs, into an empty key it picks, until the pledge ends. That seize spends one of
-    /// the token's feeless moves and refills none. The zero address removes the delegate. A game
-    /// names the winner's stake key, so the winner's wallet takes each prize into a fresh key
-    /// without a fee.
+    /// the token's feeless moves and refills none. The zero address removes the delegate. The
+    /// delegate acts by its address, so the key of an account that is unmapped when it is named
+    /// still seizes. A game names the winner's stake key, so the winner's wallet takes each prize
+    /// into a fresh key without a fee.
     /// @param tokenId The pledged instance.
     /// @param delegate The account that may seize the instance, or the zero address for none.
     /// @custom:reverts "unknown token"

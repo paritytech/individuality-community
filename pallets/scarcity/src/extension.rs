@@ -63,13 +63,14 @@
 //!
 //! [`AsScarcityInfo::AsDelegate`] authorizes [`Call::seize_feeless`] for the delegate of a pledge
 //! with effect. The delegate signs with its own key, which need not hold an NFT, and names the
-//! pledged instance and its state nonce like a holder does. The NFT leaves the holder's key during
-//! preparation, as for a holder's transfer. Validation runs every check dispatch makes against the
-//! same state, so only an exhausted state nonce fails dispatch. A failed dispatch restores the NFT
-//! under the next state nonce and locks no key: the holder did not sign, and the delegate's key is
-//! not the one that holds the NFT.
+//! pledged instance and its state nonce like a holder does. [`Config::DelegateSigners`] decides
+//! which signers act as the delegate account the pledge stores. The NFT leaves the holder's key
+//! during preparation, as for a holder's transfer. Validation runs every check dispatch makes
+//! against the same state, so only an exhausted state nonce fails dispatch. A failed dispatch
+//! restores the NFT under the next state nonce and locks no key: the holder did not sign, and the
+//! delegate's key is not the one that holds the NFT.
 
-use crate::{pallet::*, weights::WeightInfo, Config, Nft, NftOf, Transferability};
+use crate::{pallet::*, weights::WeightInfo, Config, DelegateSigners, Nft, NftOf, Transferability};
 use codec::{Decode, DecodeWithMemTracking, Encode};
 use core::marker::PhantomData;
 use frame_support::{
@@ -250,10 +251,10 @@ impl<T: Config + Send + Sync> AsScarcity<T> {
 		instance: InstanceId,
 		state_nonce: u64,
 	) -> ValidateResult<Val<T>, <T as frame_system::Config>::RuntimeCall> {
-		let Some(frame_system::Origin::<T>::Signed(delegate)) = origin.as_system_ref() else {
+		let Some(frame_system::Origin::<T>::Signed(signer)) = origin.as_system_ref() else {
 			return Err(CustomInvalidity::OriginToAsNftMustBeSigned.into());
 		};
-		let delegate = delegate.clone();
+		let signer = signer.clone();
 		let now = T::UnixTime::now().as_secs();
 		// A contract's instance carries no pledge, so only a purse key can hold one to seize.
 		let holder = match Instances::<T>::get(instance).ok_or(CustomInvalidity::NoNft)? {
@@ -264,11 +265,12 @@ impl<T: Config + Send + Sync> AsScarcity<T> {
 		if nft.instance != instance || nft.state_nonce != state_nonce {
 			return Err(CustomInvalidity::NftStateMismatch.into());
 		}
-		if !Pallet::<T>::live_pledge(&nft, now)
-			.is_some_and(|pledge| pledge.delegate.as_ref() == Some(&delegate))
-		{
-			return Err(CustomInvalidity::NotDelegate.into());
-		}
+		// The origin carries the account the pledge stores, which dispatch compares with the
+		// pledge again.
+		let delegate = Pallet::<T>::live_pledge(&nft, now)
+			.and_then(|pledge| pledge.delegate.clone())
+			.filter(|delegate| T::DelegateSigners::is_signer(delegate, &signer))
+			.ok_or(CustomInvalidity::NotDelegate)?;
 		if to == &holder {
 			return Err(CustomInvalidity::TransferToSelf.into());
 		}
