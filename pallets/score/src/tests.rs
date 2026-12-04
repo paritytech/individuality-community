@@ -3525,8 +3525,8 @@ fn integrity_test_passes() {
 mod migration {
 	use super::*;
 	use crate::migration::{
-		v1, v1::MigrateToAttendedGamesCounter, v2::MigrateToNewlyRecognizedTestnetOnly,
-		MigrateV0ToV1, MigrateV1ToV2TestnetOnly,
+		v1, v1::MigrateToAttendedGamesCounter, v2::MigrateToNewlyRecognized, MigrateV0ToV1,
+		MigrateV1ToV2,
 	};
 	use frame_support::{
 		storage::unhashed,
@@ -3681,7 +3681,7 @@ mod migration {
 			let db = <Test as frame_system::Config>::DbWeight::get();
 			let weight = <MigrateV0ToV1<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
 			assert_eq!(weight, db.reads(1));
-			let weight = <MigrateV1ToV2TestnetOnly<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+			let weight = <MigrateV1ToV2<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
 			assert_eq!(weight, db.reads(1));
 
 			// The participant is untouched and only the version reads are charged.
@@ -3706,7 +3706,7 @@ mod migration {
 			assert_eq!(Participants::<Test>::get(&key), None, "the old encoding must not decode");
 
 			// The wired migration runs.
-			let weight = <MigrateV1ToV2TestnetOnly<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+			let weight = <MigrateV1ToV2<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
 
 			// Every stored field survives and the participant is not newly recognized.
 			assert_eq!(
@@ -3750,7 +3750,7 @@ mod migration {
 			);
 
 			// The inner migration runs.
-			MigrateToNewlyRecognizedTestnetOnly::<Test>::on_runtime_upgrade();
+			MigrateToNewlyRecognized::<Test>::on_runtime_upgrade();
 
 			// Each participant keeps its fields and its recognition.
 			for (key, participant) in expected {
@@ -3774,7 +3774,7 @@ mod migration {
 
 			// Both wired migrations run in the runtime order.
 			<MigrateV0ToV1<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
-			<MigrateV1ToV2TestnetOnly<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+			<MigrateV1ToV2<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
 
 			// The participant decodes under the current type.
 			assert_eq!(
@@ -3846,13 +3846,12 @@ mod migration {
 			);
 
 			// Pre-upgrade state is captured and the migration runs.
-			let state =
-				MigrateToNewlyRecognizedTestnetOnly::<Test>::pre_upgrade().expect("counts keys");
+			let state = MigrateToNewlyRecognized::<Test>::pre_upgrade().expect("counts keys");
 			assert_eq!(<(u32, u32)>::decode(&mut &state[..]).unwrap(), (3, 2));
-			MigrateToNewlyRecognizedTestnetOnly::<Test>::on_runtime_upgrade();
+			MigrateToNewlyRecognized::<Test>::on_runtime_upgrade();
 
 			// Post-upgrade check passes.
-			assert_ok!(MigrateToNewlyRecognizedTestnetOnly::<Test>::post_upgrade(state));
+			assert_ok!(MigrateToNewlyRecognized::<Test>::post_upgrade(state));
 		});
 	}
 
@@ -3866,15 +3865,14 @@ mod migration {
 				&key,
 				v1_participant(5, v1::Recognition::Recognized(1)),
 			);
-			let state =
-				MigrateToNewlyRecognizedTestnetOnly::<Test>::pre_upgrade().expect("counts keys");
+			let state = MigrateToNewlyRecognized::<Test>::pre_upgrade().expect("counts keys");
 
 			// A value that decodes as neither shape is dropped by `translate_values`.
 			unhashed::put_raw(&Participants::<Test>::hashed_key_for(&key), &[0xffu8]);
-			MigrateToNewlyRecognizedTestnetOnly::<Test>::on_runtime_upgrade();
+			MigrateToNewlyRecognized::<Test>::on_runtime_upgrade();
 
 			// Post-upgrade check reports the loss.
-			assert!(MigrateToNewlyRecognizedTestnetOnly::<Test>::post_upgrade(state).is_err());
+			assert!(MigrateToNewlyRecognized::<Test>::post_upgrade(state).is_err());
 		});
 	}
 
@@ -3888,9 +3886,8 @@ mod migration {
 				&key,
 				v1_participant(5, v1::Recognition::Recognized(1)),
 			);
-			let state =
-				MigrateToNewlyRecognizedTestnetOnly::<Test>::pre_upgrade().expect("counts keys");
-			MigrateToNewlyRecognizedTestnetOnly::<Test>::on_runtime_upgrade();
+			let state = MigrateToNewlyRecognized::<Test>::pre_upgrade().expect("counts keys");
+			MigrateToNewlyRecognized::<Test>::on_runtime_upgrade();
 
 			// The participant is marked as newly recognized after the migration.
 			Participants::<Test>::insert(
@@ -3899,7 +3896,7 @@ mod migration {
 			);
 
 			// Post-upgrade check reports it.
-			assert!(MigrateToNewlyRecognizedTestnetOnly::<Test>::post_upgrade(state).is_err());
+			assert!(MigrateToNewlyRecognized::<Test>::post_upgrade(state).is_err());
 		});
 	}
 }

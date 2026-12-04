@@ -276,7 +276,7 @@ pub type Migrations = (
 	// Single use! - remove once the upgrade carrying it is live.
 	indiv_pallet_score::migration::MigrateV0ToV1<Runtime>,
 	// Single use! - remove once the upgrade carrying it is live.
-	indiv_pallet_score::migration::MigrateV1ToV2TestnetOnly<Runtime>,
+	indiv_pallet_score::migration::MigrateV1ToV2<Runtime>,
 	// Single use! - remove once the upgrade carrying it is live.
 	indiv_pallet_airdrop::migration::MigrateV0ToV1<Runtime>,
 	// Single use! - remove once the upgrade carrying it is live.

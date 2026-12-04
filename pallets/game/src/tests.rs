@@ -5456,21 +5456,6 @@ mod airdrop {
 		);
 	}
 
-	/// The account variant for the single event `event_id`, with a VRF signature that verifies.
-	/// Registers a fresh sr25519 key as the public key of `account`.
-	fn valid_account_proofs(
-		account: AccountId32,
-		event_id: indiv_pallet_airdrop::types::EventId,
-	) -> crate::AirdropVrfs<<verifiable::mock::Mock as verifiable::GenerateVerifiable>::Proof> {
-		let pair = sr25519::Pair::from_seed(b"valid_account_proofs_seed_______");
-		register_account_pubkey(account, pair.public());
-		let signature = pair.vrf_sign(
-			&indiv_pallet_airdrop::vrf::transcript_for_event(&event_id, &pair.public())
-				.into_sign_data(),
-		);
-		crate::AirdropVrfs::Account(vec![signature].try_into().expect("one entry fits the bound"))
-	}
-
 	/// Make `account` a newly recognized player. The player is active so that it signs up with
 	/// `sign_up_with_account`.
 	fn force_newly_recognized(account: AccountId32) {
@@ -5490,21 +5475,6 @@ mod airdrop {
 				credibility: PlayerCredibility::Invited,
 			},
 		);
-	}
-
-	/// Start a game with one airdrop event open for registration. Returns the event id.
-	fn new_game_with_open_airdrop() -> indiv_pallet_airdrop::types::EventId {
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 2,
-			max_group_size: 3,
-			airdrops: test_airdrops(1),
-			tenure_claim_window: 0,
-		};
-		assert_ok!(Game::new_game(&schedule));
-		let event_id = Game::airdrop_event_id(GameIndex::<Test>::get(), 0);
-		set_event_status(event_id, Status::Registering { total_participants: 0 });
-		event_id
 	}
 
 	/// Disable the airdrop's prize asset so the next `T::Airdrop::schedule` call
@@ -5861,14 +5831,24 @@ mod airdrop {
 	#[test]
 	fn sign_up_accepts_both_variants_for_newly_recognized_player() {
 		new_test_ext().execute_with(|| {
-			let event_id = new_game_with_open_airdrop();
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 10,
+				rounds: 2,
+				max_group_size: 3,
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
+			};
+			assert_ok!(Game::new_game(&schedule));
+			let game_index = GameIndex::<Test>::get();
+			open_airdrop_events(game_index, 1);
+			let event_id = Game::airdrop_event_id(game_index, 0);
 			force_newly_recognized(ALICE);
 			force_newly_recognized(BOB);
 
 			assert_ok!(Game::sign_up_with_account(
 				RuntimeOrigin::signed(ALICE),
 				DEFAULT_IDENTIFIER_KEY,
-				Some(valid_account_proofs(ALICE, event_id)),
+				Some(alice_airdrop_vrfs(game_index, 1)),
 			));
 			assert_ok!(Game::sign_up_with_account(
 				RuntimeOrigin::signed(BOB),

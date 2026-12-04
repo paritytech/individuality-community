@@ -40,12 +40,11 @@ pub type MigrateV0ToV1<T> = VersionedMigration<
 
 /// Adds `newly_recognized` to every stored participant that is `Recognized`, as `false`.
 ///
-/// Use it on a testnet only. It translates every participant in one block and its weight does not
-/// include the proof size.
-pub type MigrateV1ToV2TestnetOnly<T> = VersionedMigration<
+/// It translates every participant in one block and its weight does not include the proof size.
+pub type MigrateV1ToV2<T> = VersionedMigration<
 	1,
 	2,
-	v2::MigrateToNewlyRecognizedTestnetOnly<T>,
+	v2::MigrateToNewlyRecognized<T>,
 	Pallet<T>,
 	<T as frame_system::Config>::DbWeight,
 >;
@@ -156,14 +155,14 @@ pub mod v1 {
 pub mod v2 {
 	use super::*;
 
-	/// Use [`MigrateV1ToV2TestnetOnly`] rather than this directly.
+	/// Use [`MigrateV1ToV2`] rather than this directly.
 	///
 	/// A second run decodes a migrated `Recognized` participant with the version 1 layout. It then
 	/// reads `newly_recognized` as part of `last_attended_game` and corrupts the entry. The
 	/// version gate prevents a second run.
-	pub struct MigrateToNewlyRecognizedTestnetOnly<T>(PhantomData<T>);
+	pub struct MigrateToNewlyRecognized<T>(PhantomData<T>);
 
-	impl<T: Config> UncheckedOnRuntimeUpgrade for MigrateToNewlyRecognizedTestnetOnly<T> {
+	impl<T: Config> UncheckedOnRuntimeUpgrade for MigrateToNewlyRecognized<T> {
 		fn on_runtime_upgrade() -> Weight {
 			let mut translated = 0u64;
 			Participants::<T>::translate_values(|old: v1::Participant<BalanceOf<T>>| {
@@ -191,8 +190,7 @@ pub mod v2 {
 			});
 			log::info!(target: LOG_TARGET, "translated {translated} participants");
 			// `DbWeight` gives the `ref_time` of the reads and writes only. The weight has no
-			// `proof_size` for the participants that the translation pulls into the PoV. A testnet
-			// accepts that, hence the `TestnetOnly` suffix.
+			// `proof_size` for the participants that the translation pulls into the PoV.
 			T::DbWeight::get().reads_writes(translated.saturating_add(1), translated)
 		}
 
