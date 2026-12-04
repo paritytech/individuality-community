@@ -85,9 +85,9 @@ fn mint_pledged<T: Config>(
 	let (collection, item) = create_definition::<T>(owner)?;
 	let instance =
 		Pallet::<T>::do_mint(owner.clone(), collection, item, holder.clone(), Vec::new())?;
-	let nft = NftsByOwner::<T>::take(holder).expect("holder has the minted NFT");
-	let origin: T::RuntimeOrigin = Origin::<T>::Nft { owner: holder.clone(), nft }.into();
-	Pallet::<T>::pledge(origin, pledgee.clone(), longest_pledge::<T>()).map_err(|e| e.error)?;
+	// The paid pledge spends no feeless move, so the delegate's seize validates on a runtime with
+	// a budget of one move.
+	Pallet::<T>::do_pledge_by_holder(holder, instance, pledgee.clone(), longest_pledge::<T>())?;
 	Ok(instance)
 }
 
@@ -564,7 +564,8 @@ mod benchmarks {
 		Ok(())
 	}
 
-	/// Measured on a failed dispatch, whose restore writes the whole record back.
+	/// Measured on a successful dispatch. It removes the record and the lock of the holder, and a
+	/// failed dispatch writes the record alone.
 	#[benchmark]
 	fn as_scarcity_delegate_pipeline() -> Result<(), BenchmarkError> {
 		let owner: T::AccountId = account("owner", 0, 0);
@@ -575,6 +576,7 @@ mod benchmarks {
 		NftsByOwner::<T>::remove(&destination);
 		let instance = mint_pledged::<T>(&owner, &holder, &pledgee)?;
 		Pallet::<T>::do_set_delegate(&pledgee, instance, Some(delegate.clone()))?;
+		Locked::<T>::insert(&holder, LockInfo { retries: u8::MAX, until: 0 });
 		let nft = NftsByOwner::<T>::get(&holder).expect("holder has the pledged NFT");
 
 		let call: T::RuntimeCall = Call::<T>::seize_feeless { to: destination }.into();
@@ -584,7 +586,6 @@ mod benchmarks {
 			state_nonce: nft.state_nonce,
 		}));
 		let origin: T::RuntimeOrigin = RawOrigin::Signed(delegate).into();
-		let failed_dispatch = Err(DispatchError::Other("benchmark failure"));
 
 		#[block]
 		{
@@ -602,18 +603,12 @@ mod benchmarks {
 			let pre = extension
 				.prepare(val, &origin, &call, &info, 0)
 				.expect("validated NFT is prepared");
-			AsScarcity::<T>::post_dispatch_details(
-				pre,
-				&info,
-				&Default::default(),
-				0,
-				&failed_dispatch,
-			)
-			.expect("failed dispatch is restored");
+			AsScarcity::<T>::post_dispatch_details(pre, &info, &Default::default(), 0, &Ok(()))
+				.expect("successful dispatch clears the lock");
 		}
 
-		let restored = NftsByOwner::<T>::get(&holder).expect("the holder keeps the NFT");
-		assert_eq!(restored.state_nonce, nft.state_nonce + 1);
+		assert!(!NftsByOwner::<T>::contains_key(&holder));
+		assert!(!Locked::<T>::contains_key(&holder));
 		Ok(())
 	}
 
