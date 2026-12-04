@@ -18,7 +18,10 @@ use super::*;
 use crate::mock::*;
 
 use frame_support::{assert_ok, traits::Currency};
-use indiv_pallet_scarcity::{ContractNftCount, Instances, Location};
+use indiv_pallet_scarcity::{
+	extension::{AsScarcity, AsScarcityInfo},
+	ContractNftCount, Instances, Location,
+};
 use pallet_revive::{
 	precompiles::alloy::{
 		primitives::Bytes,
@@ -27,7 +30,11 @@ use pallet_revive::{
 	sp_runtime::Weight,
 	ExecConfig, TransactionLimits,
 };
-use sp_runtime::AccountId32;
+use sp_runtime::{
+	traits::{TransactionExtension, TxBaseImplication},
+	transaction_validity::{TransactionSource, TransactionValidityError},
+	AccountId32,
+};
 use IScarcityCollection::IScarcityCollectionCalls;
 use IScarcityFactory::IScarcityFactoryCalls;
 
@@ -3746,6 +3753,30 @@ impl PledgeWorld {
 	}
 }
 
+/// The answer of `AsScarcity` when `signer` submits the delegate's seize of the instance that
+/// `holder` holds into `to`.
+fn validate_delegate_seize(
+	signer: &AccountId32,
+	holder: &AccountId32,
+	to: AccountId32,
+) -> Result<(), TransactionValidityError> {
+	let nft = NftsByOwner::<Test>::get(holder).expect("the holder holds the instance");
+	let call = RuntimeCall::Scarcity(indiv_pallet_scarcity::Call::seize_feeless { to });
+	let authorization =
+		AsScarcityInfo::AsDelegate { instance: nft.instance, state_nonce: nft.state_nonce };
+	AsScarcity::<Test>::new(Some(authorization))
+		.validate(
+			RuntimeOrigin::signed(signer.clone()),
+			&call,
+			&Default::default(),
+			0,
+			(),
+			&TxBaseImplication(()),
+			TransactionSource::External,
+		)
+		.map(|_| ())
+}
+
 #[test]
 fn pledge_of_reports_only_a_pledge_with_effect() {
 	new_test_ext().execute_with(|| {
@@ -4949,7 +4980,9 @@ mod evm_fixture {
 	const GAME_NOW: u64 = 1_000;
 	/// The Unix second by which a round settles.
 	const GAME_DEADLINE: u64 = 1_500;
-	/// When the pledges the players make stop having effect, after the deadline.
+	/// `PledgeGame.CLAIM_WINDOW`: the seconds a stake's pledge must outlive the deadline.
+	const GAME_CLAIM_WINDOW: u64 = 300;
+	/// When the pledges the players make stop having effect, after the claim window.
 	const GAME_PLEDGE_UNTIL: u64 = 2_000;
 
 	fn pledge_game_codes() -> [(&'static str, Vec<u8>); 2] {
@@ -5200,7 +5233,7 @@ mod evm_fixture {
 		}
 	}
 
-	/// `join` counts only a pledge that names the round and outlives its deadline.
+	/// `join` counts only a pledge that names the round and outlives its claim window.
 	#[test]
 	fn join_refuses_a_pledge_that_does_not_bind_the_token_to_the_round() {
 		for (compiler, code) in pledge_game_codes() {
@@ -5219,11 +5252,42 @@ mod evm_fixture {
 					IPledgeGame::NotPledgedHere::SELECTOR,
 					&alloc::format!("{compiler}: a token pledged elsewhere"),
 				);
-				game.pledge_natively(second, game.game_account.clone(), GAME_DEADLINE);
+				let window_end = GAME_DEADLINE + GAME_CLAIM_WINDOW;
+				game.pledge_natively(second, game.game_account.clone(), window_end);
 				assert_custom_error(
 					&game.join(&game.alice, second.token),
 					IPledgeGame::PledgeTooShort::SELECTOR,
-					&alloc::format!("{compiler}: a pledge that ends at the deadline"),
+					&alloc::format!("{compiler}: a pledge that ends with the claim window"),
+				);
+			});
+		}
+	}
+
+	/// The shortest pledge `join` accepts leaves the winner the whole claim window after a settle
+	/// at the deadline.
+	#[test]
+	fn the_shortest_stake_leaves_the_winner_the_claim_window() {
+		for (compiler, code) in pledge_game_codes() {
+			new_test_ext().execute_with(|| {
+				let game = Game::new(code);
+				let [winner, loser] = &game.players;
+				let window_end = GAME_DEADLINE + GAME_CLAIM_WINDOW;
+				game.pledge_to_game(winner);
+				game.pledge_natively(loser, game.game_account.clone(), window_end + 1);
+				for player in &game.players {
+					assert!(!game.join(&game.alice, player.token).did_revert(), "{compiler}");
+				}
+
+				MockNow::set(GAME_DEADLINE);
+				let settled = game.settle(&game.alice, winner.token);
+				assert!(!settled.did_revert(), "{compiler}: {settled:?}");
+
+				MockNow::set(window_end);
+				let (_, prize) = purse(0xC1);
+				assert_eq!(
+					validate_delegate_seize(&winner.account, &loser.account, prize),
+					Ok(()),
+					"{compiler}"
 				);
 			});
 		}

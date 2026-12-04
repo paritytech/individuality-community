@@ -30,20 +30,25 @@ import "../../scarcity/sol/IScarcityCollection.sol";
 /// - `settleIntoCustody` seizes each other stake into this contract, which holds any number, and
 ///   the winner takes each prize out with `claimPrize`. The winner names no keys in advance.
 /// The contract follows the rules `IScarcityCollection` sets for contracts that take pledges:
-/// - `join` counts a token only when the pledge names this contract and outlives `deadline`.
+/// - `join` counts a token only when the pledge names this contract and outlives `deadline` by
+///   more than `CLAIM_WINDOW`.
 /// - `join` counts a token only while it has a feeless move left, which the winner's seize spends.
 /// - `join` credits `ownerOf`, never `msg.sender`, so a front-run `join` credits the holder.
 /// - Settlement runs while every pledge still has effect, or it reverts as a whole. After `settle`,
-///   the winner seizes before the pledges expire, or the losers keep their stakes.
+///   the winner seizes before the pledges expire, or the losers keep their stakes. A round settled
+///   by `deadline` leaves the winner `CLAIM_WINDOW` to seize.
 /// A fixture: it accepts one collection, fixed at deployment, and keeps no other record.
 /// @custom:security-contact admin@parity.io
 contract PledgeGame {
     /// @notice The most stakes one round holds, which bounds `settle`.
     uint256 public constant MAX_STAKES = 8;
+    /// @notice The seconds the winner has to seize the prizes of a round settled at `deadline`.
+    uint64 public constant CLAIM_WINDOW = 5 minutes;
 
     /// @notice The collection whose tokens this round takes.
     IScarcityCollection public immutable collection;
-    /// @notice The Unix second by which the round settles. A stake's pledge must outlive it.
+    /// @notice The Unix second by which the round settles. A stake's pledge must outlive it by
+    /// more than `CLAIM_WINDOW`.
     uint64 public immutable deadline;
     /// @notice The account that settles the round.
     address public immutable operator;
@@ -59,7 +64,7 @@ contract PledgeGame {
 
     /// @notice The token's pledge does not name this contract.
     error NotPledgedHere();
-    /// @notice The token's pledge ends before the round can settle.
+    /// @notice The token's pledge ends before the round can settle and the winner can seize.
     error PledgeTooShort();
     /// @notice The token has no feeless move left for the winner's seize.
     error NoFeelessMove();
@@ -95,7 +100,7 @@ contract PledgeGame {
         if (stakes.length == MAX_STAKES) revert Full();
         (address pledgee, uint64 until) = collection.pledgeOf(tokenId);
         if (pledgee != address(this)) revert NotPledgedHere();
-        if (until <= deadline) revert PledgeTooShort();
+        if (until <= deadline + CLAIM_WINDOW) revert PledgeTooShort();
         (,,,, uint16 feelessMovesLeft) = collection.instanceInfo(tokenId);
         if (feelessMovesLeft == 0) revert NoFeelessMove();
         stakerOf[tokenId] = collection.ownerOf(tokenId);
