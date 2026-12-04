@@ -24,7 +24,7 @@ use indiv_support::crypto::BandersnatchSuite;
 use verifiable::ring::ring_signature_size;
 
 /// The airdrop entry counts of the airdrop sweep.
-const AIRDROP_COUNTS: [u8; 5] = [0, 1, 2, 4, MAX_GAME_AIRDROPS];
+const AIRDROP_COUNTS: [u8; 2] = [0, MAX_GAME_AIRDROPS];
 
 /// The airdrop entries of a sign-up.
 type Airdrops = AirdropVrfs<indiv_pallet_airdrop::ProofOf<Runtime>>;
@@ -94,8 +94,6 @@ pub(super) struct SignUps {
 pub(super) struct SignUpsWithoutProof {
 	pub(super) account: TxPath,
 	pub(super) account_with_vrf_airdrops: TxPath,
-	pub(super) invite: TxPath,
-	pub(super) invite_with_vrf_airdrops: TxPath,
 	pub(super) lite_alias_account: TxPath,
 	pub(super) lite_alias_account_with_vrf_airdrops: TxPath,
 }
@@ -120,10 +118,8 @@ pub(super) struct Reports {
 /// VRF, a recognized one by ring proof.
 pub(super) struct AirdropSweepRow {
 	pub(super) airdrops: u8,
-	/// A new player signing up with its account.
+	/// A player that is not recognized signing up with its account.
 	pub(super) account_by_vrf: TxPath,
-	/// An invited player. `GameAsInvited` validates the entries as well as the call.
-	pub(super) invite_by_vrf: TxPath,
 	/// A recognized player signing up with its account.
 	pub(super) account_by_proof: TxPath,
 	/// A recognized player signing up with its alias account.
@@ -167,16 +163,6 @@ impl Paths {
 					&player,
 					sign_up_with_account(vrf_airdrops(&player, MAX_GAME_AIRDROPS)),
 				),
-			),
-			invite: TxPath::new(
-				"invite, one airdrop by VRF",
-				limits,
-				&by_invite(&player, sign_up_with_invite(vrf_airdrops(&player, GAME_AIRDROPS))),
-			),
-			invite_with_vrf_airdrops: TxPath::new(
-				"invite, max airdrops by VRF",
-				limits,
-				&by_invite(&player, sign_up_with_invite(vrf_airdrops(&player, MAX_GAME_AIRDROPS))),
 			),
 			lite_alias_account: TxPath::new(
 				"lite alias account, one airdrop by VRF",
@@ -279,12 +265,10 @@ impl SignUps {
 }
 
 impl SignUpsWithoutProof {
-	fn all(&self) -> [&TxPath; 6] {
+	fn all(&self) -> [&TxPath; 4] {
 		[
 			&self.account,
 			&self.account_with_vrf_airdrops,
-			&self.invite,
-			&self.invite_with_vrf_airdrops,
 			&self.lite_alias_account,
 			&self.lite_alias_account_with_vrf_airdrops,
 		]
@@ -320,11 +304,6 @@ impl AirdropSweepRow {
 				limits,
 				&build_signed_ext(player, sign_up_with_account(by_vrf())),
 			),
-			invite_by_vrf: TxPath::new(
-				"invite by VRF",
-				limits,
-				&by_invite(player, sign_up_with_invite(by_vrf())),
-			),
 			account_by_proof: TxPath::new(
 				"account by proof",
 				limits,
@@ -346,10 +325,9 @@ impl AirdropSweepRow {
 		}
 	}
 
-	pub(super) fn all(&self) -> [&TxPath; 5] {
+	pub(super) fn all(&self) -> [&TxPath; 4] {
 		[
 			&self.account_by_vrf,
-			&self.invite_by_vrf,
 			&self.account_by_proof,
 			&self.alias_account_by_proof,
 			&self.ring_proof_by_proof,
@@ -394,27 +372,14 @@ fn sign_up_with_alias(player: &sr25519::Pair, airdrops: Option<Airdrops>) -> Run
 	})
 }
 
-/// An invite signs up a new player, whose airdrop entries are VRFs.
-fn sign_up_with_invite(airdrops: Option<Airdrops>) -> RuntimeCall {
-	RuntimeCall::Game(indiv_pallet_game::Call::sign_up_with_invite {
-		identifier_key: [0; 65],
-		airdrops,
-	})
-}
-
-/// A lite invite also signs up a new player. `AsLiteAliasWithProof` only dispatches
-/// `set_alias_account`, so a lite alias signs up through its account.
+/// A lite invite signs up a new player, whose airdrop entry is a VRF. `AsLiteAliasWithProof`
+/// only dispatches `set_alias_account`, so a lite alias signs up through its account.
 fn sign_up_with_account_lite_invite(airdrops: Option<Airdrops>) -> RuntimeCall {
 	RuntimeCall::Game(indiv_pallet_game::Call::sign_up_with_account_lite_invite {
 		account: Sr25519Keyring::Alice.to_account_id(),
 		identifier_key: [0; 65],
 		airdrops,
 	})
-}
-
-/// `call` signed by `player` through the `GameAsInvited` extension.
-fn by_invite(player: &sr25519::Pair, call: RuntimeCall) -> UncheckedExtrinsic {
-	build_signed_game_invited_ext(player, &sr25519::Pair::from_seed(&[98; 32]), call)
 }
 
 /// `call` from a person alias authenticated by a ring proof, which no signature accompanies.
