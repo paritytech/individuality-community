@@ -114,11 +114,8 @@ pub enum PlayerRegistration {
 }
 
 /// The information of a player.
-///
-/// The player may hold a deposit and a sufficient ref, both must be handled when the player is
-/// removed.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Debug, DecodeWithMemTracking)]
-pub struct Player<PlayDeposit> {
+pub struct Player {
 	/// The index of the first game this player was eligible to play.
 	pub first_game: GameIdx,
 	/// The registration of the player for the current game.
@@ -144,11 +141,10 @@ pub struct Player<PlayDeposit> {
 	/// player's personhood changes mid-game (e.g. via early attendance enactment).
 	pub vote_weight: u8,
 	/// The credibility, the reason the player can play.
-	/// This is also used to know if the player is recognized or not.
-	pub credibility: PlayerCredibility<PlayDeposit>,
+	pub credibility: PlayerCredibility,
 }
 
-impl<PlayDeposit> Player<PlayDeposit> {
+impl Player {
 	/// Whether the player is registered for the current game.
 	pub fn is_registered(&self) -> bool {
 		self.registration == PlayerRegistration::Registered
@@ -229,10 +225,13 @@ pub enum AttendanceStatus {
 /// not be in a ring yet. The variant holds exactly one entry per scheduled airdrop event of the
 /// game, in airdrop-index order: the entry at position `i` is bound to the event id of airdrop
 /// index `i` (see `Pallet::airdrop_event_id`).
+///
+/// The number of entries must equal `airdrops_scheduled` of the `Game`. A sign-up fails if the
+/// number differs or an airdrop event rejects its entry. A sign-up with `None` enters no draw.
 #[derive(Encode, Decode, TypeInfo, Debug, Clone, PartialEq, Eq)]
 #[scale_info(skip_type_params(P))]
 pub enum AirdropVrfs<P> {
-	/// VRFs for non-recognized players.
+	/// VRFs for non-recognized and newly recognized players.
 	///
 	/// When used with `indiv-pallet-airdrop`, each entry is the sr25519 VRF signature from the
 	/// player's account key (meaning only account id from sr25519 keys are supported) for the
@@ -290,20 +289,30 @@ pub(crate) enum SignUpArgs<AccountId, Signature, Proof> {
 	Account {
 		who: AccountId,
 		identifier_key: CommunicationIdentifier,
-		new_invited: bool,
+		sign_up: AccountSignUp,
 		airdrops: Option<AirdropVrfs<Proof>>,
 	},
 }
 
+/// How an account-based player signs up.
+pub(crate) enum AccountSignUp {
+	/// A lite person invites the account. The account is new or archived.
+	LiteInvite,
+	/// The account is an active player.
+	ActivePlayer,
+}
+
 /// The credibility of a player.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Debug, DecodeWithMemTracking)]
-pub enum PlayerCredibility<PlayDeposit> {
-	/// Is playing using the invitation.
+pub enum PlayerCredibility {
+	/// An account that a lite person invites. An account that signed up with an invite ticket in
+	/// storage version 2, or whose play deposit the migration to version 3 releases, also has it.
+	#[codec(index = 0)]
 	Invited,
-	/// Is recognized or **has been** recognized.
+	/// A person that another DIM recognizes and that signs up with their alias. An account
+	/// that reached personhood with a play deposit in storage version 2 also has it.
+	#[codec(index = 1)]
 	Recognized,
-	/// Is playing using a deposit.
-	Deposit(PlayDeposit),
 }
 
 /// The information for a player that has been archived, when its score is zero.
@@ -426,7 +435,7 @@ pub enum CancellingStep<AccountId: Into<sp_statement_store::AccountId>> {
 /// The steps for the player-process phase.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Debug, PartialEq)]
 pub enum PlayerProcessStep<AccountId: Into<sp_statement_store::AccountId>> {
-	/// Iterate every player to settle attendance and burn deposits.
+	/// Iterate every player to settle attendance.
 	Step1ProcessPlayers { last_iteration: Option<AccountOrPerson<AccountId>>, player_count: u32 },
 	/// Drain the per-game index <-> player maps (`IndexToPlayer` and
 	/// `PlayerToIndex`) in bounded chunks, then kill the game.
@@ -533,7 +542,7 @@ impl GroupsSetting {
 }
 
 /// The maximum number of airdrop events that can be scheduled alongside one game.
-pub const MAX_GAME_AIRDROPS: u8 = 16;
+pub const MAX_GAME_AIRDROPS: u8 = 1;
 
 /// One airdrop event to schedule alongside a game, with its timing relative to the game play
 /// time.

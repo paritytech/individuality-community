@@ -162,7 +162,7 @@ pub mod async_backing {
 
 	/// The average expected block time that we are targeting.
 	pub const MILLISECS_PER_BLOCK: u64 = 2_000;
-	pub const SLOT_DURATION: u64 = 12_000;
+	pub const SLOT_DURATION: u64 = 24_000;
 
 	// Time is measured by number of blocks.
 	pub const MINUTES: BlockNumber = 60_000 / (MILLISECS_PER_BLOCK as BlockNumber);
@@ -232,7 +232,6 @@ pub type TxExtensionV1 = cumulus_pallet_weight_reclaim::StorageWeightReclaim<
 			indiv_pallet_people::extension::AsPerson<Runtime>,
 			indiv_pallet_proof_of_ink::extension::AsProofOfInkParticipant<Runtime>,
 			indiv_pallet_score::ScoreAsParticipant<Runtime>,
-			indiv_pallet_game::GameAsInvited<Runtime>,
 			indiv_pallet_people_lite::extension::PeopleLiteAuth<Runtime>,
 			indiv_pallet_members::extension::AsMember<Runtime>,
 			indiv_pallet_coinage::extension::AsCoinage<Runtime>,
@@ -284,6 +283,9 @@ pub type Migrations = (
 	indiv_pallet_game::migration::MigrateV0ToV1<Runtime>,
 	// Single use! - remove once the upgrade carrying it is live.
 	indiv_pallet_game::migration::MigrateV1ToV2<Runtime, people::PlayerStatementLimitBeforeV2>,
+	// Single use! - remove once the upgrade carrying it is live.
+	// polkadot-sdk#12876: `LastProcessedHrmpMessage` gains the HRMP sender.
+	cumulus_pallet_parachain_system::migration::MigrateV3ToV4<Runtime>,
 	// permanent
 	pallet_xcm::migration::MigrateToLatestXcmVersion<Runtime>,
 	// permanent, a no-op once the chunk page hashes are set (via genesis on this runtime)
@@ -318,7 +320,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_version: 3_006_000,
 	impl_version: 0,
 	apis: RUNTIME_API_VERSIONS,
-	transaction_version: 7,
+	transaction_version: 8,
 	system_version: 1,
 };
 
@@ -408,8 +410,6 @@ impl pallet_balances::Config for Runtime {
 	type ReserveIdentifier = [u8; 8];
 	type RuntimeFreezeReason = RuntimeFreezeReason;
 	type RuntimeHoldReason = RuntimeHoldReason;
-	type FreezeIdentifier = ();
-	type MaxFreezes = ConstU32<0>;
 	type DoneSlashHandler = ();
 }
 
@@ -816,6 +816,14 @@ impl pallet_migrations::Config for Runtime {
 		indiv_pallet_people::migration::MigrateV0ToV1<Runtime>,
 		// Single use! - remove once the upgrade carrying it is live.
 		indiv_pallet_resources::migration::v1::RecordGrantedAllowances<Runtime>,
+		// Single use! - remove once the upgrade carrying it is live.
+		indiv_pallet_honour::migration::v1::MigratePointsToActive<Runtime>,
+		// Single use! - remove once the upgrade carrying it is live.
+		indiv_pallet_resources::migration::v2::RecordConsumerAllowances<Runtime>,
+		// Single use! - remove once the upgrade carrying it is live, with `people::V2PlayDeposit`,
+		// `people::PlayDepositReason` and the items in the code debt of `indiv_pallet_game`.
+		// Check first that no account holds `people::PlayDepositReason`.
+		indiv_pallet_game::migration::v3::MigrateV2ToV3<Runtime, people::V2PlayDeposit, Balance>,
 	);
 	// Benchmarks need mocked migrations to guarantee that they succeed.
 	#[cfg(feature = "runtime-benchmarks")]
@@ -898,7 +906,6 @@ fn stmt_store_replacement_fee() -> Balance {
 			indiv_pallet_people::extension::AsPerson::<Runtime>::new(None),
 			indiv_pallet_proof_of_ink::extension::AsProofOfInkParticipant::<Runtime>::new(None),
 			indiv_pallet_score::ScoreAsParticipant::<Runtime>::new(None),
-			indiv_pallet_game::GameAsInvited::<Runtime>::new(None),
 			indiv_pallet_people_lite::extension::PeopleLiteAuth::<Runtime>::new(None),
 			indiv_pallet_members::extension::AsMember::<Runtime>::new(None),
 			indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(None),
@@ -1743,12 +1750,7 @@ impl_runtime_apis! {
 		}
 	}
 
-	#[api_version(2)]
-	impl indiv_pallet_game::runtime_api::PalletGameApi<Block, Balance, AccountId> for Runtime {
-		fn play_deposit() -> Balance {
-			indiv_pallet_game::PlayDepositAmount::<Runtime>::get()
-		}
-
+	impl indiv_pallet_game::runtime_api::PalletGameApi<Block, AccountId> for Runtime {
 		fn tenure_credits(
 			player: indiv_support::identity::AccountOrPerson<AccountId>,
 		) -> Result<u32, sp_runtime::DispatchError> {

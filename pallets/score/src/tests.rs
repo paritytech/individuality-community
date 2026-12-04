@@ -3007,9 +3007,9 @@ fn full_cycle_onboard_attend_cash_out_redeem_credit() {
 	});
 }
 
-// The invitation integration test (onboard for free via game invite, then cash_out and
-// redeem_credit for free via ScoreAsParticipant) lives in the runtime integration tests:
-// runtimes/next-people-paseo/src/integration_tests/score_game_invitation_flow.rs
+// The lite invite integration tests (onboard for free via lite invite, then cash_out and
+// redeem_credit for free via ScoreAsParticipant) live in the runtime integration tests:
+// runtimes/next-people-paseo/src/integration_tests/score_game_account_flow.rs
 
 // =====================================================================
 // set_personhood_threshold_schedule
@@ -3365,6 +3365,36 @@ fn personhood_schedule_change_is_lazy_until_next_session() {
 		assert_ok!(PalletScore::start_attendance_report_session());
 		assert_eq!(PersonhoodThreshold::<Test>::get(), 15);
 		assert_ok!(PalletScore::end_attendance_report_session());
+	});
+}
+
+/// Until the first session, `PersonhoodThreshold` is the highest threshold and a participant that
+/// never attended a game cannot register. The first session computes it from the schedule.
+#[test]
+fn register_is_refused_until_the_first_session_computes_the_threshold() {
+	new_test_ext().execute_with(|| {
+		// The mock sets a threshold. A chain has none before its first session.
+		PersonhoodThreshold::<Test>::kill();
+		assert_eq!(PersonhoodThreshold::<Test>::get(), 21);
+
+		let user = 99u64;
+		assert_ok!(PalletScore::onboard_for_recognition(&user));
+		assert_eq!(Participants::<Test>::get(AccountOrPerson::Account(user)).unwrap().score, 0);
+
+		let (key, sk) = mock_key(user);
+		let proof = {
+			let mut msg = b"pop register using".to_vec();
+			msg.extend_from_slice(&user.encode()[..]);
+			Mock::sign(&sk, &msg[..]).unwrap()
+		};
+		assert_noop!(
+			PalletScore::register(RuntimeOrigin::signed(user), Some((key, proof))),
+			Error::<Test>::HasNotReachedPersonhood
+		);
+
+		// The default curve at 100 active people yields a threshold of 1.
+		set_active_members(100);
+		assert_eq!(PersonhoodThreshold::<Test>::get(), 1);
 	});
 }
 
