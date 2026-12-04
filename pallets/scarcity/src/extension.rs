@@ -68,7 +68,9 @@
 //! during preparation, as for a holder's transfer. Validation runs every check dispatch makes
 //! against the same state, so only an exhausted state nonce fails dispatch. A failed dispatch
 //! restores the NFT under the next state nonce and locks no key: the holder did not sign, and the
-//! delegate's key is not the one that holds the NFT.
+//! delegate's key is not the one that holds the NFT. The last state nonce cannot advance, so the
+//! restore leaves it and the same transaction validates again. An instance reaches that nonce
+//! only after 2^64 dispatches.
 
 use crate::{pallet::*, weights::WeightInfo, Config, DelegateSigners, Nft, NftOf, Transferability};
 use codec::{Decode, DecodeWithMemTracking, Encode};

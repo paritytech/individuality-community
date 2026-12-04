@@ -4296,6 +4296,32 @@ mod pledges {
 		});
 	}
 
+	/// A failed dispatch retires its authorization and keeps the pledge and the delegate.
+	#[test]
+	fn a_failed_seize_dispatch_keeps_the_pledge_under_the_next_nonce() {
+		new_test_ext().execute_with(|| {
+			delegated_instance();
+			let before = nft_of(RECIPIENT);
+			let retired = seize_authorization(RECIPIENT);
+			let (_, val, origin) = validate_seize(DELEGATE, 4).unwrap();
+			// The destination fills between validation and dispatch.
+			mint(0, 4);
+			let pre = prepare_seize(val, &origin, 4);
+			assert_noop!(Scarcity::seize_feeless(origin, 4), Error::<Test>::AddressOccupied);
+			post_dispatch(pre, Err(Error::<Test>::AddressOccupied.into()));
+
+			let state_nonce = before.state_nonce + 1;
+			assert_eq!(nft_of(RECIPIENT), Nft { state_nonce, ..before });
+			assert_eq!(Locked::<Test>::iter().count(), 0);
+			assert_invalidity(
+				validate_seize_as(DELEGATE, 5, retired).err().expect("retired"),
+				CustomInvalidity::NftStateMismatch,
+			);
+			assert_ok!(Scarcity::do_try_state());
+		});
+	}
+
+	/// The last state nonce cannot advance, so the restore leaves the record as it was.
 	#[test]
 	fn a_failed_seize_dispatch_restores_the_nft_without_a_lock() {
 		new_test_ext().execute_with(|| {
