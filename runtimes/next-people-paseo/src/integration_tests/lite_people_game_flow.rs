@@ -19,22 +19,8 @@
 //! `sign_up_with_account_lite_invite`, without holding any funds.
 
 use super::*;
-use crate::people::PlayDepositReason;
 use frame_support::assert_ok;
 use indiv_support::traits::ContextualAlias;
-
-/// Build a transaction dispatching `call` from the lite alias the account `who` is bound to,
-/// authenticated by `who`'s signature and nonce.
-fn build_as_lite_alias_with_account_ext(
-	who: &sr25519::Pair,
-	call: RuntimeCall,
-) -> UncheckedExtrinsic {
-	build_people_lite_auth_ext(
-		who,
-		indiv_pallet_people_lite::PeopleLiteAuthData::AsLiteAliasWithAccount,
-		call,
-	)
-}
 
 /// The whole flow: an attested lite person binds a product key to their alias in the score
 /// context, that key signs itself up for a game and plays it, and neither account ever holds or
@@ -95,7 +81,7 @@ fn lite_person_plays_the_game_for_free_with_a_product_key() {
 		// ─────────────────────────────────────
 		// The product key, acting as the lite alias, names itself as the playing account. The
 		// transaction is free: the lite alias origin holds an allowance in
-		// pallet-origin-restriction, and the sign-up takes no deposit.
+		// pallet-origin-restriction.
 		// ─────────────────────────────────────
 		let lite_invite = indiv_pallet_game::Call::<Runtime>::sign_up_with_account_lite_invite {
 			account: product_key.clone(),
@@ -107,7 +93,6 @@ fn lite_person_plays_the_game_for_free_with_a_product_key() {
 			.expect("the lite invite transaction is valid")
 			.expect("the lite invite dispatch succeeds");
 		assert_eq!(Balances::free_balance(product_key.clone()), 0);
-		assert!(Balances::balance_on_hold(&PlayDepositReason::get(), &product_key).is_zero());
 		assert_eq!(
 			indiv_pallet_game::LiteInvites::<Runtime>::get(score_alias),
 			Some(product_key.clone())
@@ -115,7 +100,7 @@ fn lite_person_plays_the_game_for_free_with_a_product_key() {
 		let player = indiv_pallet_game::Players::<Runtime>::get(&product_player)
 			.expect("the product key is a player");
 		assert!(matches!(player.credibility, indiv_pallet_game::PlayerCredibility::Invited));
-		assert!(player.registered, "the product key is registered for the ongoing game");
+		assert!(player.is_registered(), "the product key is registered for the ongoing game");
 
 		// The player attends the game: it reports about its group, alone here, and is processed as
 		// having attended.

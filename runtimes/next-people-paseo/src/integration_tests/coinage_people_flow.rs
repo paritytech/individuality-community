@@ -55,7 +55,8 @@ fn build_unload_common(request: &UnloadRequest<'_>, call: RuntimeCall) -> Unchec
 
 	let rest_ext_for_implication = (
 		(
-			tx_ext.0 .0 .9.clone(),  // AsResources
+			tx_ext.0 .0 .8.clone(),  // AsResources
+			tx_ext.0 .0 .9.clone(),  // VoterAuth
 			tx_ext.0 .0 .10.clone(), // AuthorizeCall
 		),
 		tx_ext.0 .1.clone(),  // RestrictOrigin
@@ -171,8 +172,8 @@ fn build_unload_common(request: &UnloadRequest<'_>, call: RuntimeCall) -> Unchec
 		alias_proofs,
 	};
 
-	// 6. Update the extension (Index 0.0.8)
-	tx_ext.0 .0 .8 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(info));
+	// 6. Update the extension (Index 0.0.7)
+	tx_ext.0 .0 .7 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(info));
 
 	finalize_uxt(call, tx_ext)
 }

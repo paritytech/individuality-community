@@ -16,12 +16,16 @@
 
 use super::*;
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
-use frame_support::{pallet_prelude::Get, traits::ConstU32, BoundedVec};
+use frame_support::{defensive, pallet_prelude::Get, traits::ConstU32, BoundedVec};
 use indiv_pallet_airdrop::{types::AirdropPrize, RegistrationEntry};
 use indiv_pallet_score::AccountOrPerson;
-use indiv_support::traits::{Alias, RevisionIndex, RingIndex};
+use indiv_support::{
+	statement_allowance::BoundedStatementAllowance,
+	traits::{Alias, RevisionIndex, RingIndex},
+};
 use scale_info::TypeInfo;
 use sp_core::sr25519::vrf::VrfSignature;
+use sp_io::MultiRemovalResults;
 
 /// The index of a player in a round in a game.
 ///
@@ -79,16 +83,43 @@ pub enum Report {
 pub type FullReport<T> =
 	BoundedVec<BoundedVec<Report, <T as Config>::MaxGroupSize>, <T as Config>::MaxRounds>;
 
-/// The information of a player.
+/// The registration of a player for the current game.
 ///
-/// The player may hold a deposit and a sufficient ref, both must be handled when the player is
-/// removed.
+/// The variant indices are part of the storage layout of [`Player`], so they are explicit.
+#[derive(
+	Encode,
+	Decode,
+	MaxEncodedLen,
+	TypeInfo,
+	Debug,
+	DecodeWithMemTracking,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+)]
+pub enum PlayerRegistration {
+	/// The player did not sign up for the current game.
+	#[codec(index = 0)]
+	NotRegistered,
+	/// The player signed up for the current game.
+	#[codec(index = 1)]
+	Registered,
+	/// The player signed up for the current game, then unregistered.
+	///
+	/// Their airdrop entries stay in the draws. They can neither sign up again nor offboard
+	/// until the game ends.
+	#[codec(index = 2)]
+	Unregistered,
+}
+
+/// The information of a player.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Debug, DecodeWithMemTracking)]
-pub struct Player<PlayDeposit> {
+pub struct Player {
 	/// The index of the first game this player was eligible to play.
 	pub first_game: GameIdx,
-	/// The player has registered for the current game.
-	pub registered: bool,
+	/// The registration of the player for the current game.
+	pub registration: PlayerRegistration,
 	/// The player sent a report for the current game.
 	pub sent_report: bool,
 	/// When the player's attendance was determined early during the reporting phase, the
@@ -110,8 +141,14 @@ pub struct Player<PlayDeposit> {
 	/// player's personhood changes mid-game (e.g. via early attendance enactment).
 	pub vote_weight: u8,
 	/// The credibility, the reason the player can play.
-	/// This is also used to know if the player is recognized or not.
-	pub credibility: PlayerCredibility<PlayDeposit>,
+	pub credibility: PlayerCredibility,
+}
+
+impl Player {
+	/// Whether the player is registered for the current game.
+	pub fn is_registered(&self) -> bool {
+		self.registration == PlayerRegistration::Registered
+	}
 }
 
 /// The cached outcome of an early `set_attendance` call.
@@ -181,15 +218,19 @@ pub enum AttendanceStatus {
 
 /// The airdrop registration entries supplied by the player at game sign-up.
 ///
-/// The variant picks the identity path: if the player is recognized (pallet-score `Recognition`
-/// is `Recognized` or `ExternallyRecognized`) then they must provide the alias variant,
-/// otherwise they must provide the account variant. The variant holds exactly one entry per
-/// scheduled airdrop event of the game, in airdrop-index order: the entry at position `i` is
-/// bound to the event id of airdrop index `i` (see `Pallet::airdrop_event_id`).
+/// The variant picks the identity path: if the player is recognized (pallet-score `Recognition` is
+/// `Recognized` or `ExternallyRecognized`) then they must provide the alias variant, otherwise they
+/// must provide the account variant. A newly recognized player (pallet-score `Recognition` is
+/// `Recognized` with `newly_recognized` set) may provide either variant, because their member key
+/// may not be in a ring yet. The variant holds at most one entry, bound to the event id of the
+/// game's airdrop (see `Pallet::airdrop_event_id`).
+///
+/// The number of entries must equal `airdrops_scheduled` of the `Game`. A sign-up fails if the
+/// number differs or an airdrop event rejects its entry. A sign-up with `None` enters no draw.
 #[derive(Encode, Decode, TypeInfo, Debug, Clone, PartialEq, Eq)]
 #[scale_info(skip_type_params(P))]
 pub enum AirdropVrfs<P> {
-	/// VRFs for non-recognized players.
+	/// VRFs for non-recognized and newly recognized players.
 	///
 	/// When used with `indiv-pallet-airdrop`, each entry is the sr25519 VRF signature from the
 	/// player's account key (meaning only account id from sr25519 keys are supported) for the
@@ -247,20 +288,30 @@ pub(crate) enum SignUpArgs<AccountId, Signature, Proof> {
 	Account {
 		who: AccountId,
 		identifier_key: CommunicationIdentifier,
-		new_invited: bool,
+		sign_up: AccountSignUp,
 		airdrops: Option<AirdropVrfs<Proof>>,
 	},
 }
 
+/// How an account-based player signs up.
+pub(crate) enum AccountSignUp {
+	/// A lite person invites the account. The account is new or archived.
+	LiteInvite,
+	/// The account is an active player.
+	ActivePlayer,
+}
+
 /// The credibility of a player.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Debug, DecodeWithMemTracking)]
-pub enum PlayerCredibility<PlayDeposit> {
-	/// Is playing using the invitation.
+pub enum PlayerCredibility {
+	/// An account that a lite person invites. An account that signed up with an invite ticket in
+	/// storage version 2, or whose play deposit the migration to version 3 releases, also has it.
+	#[codec(index = 0)]
 	Invited,
-	/// Is recognized or **has been** recognized.
+	/// A person that another DIM recognizes and that signs up with their alias. An account
+	/// that reached personhood with a play deposit in storage version 2 also has it.
+	#[codec(index = 1)]
 	Recognized,
-	/// Is playing using a deposit.
-	Deposit(PlayDeposit),
 }
 
 /// The information for a player that has been archived, when its score is zero.
@@ -277,6 +328,20 @@ impl<BlockNumber> ArchivedPlayer<BlockNumber> {
 			Self::Kickable { first_game, .. } | Self::Unkickable { first_game } => *first_game,
 		}
 	}
+}
+
+/// The statement allowances that the pallet grants to live players.
+#[derive(
+	Encode, Decode, DecodeWithMemTracking, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug,
+)]
+pub struct PlayerStatementLimitsRecord {
+	/// The allowance that each live player holds.
+	pub granted: BoundedStatementAllowance,
+	/// The allowance that player processing moves each live player to.
+	///
+	/// Player processing sets it at its start if `PlayerStatementLimit` differs from `granted`,
+	/// and moves it to `granted` at its end.
+	pub next: Option<BoundedStatementAllowance>,
 }
 
 /// The information of a game.
@@ -369,7 +434,7 @@ pub enum CancellingStep<AccountId: Into<sp_statement_store::AccountId>> {
 /// The steps for the player-process phase.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Debug, PartialEq)]
 pub enum PlayerProcessStep<AccountId: Into<sp_statement_store::AccountId>> {
-	/// Iterate every player to settle attendance and burn deposits.
+	/// Iterate every player to settle attendance.
 	Step1ProcessPlayers { last_iteration: Option<AccountOrPerson<AccountId>>, player_count: u32 },
 	/// Drain the per-game index <-> player maps (`IndexToPlayer` and
 	/// `PlayerToIndex`) in bounded chunks, then kill the game.
@@ -476,7 +541,7 @@ impl GroupsSetting {
 }
 
 /// The maximum number of airdrop events that can be scheduled alongside one game.
-pub const MAX_GAME_AIRDROPS: u8 = 16;
+pub const MAX_GAME_AIRDROPS: u8 = 1;
 
 /// One airdrop event to schedule alongside a game, with its timing relative to the game play
 /// time.
@@ -576,7 +641,7 @@ pub trait GameTimes<T: Config> {
 	}
 }
 
-fn configured_phases<T: Config>() -> PhaseDurationValues {
+pub(crate) fn configured_phases<T: Config>() -> PhaseDurationValues {
 	StoredPhaseDurations::<T>::get().unwrap_or_else(T::DefaultPhaseDurations::get)
 }
 
@@ -635,6 +700,48 @@ pub enum StepResult {
 	Continue,
 	/// The step is finished.
 	Finished,
+}
+
+/// The outcome of one clear of several maps, each with a limit of whole chunks.
+#[must_use]
+pub(crate) struct ChunkedClear {
+	/// The chunks that the clear used: the most keys it walked in one map, rounded up to whole
+	/// chunks. At least one, because a clear reads a map that is already empty.
+	pub(crate) chunks: u32,
+	/// [`StepResult::Finished`] means that every map is empty. [`StepResult::Continue`] means
+	/// that a map still holds entries. Clear it again in a later block, because a second clear
+	/// in the same block walks the same keys again.
+	pub(crate) result: StepResult,
+}
+
+impl ChunkedClear {
+	/// The outcome of `removals`, one per map, each with a limit of `chunks` chunks of
+	/// `chunk_size` entries.
+	///
+	/// A removal's `loops` counts the keys that the clear walks in committed storage. A clear
+	/// removes the entries written in the current block without counting them. A removal that
+	/// walks more keys than the limit is a defensive failure, and the outcome charges every chunk
+	/// that it walked.
+	pub(crate) fn from_removals(
+		removals: &[MultiRemovalResults],
+		chunk_size: u32,
+		chunks: u32,
+	) -> Self {
+		let walked = removals.iter().map(|removal| removal.loops).max().unwrap_or(0);
+		let limit = chunks.saturating_mul(chunk_size);
+		if walked > limit {
+			defensive!(
+				"indiv-pallet-game: a clear walked more keys than its limit",
+				(walked, limit)
+			);
+		}
+		let result = if removals.iter().all(|removal| removal.maybe_cursor.is_none()) {
+			StepResult::Finished
+		} else {
+			StepResult::Continue
+		};
+		Self { chunks: walked.div_ceil(chunk_size).max(1), result }
+	}
 }
 
 /// The reason why a statement is invalid for indiv-pallet-game.

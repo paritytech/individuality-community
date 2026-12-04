@@ -22,7 +22,7 @@ use super::*;
 use crate::{
 	parameters::{
 		AccountsApiAllowance, LitePersonStatementLimit, NotificationAllowance,
-		NotificationPeriodDuration, StmtStoreGraceWindow,
+		NotificationPeriodDuration, PlayerStatementLimit, StmtStoreGraceWindow,
 	},
 	OperationAllowedOneTimeExcess, RestrictedEntity,
 };
@@ -52,8 +52,6 @@ fn lite_person_registration_grants_lite_allowance() {
 			OriginCaller::PeopleLite(indiv_pallet_people_lite::Origin::LitePerson(account.clone()))
 				.into(),
 			[1u8; 65],
-			b"mynameisme.12".to_vec().try_into().unwrap(),
-			None,
 		)
 		.unwrap();
 
@@ -400,7 +398,7 @@ fn game_sign_up_grants_player_allowance() {
 		assert!(matches!(game_info.unwrap().state, indiv_pallet_game::GameState::Reporting { .. }));
 
 		let allowance = get_allowance(&stmt_acc);
-		assert_eq!(allowance, crate::people::PlayerStatementLimit::get());
+		assert_eq!(allowance, PlayerStatementLimit::get());
 	})
 }
 
@@ -429,7 +427,7 @@ fn benchmark_helper_signs_with_sr25519() {
 /// the extension version and call, then the explicit and implicit data of the later extensions.
 fn resources_inherited_implication(call: &RuntimeCall, tx_ext: &TxExtensionV1) -> impl Encode {
 	let following = (
-		(tx_ext.0 .0 .10.clone(), tx_ext.0 .0 .11.clone()),
+		(tx_ext.0 .0 .9.clone(), tx_ext.0 .0 .10.clone()),
 		tx_ext.0 .1.clone(),
 		tx_ext.0 .2.clone(),
 		tx_ext.0 .3.clone(),
@@ -466,7 +464,7 @@ fn build_signed_replacement_ext(
 	let msg =
 		resources_inherited_implication(&call, &tx_ext).using_encoded(sp_io::hashing::blake2_256);
 	let signature: MultiSignature = holder.sign(&msg).into();
-	tx_ext.0 .0 .9 = indiv_pallet_resources::extension::AsResources::new(Some(
+	tx_ext.0 .0 .8 = indiv_pallet_resources::extension::AsResources::new(Some(
 		indiv_pallet_resources::extension::AsResourcesInfo::ReplaceStatementStoreAccount(signature),
 	));
 	finalize_uxt(call, tx_ext)
@@ -624,6 +622,14 @@ fn signed_replacement_is_limited_to_one_per_fifteen_minutes() {
 		Executive::apply_extrinsic(uxt)
 			.expect("first replacement is valid")
 			.expect("first replacement dispatch succeeds");
+
+		// The allowance status reports the relay chain block of the next valid replacement.
+		let entity = RestrictedEntity::StmtStoreHolder(alias);
+		let status = OriginRestriction::get_allowance_status(entity.clone());
+		assert_eq!(status.max, 0);
+		assert_eq!(status.used, Usages::<Runtime>::get(&entity).unwrap().used);
+		assert_eq!(status.now, relay_block_for(3));
+		assert_eq!(status.fully_recovered_at, Some(relay_block_for(3 + 450)));
 
 		// The next replacement is refused until the fee of one replacement has recovered.
 		let attempt = |block: BlockNumber| {
