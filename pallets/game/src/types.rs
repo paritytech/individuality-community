@@ -218,18 +218,19 @@ pub enum AttendanceStatus {
 
 /// The airdrop registration entries supplied by the player at game sign-up.
 ///
-/// The variant picks the identity path: if the player is recognized (pallet-score `Recognition`
-/// is `Recognized` or `ExternallyRecognized`) then they must provide the alias variant,
-/// otherwise they must provide the account variant. The variant holds exactly one entry per
-/// scheduled airdrop event of the game, in airdrop-index order: the entry at position `i` is
-/// bound to the event id of airdrop index `i` (see `Pallet::airdrop_event_id`).
+/// The variant picks the identity path: if the player is recognized (pallet-score `Recognition` is
+/// `Recognized` or `ExternallyRecognized`) then they must provide the alias variant, otherwise they
+/// must provide the account variant. A newly recognized player (pallet-score `Recognition` is
+/// `Recognized` with `newly_recognized` set) may provide either variant, because their member key
+/// may not be in a ring yet. The variant holds at most one entry, bound to the event id of the
+/// game's airdrop (see `Pallet::airdrop_event_id`).
 ///
 /// The number of entries must equal `airdrops_scheduled` of the `Game`. A sign-up fails if the
 /// number differs or an airdrop event rejects its entry. A sign-up with `None` enters no draw.
 #[derive(Encode, Decode, TypeInfo, Debug, Clone, PartialEq, Eq)]
 #[scale_info(skip_type_params(P))]
 pub enum AirdropVrfs<P> {
-	/// VRFs for non-recognized players.
+	/// VRFs for non-recognized and newly recognized players.
 	///
 	/// When used with `indiv-pallet-airdrop`, each entry is the sr25519 VRF signature from the
 	/// player's account key (meaning only account id from sr25519 keys are supported) for the

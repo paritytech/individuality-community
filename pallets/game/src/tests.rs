@@ -3125,7 +3125,8 @@ fn kickout_suspends_recognized_player() {
 		let (key, _sk) = mock_key(1234);
 		assert_ok!(People::recognize_personhood(id, Some(key)));
 		indiv_pallet_score::Participants::<Test>::mutate(&player, |p| {
-			p.as_mut().unwrap().recognition = indiv_pallet_score::Recognition::Recognized(id);
+			p.as_mut().unwrap().recognition =
+				indiv_pallet_score::Recognition::Recognized { id, newly_recognized: false };
 		});
 		ArchivedPlayers::<Test>::insert(
 			&player,
@@ -3169,7 +3170,8 @@ fn offboard_fails_when_suspension_fails() {
 		// Make ALICE `Recognized` with a personal id that does not belong to any person, so
 		// the suspension on offboard fails.
 		indiv_pallet_score::Participants::<Test>::mutate(&alice, |p| {
-			p.as_mut().unwrap().recognition = indiv_pallet_score::Recognition::Recognized(404);
+			p.as_mut().unwrap().recognition =
+				indiv_pallet_score::Recognition::Recognized { id: 404, newly_recognized: false };
 		});
 
 		let err = Game::offboard(RuntimeOrigin::signed(ALICE)).unwrap_err();
@@ -3186,7 +3188,8 @@ fn kickout_fails_when_suspension_fails() {
 		// belong to any person, so the suspension on kickout fails.
 		assert_ok!(indiv_pallet_score::Pallet::<Test>::onboard_for_recognition(&ALICE));
 		indiv_pallet_score::Participants::<Test>::mutate(&player, |p| {
-			p.as_mut().unwrap().recognition = indiv_pallet_score::Recognition::Recognized(404);
+			p.as_mut().unwrap().recognition =
+				indiv_pallet_score::Recognition::Recognized { id: 404, newly_recognized: false };
 		});
 		ArchivedPlayers::<Test>::insert(
 			&player,
@@ -5432,8 +5435,10 @@ mod airdrop {
 		recognition: Recognition,
 		last_attended_game: Option<u32>,
 	) {
-		let reached =
-			matches!(recognition, Recognition::Recognized(_) | Recognition::ExternallyRecognized,);
+		let reached = matches!(
+			recognition,
+			Recognition::Recognized { .. } | Recognition::ExternallyRecognized
+		);
 		indiv_pallet_score::Participants::<Test>::insert(
 			player,
 			Participant {
@@ -5447,6 +5452,27 @@ mod airdrop {
 				recognition,
 				last_attended_game,
 				attended_games_while_recognized: 0,
+			},
+		);
+	}
+
+	/// Make `account` a newly recognized player. The player is active so that it signs up with
+	/// `sign_up_with_account`.
+	fn force_newly_recognized(account: AccountId32) {
+		let who = AccountOrPerson::Account(account);
+		force_recognition(who.clone(), Recognition::Recognized { id: 0, newly_recognized: true });
+		Players::<Test>::insert(
+			who,
+			Player {
+				first_game: 0,
+				registration: PlayerRegistration::NotRegistered,
+				sent_report: false,
+				early_attendance_enactment: None,
+				yes_person: 0,
+				no_not_person: 0,
+				expected_max_vote_weight: 0,
+				vote_weight: 0,
+				credibility: PlayerCredibility::Invited,
 			},
 		);
 	}
@@ -5803,6 +5829,42 @@ mod airdrop {
 	}
 
 	#[test]
+	fn sign_up_accepts_both_variants_for_newly_recognized_player() {
+		new_test_ext().execute_with(|| {
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 10,
+				rounds: 2,
+				max_group_size: 3,
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
+			};
+			assert_ok!(Game::new_game(&schedule));
+			let game_index = GameIndex::<Test>::get();
+			open_airdrop_events(game_index, 1);
+			let event_id = Game::airdrop_event_id(game_index, 0);
+			force_newly_recognized(ALICE);
+			force_newly_recognized(BOB);
+
+			assert_ok!(Game::sign_up_with_account(
+				RuntimeOrigin::signed(ALICE),
+				DEFAULT_IDENTIFIER_KEY,
+				Some(alice_airdrop_vrfs(game_index, 1)),
+			));
+			assert_ok!(Game::sign_up_with_account(
+				RuntimeOrigin::signed(BOB),
+				DEFAULT_IDENTIFIER_KEY,
+				Some(alias_proofs(1)),
+			));
+			let entries =
+				AirdropRegistrations::<Test>::iter_prefix_values(event_id).collect::<Vec<_>>();
+			assert_eq!(entries.len(), 2);
+			for account_id in [ALICE, BOB] {
+				assert!(entries.contains(&RegistrationEntry::Account { account_id }));
+			}
+		});
+	}
+
+	#[test]
 	fn sign_up_rejects_account_variant_for_recognized_player() {
 		new_test_ext().execute_with(|| {
 			let schedule = GameSchedule::<u32, u128> {
@@ -5813,9 +5875,12 @@ mod airdrop {
 				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
-			// Pre-recognized account player: in `Participants` as `Recognized(_)` and in
+			// Pre-recognized account player: in `Participants` as `Recognized { .. }` and in
 			// `ArchivedPlayers` so the sign-up's onboard step is skipped.
-			force_recognition(AccountOrPerson::Account(ALICE), Recognition::Recognized(0));
+			force_recognition(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+			);
 			ArchivedPlayers::<Test>::insert(
 				AccountOrPerson::Account(ALICE),
 				ArchivedPlayer::Unkickable { first_game: 0 },
@@ -5877,7 +5942,11 @@ mod airdrop {
 	#[test]
 	fn claim_rejects_when_never_attended() {
 		new_test_ext().execute_with(|| {
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), None);
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				None,
+			);
 			assert_noop!(
 				Game::claim_airdrop(RuntimeOrigin::signed(ALICE), 1, 0, id_to_account(99)),
 				Error::<Test>::NotEligibleForAirdrop,
@@ -5890,7 +5959,11 @@ mod airdrop {
 		// Eligibility is `last_attended_game == Some(game_index)`. ALICE attended game 5;
 		// claims for the previous (game 4) and the next (game 6) must both be rejected.
 		new_test_ext().execute_with(|| {
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), Some(5));
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				Some(5),
+			);
 
 			// Previous game.
 			stage_claim_for(4, RegistrationEntry::Account { account_id: ALICE });
@@ -5964,7 +6037,8 @@ mod airdrop {
 			let who = AccountOrPerson::Account(ALICE);
 			assert_ok!(indiv_pallet_score::Pallet::<Test>::set_attendance(&who, true, game_index));
 			indiv_pallet_score::Participants::<Test>::mutate(&who, |maybe| {
-				maybe.as_mut().unwrap().recognition = Recognition::Recognized(0);
+				maybe.as_mut().unwrap().recognition =
+					Recognition::Recognized { id: 0, newly_recognized: false };
 			});
 
 			// Stage the event as `Claiming` with ALICE as the sole winner, then claim.
@@ -6001,9 +6075,13 @@ mod airdrop {
 			let event_id = Game::airdrop_event_id(game_index, 0);
 			set_event_status(event_id, Status::Registering { total_participants: 0 });
 
-			// Pre-recognized account player: in `Participants` as `Recognized(_)` and in
+			// Pre-recognized account player: in `Participants` as `Recognized { .. }` and in
 			// `ArchivedPlayers` so the sign-up's onboard step is skipped.
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), None);
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				None,
+			);
 			ArchivedPlayers::<Test>::insert(
 				AccountOrPerson::Account(ALICE),
 				ArchivedPlayer::Unkickable { first_game: 0 },
@@ -6053,7 +6131,11 @@ mod airdrop {
 	#[test]
 	fn claim_forwards_account_registrant() {
 		new_test_ext().execute_with(|| {
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), Some(7));
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				Some(7),
+			);
 			stage_claim_for(7, RegistrationEntry::Account { account_id: ALICE });
 			let beneficiary = id_to_account(123);
 			let prize_amount = test_airdrop_prize().asset_amount;
@@ -6627,7 +6709,11 @@ mod airdrop {
 	fn claim_airdrop_selects_event_by_index() {
 		new_test_ext().execute_with(|| {
 			let alice_entry = RegistrationEntry::<AccountId32>::Account { account_id: ALICE };
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), Some(5));
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				Some(5),
+			);
 
 			// Index 0: claimable with a winning entry for ALICE.
 			stage_claim_for_index(5, 0, alice_entry.clone());
@@ -6665,7 +6751,11 @@ mod airdrop {
 	fn claim_each_won_airdrop_separately() {
 		new_test_ext().execute_with(|| {
 			let alice_entry = RegistrationEntry::<AccountId32>::Account { account_id: ALICE };
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), Some(5));
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				Some(5),
+			);
 			stage_claim_for_index(5, 0, alice_entry.clone());
 			stage_claim_for_index(5, 1, alice_entry.clone());
 
@@ -8718,7 +8808,7 @@ mod unregister {
 			let message = [&b"pop register using"[..], &ALICE.encode()[..]].concat();
 			let proof = Mock::sign(&secret, &message[..]).unwrap();
 			assert_ok!(Score::register(RuntimeOrigin::signed(ALICE), Some((key, proof))));
-			assert!(matches!(recognition(&ALICE), Recognition::Recognized(_)));
+			assert!(matches!(recognition(&ALICE), Recognition::Recognized { .. }));
 
 			// The default grace of that population allows one miss in six games. The last six
 			// games of ALICE have no miss.

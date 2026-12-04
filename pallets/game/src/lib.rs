@@ -153,6 +153,14 @@
 //! 3. The account signs up for later games with [`Pallet::sign_up_with_account`] until it is
 //!    archived.
 //!
+//! # Airdrop entry of a newly recognized player
+//!
+//! A player that is not recognized enters the airdrop draw with [`AirdropVrfs::Account`].
+//! A player enters it with either variant from its `register` call in indiv-pallet-score until
+//! the game next sets its attendance, and with [`AirdropVrfs::Alias`] in the games after that.
+//! The reason is that `register` only queues the member key for a ring, so the player cannot build
+//! the ring proof of the alias variant right after it.
+//!
 //! # Unregistering
 //!
 //! A registered player leaves the current game with [`Pallet::unregister`] while the game accepts
@@ -303,7 +311,7 @@ use indiv_pallet_airdrop::types::{
 	Airdrop, EventId as AirdropEventId, EventInfo as AirdropEventInfo,
 	ProductName as AirdropProductName, RegistrationEntry as AirdropRegistrationEntry,
 };
-use indiv_pallet_score::AccountOrPerson;
+use indiv_pallet_score::{AccountOrPerson, Recognition};
 use indiv_support::{
 	credit_trees::AwardCredits,
 	offchain::{submit_authorized, TX_LONGEVITY},
@@ -2598,16 +2606,23 @@ pub mod pallet {
 				return Ok(());
 			};
 
-			let recognized = indiv_pallet_score::Participants::<T>::get(who)
+			let recognition = indiv_pallet_score::Participants::<T>::get(who)
 				.defensive_proof("pallet-game: registering account must be a participant")
-				.is_some_and(|p| p.recognition.is_recognized());
+				.map(|p| p.recognition);
+			let recognized = recognition.as_ref().is_some_and(Recognition::is_recognized);
+			// A newly recognized player may supply either variant. See the module documentation.
+			let newly_recognized =
+				matches!(recognition, Some(Recognition::Recognized { newly_recognized: true, .. }));
 			ensure!(
 				airdrops.count() == usize::from(airdrops_scheduled),
 				Error::<T>::InvalidAirdropVrfCount
 			);
 			match airdrops {
 				AirdropVrfs::Account(vrfs) => {
-					ensure!(!recognized, Error::<T>::InvalidAirdropVrfVariantForRecognition);
+					ensure!(
+						!recognized || newly_recognized,
+						Error::<T>::InvalidAirdropVrfVariantForRecognition
+					);
 					let AccountOrPerson::Account(acct) = who else {
 						return Err(Error::<T>::InvalidAirdropVrfVariantForAccount.into());
 					};
