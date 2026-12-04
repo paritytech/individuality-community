@@ -23,22 +23,17 @@ use indiv_support::identity::AccountOrPerson;
 use sp_runtime::DispatchError;
 
 sp_api::decl_runtime_apis! {
-	/// The API to query the deposit for gameplay and what a tenure claim grants.
-	#[api_version(2)]
-	pub trait PalletGameApi<Balance, AccountId>
+	/// The API to query what a tenure claim grants.
+	#[api_version(3)]
+	pub trait PalletGameApi<AccountId>
 	where
-		Balance: Codec,
 		AccountId: Codec,
 	{
-		/// Returns the deposit necessary to play a game.
-		fn play_deposit() -> Balance;
-
 		/// Returns the number of credits that `claim_tenure_credits` by `player` grants now for the
 		/// current game, or the error that call fails with.
 		///
 		/// A refused tenure claim pays a fee, so a wallet checks this before it submits one. A
 		/// tenure claim included later can still fail, because the state can change in between.
-		#[api_version(2)]
 		fn tenure_credits(player: AccountOrPerson<AccountId>) -> Result<u32, DispatchError>;
 	}
 }
