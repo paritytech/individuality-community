@@ -255,7 +255,11 @@ impl<T: Config + Send + Sync> AsScarcity<T> {
 		};
 		let delegate = delegate.clone();
 		let now = T::UnixTime::now().as_secs();
-		let holder = Instances::<T>::get(instance).ok_or(CustomInvalidity::NoNft)?;
+		// A contract's instance carries no pledge, so only a purse key can hold one to seize.
+		let holder = match Instances::<T>::get(instance).ok_or(CustomInvalidity::NoNft)? {
+			Location::Purse(holder) => holder,
+			Location::Contract { .. } => return Err(CustomInvalidity::NotDelegate.into()),
+		};
 		let nft = NftsByOwner::<T>::get(&holder).ok_or(CustomInvalidity::NoNft)?;
 		if nft.instance != instance || nft.state_nonce != state_nonce {
 			return Err(CustomInvalidity::NftStateMismatch.into());
@@ -268,7 +272,7 @@ impl<T: Config + Send + Sync> AsScarcity<T> {
 		if to == &holder {
 			return Err(CustomInvalidity::TransferToSelf.into());
 		}
-		if NftsByOwner::<T>::contains_key(to) {
+		if Pallet::<T>::destination_of(to).is_err() {
 			return Err(CustomInvalidity::DestinationOccupied.into());
 		}
 		Self::check_transferable(&nft)?;
@@ -387,7 +391,7 @@ impl<T: Config + Send + Sync> TransactionExtension<<T as frame_system::Config>::
 				if to == &owner {
 					return Err(CustomInvalidity::TransferToSelf.into());
 				}
-				if NftsByOwner::<T>::contains_key(to) {
+				if Pallet::<T>::destination_of(to).is_err() {
 					return Err(CustomInvalidity::DestinationOccupied.into());
 				}
 				Self::check_transferable(&nft)?;

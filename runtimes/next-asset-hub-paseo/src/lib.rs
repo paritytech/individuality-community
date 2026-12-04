@@ -107,8 +107,6 @@ use xcm_runtime_apis::{
 	fees::Error as XcmPaymentApiError,
 };
 
-#[cfg(feature = "std")]
-use sp_version::NativeVersion;
 use sp_version::RuntimeVersion;
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
@@ -142,7 +140,6 @@ use parachains_common::{
 };
 
 use pallet_revive::evm::runtime::EthExtra;
-pub use system_parachains_constants::async_backing::SLOT_DURATION;
 use system_parachains_constants::{
 	async_backing::{
 		AVERAGE_ON_INITIALIZE_RATIO, HOURS, MAXIMUM_BLOCK_WEIGHT, NORMAL_DISPATCH_RATIO,
@@ -192,18 +189,15 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	impl_name: Cow::Borrowed("next-asset-hub-paseo"),
 	spec_name: Cow::Borrowed("next-asset-hub-paseo"),
 	authoring_version: 1,
-	spec_version: 3_004_000,
+	spec_version: 3_006_000,
 	impl_version: 0,
 	apis: RUNTIME_API_VERSIONS,
 	transaction_version: 22,
 	system_version: 1,
 };
 
-/// The version information used to identify this runtime when compiled natively.
-#[cfg(feature = "std")]
-pub fn native_version() -> NativeVersion {
-	NativeVersion { runtime_version: VERSION, can_author_with: Default::default() }
-}
+/// The Aura slot duration in milliseconds. One collator authors every block in a 24s slot.
+pub const SLOT_DURATION: u64 = 24_000;
 
 parameter_types! {
 	pub const Version: RuntimeVersion = VERSION;
@@ -1181,6 +1175,10 @@ impl indiv_pallet_scarcity::Config for Runtime {
 	// The collections are exposed as ERC-721 contracts, whose `name`, `symbol` and `tokenURI`
 	// are `string`. Held here so the rule covers the extrinsics too, not only the precompile.
 	type MetadataPolicy = indiv_precompile_scarcity::Erc721MetadataPolicy<Runtime>;
+	// A deployed contract holds any number of instances, so a game can keep several players'
+	// stakes. Every other key receives one while it holds none, and an address whose code is
+	// gone keeps what it held.
+	type ContractAccounts = indiv_precompile_scarcity::ReviveContracts<Runtime>;
 }
 
 /// XCM router instance to BridgeHub with bridging capabilities for `Kusama` global
@@ -1263,6 +1261,8 @@ parameter_types! {
 	pub const AssetConversionPalletId: PalletId = PalletId(*b"py/ascon");
 	pub const LiquidityWithdrawalFee: Permill = Permill::from_percent(0);
 	pub LpFee: Permill = Permill::from_rational(3u32, 1_000u32); // 0.3%
+	/// The highest swap fee `AdminOrigin` can set on a single pool.
+	pub MaxSwapFee: Permill = Permill::from_percent(2);
 	// Storage deposit for pool setup within asset conversion pallet
 	// and pool's lp token creation within assets pallet.
 	pub const PoolSetupFee: Balance = system_para_deposit(1, 4) + AssetDeposit::get();
@@ -1297,6 +1297,8 @@ impl pallet_asset_conversion::Config for Runtime {
 	type PoolSetupFeeTarget = ResolveAssetTo<xcm_config::TreasuryAccount, Self::Assets>;
 	type LiquidityWithdrawalFee = LiquidityWithdrawalFee;
 	type LPFee = LpFee;
+	type AdminOrigin = AssetsForceOrigin;
+	type MaxSwapFee = MaxSwapFee;
 	type PalletId = AssetConversionPalletId;
 	type MaxSwapPathLength = ConstU32<3>;
 	type MintMinLiquidity = ConstU128<100>;
@@ -1466,6 +1468,7 @@ impl indiv_pallet_dotns_gateway::ContractCaller for ReviveContractCaller {
 		dest: sp_core::H160,
 		data: Vec<u8>,
 		value: u128,
+		weight_limit: Weight,
 	) -> Result<(Vec<u8>, Weight), indiv_pallet_dotns_gateway::ContractCallError> {
 		use pallet_revive::{ExecConfig, TransactionLimits};
 		let cr = pallet_revive::Pallet::<Runtime>::bare_call(
@@ -1473,7 +1476,7 @@ impl indiv_pallet_dotns_gateway::ContractCaller for ReviveContractCaller {
 			dest,
 			value.into(),
 			TransactionLimits::WeightAndDeposit {
-				weight_limit: DotnsMaxContractCallWeight::get(),
+				weight_limit,
 				// Root origin does not pay the deposit cost; per-call storage growth
 				// is bounded by `weight_limit.proof_size`.
 				deposit_limit: u128::MAX,
@@ -1486,18 +1489,72 @@ impl indiv_pallet_dotns_gateway::ContractCaller for ReviveContractCaller {
 			Ok(ret) => Err(indiv_pallet_dotns_gateway::ContractCallError {
 				dispatch: sp_runtime::DispatchError::Other("contract reverted"),
 				revert_data: Some(ret.data),
+				weight_consumed: cr.weight_consumed,
 			}),
-			Err(e) => Err(indiv_pallet_dotns_gateway::ContractCallError::from(e)),
+			Err(e) => Err(indiv_pallet_dotns_gateway::ContractCallError {
+				dispatch: e,
+				revert_data: None,
+				weight_consumed: cr.weight_consumed,
+			}),
+		}
+	}
+}
+
+impl indiv_pallet_dotns_gateway::SignedContractCaller<AccountId> for ReviveContractCaller {
+	fn call_as(
+		account: &AccountId,
+		dest: sp_core::H160,
+		data: Vec<u8>,
+		weight_limit: Weight,
+		deposit_limit: u128,
+	) -> Result<(Vec<u8>, Weight), indiv_pallet_dotns_gateway::ContractCallError> {
+		use pallet_revive::{ExecConfig, TransactionLimits};
+		let cr = pallet_revive::Pallet::<Runtime>::bare_call(
+			RuntimeOrigin::signed(account.clone()),
+			dest,
+			0u32.into(),
+			TransactionLimits::WeightAndDeposit { weight_limit, deposit_limit },
+			data,
+			&ExecConfig::new_substrate_tx(),
+		);
+		match cr.result {
+			Ok(ret) if !ret.did_revert() => Ok((ret.data, cr.weight_consumed)),
+			Ok(ret) => Err(indiv_pallet_dotns_gateway::ContractCallError {
+				dispatch: sp_runtime::DispatchError::Other("contract reverted"),
+				revert_data: Some(ret.data),
+				weight_consumed: cr.weight_consumed,
+			}),
+			Err(e) => Err(indiv_pallet_dotns_gateway::ContractCallError {
+				dispatch: e,
+				revert_data: None,
+				weight_consumed: cr.weight_consumed,
+			}),
 		}
 	}
 }
 
 parameter_types! {
-	// On-chain measured weight is below these limits so this is to have some margin.
-	pub const DotnsMaxContractCallWeight: Weight =
-		Weight::from_parts(100_000_000_000, 2 * 1024 * 1024);
-	pub const DotnsMaxValiditySeconds: u64 = 3 * 24 * 60 * 60; // 3 days
-	pub const DotnsMaxFutureSkewSeconds: u64 = 30;
+	// Governance moves the dotNS gateway limits between the minimum and the maximum with
+	// `DotnsGateway::set_limits`. The pallet's module doc says what each bound protects.
+	pub const DotnsDefaultLimits: indiv_pallet_dotns_gateway::GatewayLimits =
+		indiv_pallet_dotns_gateway::GatewayLimits {
+			contract_call_weight: Weight::from_parts(100_000_000_000, 2 * 1024 * 1024),
+			signature_validity_seconds: 24 * 60 * 60,
+			future_skew_seconds: 30,
+		};
+	pub const DotnsMinLimits: indiv_pallet_dotns_gateway::GatewayLimits =
+		indiv_pallet_dotns_gateway::GatewayLimits {
+			contract_call_weight: Weight::from_parts(32_000_000_000, 2 * 1024 * 1024),
+			signature_validity_seconds: 60,
+			future_skew_seconds: 0,
+		};
+	pub const DotnsMaxLimits: indiv_pallet_dotns_gateway::GatewayLimits =
+		indiv_pallet_dotns_gateway::GatewayLimits {
+			contract_call_weight: Weight::from_parts(128_000_000_000, 4 * 1024 * 1024),
+			signature_validity_seconds: 24 * 60 * 60,
+			future_skew_seconds: 5 * 60,
+		};
+	pub const DotnsGatewayPalletId: PalletId = PalletId(*b"py/dotns");
 }
 
 parameter_types! {
@@ -1525,12 +1582,15 @@ impl indiv_pallet_dotns_gateway::Config for Runtime {
 	type MemberService = MembersSubscriber;
 	type ContractCaller = ReviveContractCaller;
 	type AddressMapper = ReviveAddressMapper;
-	type MaxContractCallWeight = DotnsMaxContractCallWeight;
-	type MaxValiditySeconds = DotnsMaxValiditySeconds;
-	type MaxFutureSkewSeconds = DotnsMaxFutureSkewSeconds;
+	type DefaultLimits = DotnsDefaultLimits;
+	type MinLimits = DotnsMinLimits;
+	type MaxLimits = DotnsMaxLimits;
 	type UnixTime = Timestamp;
 	type AttestationAllowanceManager = EnsureRoot<AccountId>;
 	type DispatcherAddressManager = EnsureRoot<AccountId>;
+	type PalletId = DotnsGatewayPalletId;
+	type MaintenanceOrigin = EnsureRoot<AccountId>;
+	type MaintainerCallsManager = EnsureRoot<AccountId>;
 	type AttestationSignature = Signature;
 	#[cfg(feature = "runtime-benchmarks")]
 	type BenchmarkHelper = DotnsGatewayBenchHelper;
@@ -2156,6 +2216,11 @@ parameter_types! {
 	/// contract-registered collection reserves this plus revive's dispatch base, refunded to what
 	/// the call really consumed. Any other claim reserves nothing.
 	///
+	/// The ceiling is the only bound on a minter call. It covers loading the minter's code and
+	/// any code the minter delegates to, at about one byte of proof per byte of code. A minter
+	/// that exceeds it fails every claim: the credit stays unspent, and the claimant pays for the
+	/// weight consumed.
+	///
 	/// Deliberately far below the DotNS contract budget: a minter only picks an item index. The
 	/// nft-claims `integrity_test` holds the claim worst case plus this ceiling to the block
 	/// budget.
@@ -2220,7 +2285,7 @@ impl indiv_pallet_nft_claims::CollectionSelector<AccountId> for NftClaimsCollect
 
 	fn validate(contract: sp_core::H160) -> sp_runtime::DispatchResult {
 		frame_support::ensure!(
-			pallet_revive::AccountInfo::<Runtime>::is_contract(&contract),
+			pallet_revive::AccountInfo::<Runtime>::load_contract(&contract).is_some(),
 			indiv_pallet_nft_claims::Error::<Runtime>::MinterNotAContract
 		);
 		Ok(())
@@ -3158,10 +3223,10 @@ pub mod migrations {
 		cumulus_pallet_xcmp_queue::migration::v7::MigrateV6ToV7<Runtime>,
 		staking::InitiateStakingAsync,
 		pallet_staking_async::migrations::SetWeightedPointsFormulaStartEra<Runtime>,
+		pallet_election_provider_multi_block::signed::migrations::v1::MigrateV0ToV1<Runtime>,
 		ForceCreatePgasAsset,
 		indiv_pallet_scarcity::migration::MigrateV0ToV1<Runtime>,
 		indiv_pallet_scarcity::migration::MigrateV1ToV2<Runtime>,
-		indiv_pallet_scarcity::migration::MigrateV2ToV3<Runtime>,
 		indiv_pallet_dotns_gateway::migration::MigrateV0ToV1<Runtime>,
 		indiv_pallet_nft_claims::migration::MigrateV0ToV1<Runtime>,
 		indiv_pallet_members_subscriber::migration::MigrateV0ToV1<Runtime>,
@@ -3175,8 +3240,9 @@ pub mod migrations {
 
 	/// MBM migrations to apply on runtime upgrade.
 	pub type MbmMigrations = (
-		pallet_revive::migrations::v3::Migration<Runtime>,
-		pallet_revive::migrations::v4::Migration<Runtime>,
+		indiv_pallet_scarcity::migration::v3::MigrateToLocations<Runtime>,
+		// After the location migration, which reads only the instance of a purse NFT.
+		indiv_pallet_scarcity::migration::v4::MigrateToPledges<Runtime>,
 	);
 }
 
@@ -3336,9 +3402,9 @@ mod benches {
 		[pallet_bags_list, VoterList]
 		// DelegatedStaking has no calls
 		[pallet_election_provider_multi_block, MultiBlockElection]
-		[pallet_election_provider_multi_block_verifier, MultiBlockElectionVerifier]
-		[pallet_election_provider_multi_block_unsigned, MultiBlockElectionUnsigned]
-		[pallet_election_provider_multi_block_signed, MultiBlockElectionSigned]
+		[pallet_election_provider_multi_block::verifier, MultiBlockElectionVerifier]
+		[pallet_election_provider_multi_block::unsigned, MultiBlockElectionUnsigned]
+		[pallet_election_provider_multi_block::signed, MultiBlockElectionSigned]
 	);
 
 	use frame_benchmarking::BenchmarkError;
@@ -3504,6 +3570,39 @@ mod benches {
 			let asset_location =
 				Location::new(0, [PalletInstance(50), GeneralIndex(asset_id.into())]);
 			Asset { id: AssetId(asset_location), fun: Fungible(amount) }
+		}
+
+		fn get_assets(n: u32) -> XcmAssets {
+			use frame_support::traits::tokens::fungible;
+			let account: AccountId = frame_benchmarking::whitelisted_caller();
+			assert_ok!(<Balances as fungible::Mutate<_>>::mint_into(
+				&account,
+				<Balances as fungible::Inspect<_>>::minimum_balance(),
+			));
+			let amount = 1_000_000u128;
+			// Worst case: `n` distinct `ForeignAssets`. A full `Location` key books more proof
+			// than a trust-backed asset id, and `AssetTransactors` matches them last.
+			let assets = (0..n)
+				.map(|i| {
+					let asset_location = Location::new(
+						1,
+						[Parachain(3000), PalletInstance(53), GeneralIndex((1984 + i).into())],
+					);
+					assert_ok!(ForeignAssets::force_create(
+						RuntimeOrigin::root(),
+						asset_location.clone(),
+						account.clone().into(),
+						true,
+						1u128,
+					));
+					Asset { id: AssetId(asset_location), fun: Fungible(amount) }
+				})
+				.collect::<Vec<_>>();
+			assets.into()
+		}
+
+		fn batch_call(calls: Vec<RuntimeCall>) -> Option<RuntimeCall> {
+			Some(RuntimeCall::Utility(pallet_utility::Call::batch { calls }))
 		}
 	}
 
@@ -4064,11 +4163,18 @@ pallet_revive::impl_runtime_apis_plus_revive_traits! {
 		}
 	}
 
+	#[api_version(2)]
 	impl indiv_pallet_nft_claims::runtime_api::NftClaimsApi<Block> for Runtime {
 		fn preview_mints(
 			queries: indiv_pallet_nft_claims::runtime_api::PreviewQueries,
 		) -> Vec<indiv_pallet_nft_claims::runtime_api::PreviewOutcome> {
 			NftClaims::preview_mints(queries)
+		}
+
+		fn credit_statuses(
+			queries: indiv_pallet_nft_claims::runtime_api::CreditStatusQueries,
+		) -> Vec<indiv_pallet_nft_claims::runtime_api::CreditStatus> {
+			NftClaims::credit_statuses(queries)
 		}
 	}
 

@@ -39,8 +39,7 @@ use indiv_support::traits::{
 use scale_info::TypeInfo;
 use sp_core::{ConstU32, ConstU64, H160};
 use sp_runtime::{
-	testing::UintAuthorityId,
-	traits::DispatchTransaction,
+	traits::{DispatchTransaction, IdentifyAccount, Lazy, Verify},
 	transaction_validity::{TransactionValidityError, ValidTransaction},
 	BoundedVec, BuildStorage, DispatchError,
 };
@@ -79,6 +78,7 @@ parameter_types! {
 	pub const ReplayAbandonThreshold: u32 = 10;
 	pub const MaxRecentRootsPerRing: u32 = 2;
 	pub const DispatcherAddr: H160 = H160([0xd0; 20]);
+	pub const DotnsGatewayPalletId: frame_support::PalletId = frame_support::PalletId(*b"py/dotns");
 }
 
 // ========== Mock XCM Sender ==========
@@ -142,6 +142,22 @@ thread_local! {
 	pub static CONTRACT_CALLS: RefCell<Vec<(H160, Vec<u8>, u128)>> = const { RefCell::new(Vec::new()) };
 	pub static CONTRACT_CALL_RESULT: RefCell<Result<Vec<u8>, crate::ContractCallError>> = const { RefCell::new(Ok(Vec::new())) };
 	pub static CONTRACT_CALL_WEIGHT: RefCell<frame_support::weights::Weight> = const { RefCell::new(frame_support::weights::Weight::zero()) };
+	pub static CONTRACT_CALL_WEIGHT_LIMITS: RefCell<Vec<frame_support::weights::Weight>> = const { RefCell::new(Vec::new()) };
+	pub static SIGNED_CONTRACT_CALLS: RefCell<Vec<SignedContractCall>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A contract call made through [`crate::SignedContractCaller`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SignedContractCall {
+	pub account: u64,
+	pub dest: H160,
+	pub data: Vec<u8>,
+	pub weight_limit: frame_support::weights::Weight,
+	pub deposit_limit: u128,
+}
+
+pub fn get_signed_contract_calls() -> Vec<SignedContractCall> {
+	SIGNED_CONTRACT_CALLS.with(|c| c.borrow().clone())
 }
 
 pub fn set_contract_call_result(result: Result<Vec<u8>, crate::ContractCallError>) {
@@ -159,6 +175,7 @@ pub fn set_contract_call_revert(revert_data: Vec<u8>) {
 	set_contract_call_result(Err(crate::ContractCallError {
 		dispatch: DispatchError::Other("revert"),
 		revert_data: Some(revert_data),
+		weight_consumed: frame_support::weights::Weight::zero(),
 	}));
 }
 
@@ -170,8 +187,15 @@ pub fn get_contract_calls() -> Vec<(H160, Vec<u8>, u128)> {
 	CONTRACT_CALLS.with(|c| c.borrow().clone())
 }
 
+/// The weight limit of each call made through [`crate::ContractCaller`], in order.
+pub fn get_contract_call_weight_limits() -> Vec<frame_support::weights::Weight> {
+	CONTRACT_CALL_WEIGHT_LIMITS.with(|c| c.borrow().clone())
+}
+
 pub fn clear_contract_calls() {
 	CONTRACT_CALLS.with(|c| c.borrow_mut().clear());
+	CONTRACT_CALL_WEIGHT_LIMITS.with(|c| c.borrow_mut().clear());
+	SIGNED_CONTRACT_CALLS.with(|c| c.borrow_mut().clear());
 }
 
 pub struct MockContractCaller;
@@ -181,10 +205,40 @@ impl crate::ContractCaller for MockContractCaller {
 		dest: H160,
 		data: Vec<u8>,
 		value: u128,
+		weight_limit: frame_support::weights::Weight,
 	) -> Result<(Vec<u8>, frame_support::weights::Weight), crate::ContractCallError> {
 		CONTRACT_CALLS.with(|c| c.borrow_mut().push((dest, data, value)));
+		CONTRACT_CALL_WEIGHT_LIMITS.with(|c| c.borrow_mut().push(weight_limit));
 		let weight = CONTRACT_CALL_WEIGHT.with(|w| *w.borrow());
-		CONTRACT_CALL_RESULT.with(|r| r.borrow().clone()).map(|data| (data, weight))
+		CONTRACT_CALL_RESULT
+			.with(|r| r.borrow().clone())
+			.map(|data| (data, weight))
+			.map_err(|err| crate::ContractCallError { weight_consumed: weight, ..err })
+	}
+}
+
+impl crate::SignedContractCaller<u64> for MockContractCaller {
+	fn call_as(
+		account: &u64,
+		dest: H160,
+		data: Vec<u8>,
+		weight_limit: frame_support::weights::Weight,
+		deposit_limit: u128,
+	) -> Result<(Vec<u8>, frame_support::weights::Weight), crate::ContractCallError> {
+		SIGNED_CONTRACT_CALLS.with(|c| {
+			c.borrow_mut().push(SignedContractCall {
+				account: *account,
+				dest,
+				data,
+				weight_limit,
+				deposit_limit,
+			})
+		});
+		let weight = CONTRACT_CALL_WEIGHT.with(|w| *w.borrow());
+		CONTRACT_CALL_RESULT
+			.with(|r| r.borrow().clone())
+			.map(|data| (data, weight))
+			.map_err(|err| crate::ContractCallError { weight_consumed: weight, ..err })
 	}
 }
 
@@ -449,8 +503,13 @@ impl crate::benchmarking::BenchmarkHelper<Test> for () {
 		0
 	}
 
-	fn sign(_message: &[u8]) -> UintAuthorityId {
-		UintAuthorityId(0)
+	fn sign(message: &[u8]) -> MockSignature {
+		let form = if message.starts_with(&signing_context()) {
+			SignedForm::InContext
+		} else {
+			SignedForm::Raw
+		};
+		MockSignature(0, form)
 	}
 
 	fn set_time(seconds: u64) {
@@ -463,10 +522,21 @@ impl crate::benchmarking::BenchmarkHelper<Test> for () {
 parameter_types! {
 	pub NetworkSuffix: indiv_support::context::ProductContextNetworkSuffix =
 		b"paseo".to_vec().try_into().expect("network suffix fits");
-	pub const MockMaxContractCallWeight: frame_support::weights::Weight =
-		frame_support::weights::Weight::from_parts(500_000_000, 50_000);
-	pub const MockMaxValiditySeconds: u64 = 600;
-	pub const MockMaxFutureSkewSeconds: u64 = 15;
+	pub MockDefaultLimits: crate::GatewayLimits = crate::GatewayLimits {
+		contract_call_weight: frame_support::weights::Weight::from_parts(500_000_000, 50_000),
+		signature_validity_seconds: 600,
+		future_skew_seconds: 15,
+	};
+	pub MockMinLimits: crate::GatewayLimits = crate::GatewayLimits {
+		contract_call_weight: frame_support::weights::Weight::from_parts(100_000_000, 10_000),
+		signature_validity_seconds: 60,
+		future_skew_seconds: 0,
+	};
+	pub storage MockMaxLimits: crate::GatewayLimits = crate::GatewayLimits {
+		contract_call_weight: frame_support::weights::Weight::from_parts(1_000_000_000, 100_000),
+		signature_validity_seconds: 3_600,
+		future_skew_seconds: 300,
+	};
 }
 
 impl crate::Config for Test {
@@ -475,13 +545,16 @@ impl crate::Config for Test {
 	type MemberService = MembersSubscriber;
 	type ContractCaller = MockContractCaller;
 	type AddressMapper = TestAddressMapper;
-	type MaxContractCallWeight = MockMaxContractCallWeight;
-	type MaxValiditySeconds = MockMaxValiditySeconds;
-	type MaxFutureSkewSeconds = MockMaxFutureSkewSeconds;
+	type DefaultLimits = MockDefaultLimits;
+	type MinLimits = MockMinLimits;
+	type MaxLimits = MockMaxLimits;
 	type UnixTime = MockUnixTime;
 	type AttestationAllowanceManager = EnsureRoot<u64>;
 	type DispatcherAddressManager = EnsureRoot<u64>;
-	type AttestationSignature = UintAuthorityId;
+	type PalletId = DotnsGatewayPalletId;
+	type MaintenanceOrigin = EnsureRoot<u64>;
+	type MaintainerCallsManager = EnsureRoot<u64>;
+	type AttestationSignature = MockSignature;
 	#[cfg(feature = "runtime-benchmarks")]
 	type BenchmarkHelper = ();
 }
@@ -526,12 +599,58 @@ pub fn invalid_proof() -> MockProof {
 	MockProof { alias: [0u8; 32], valid: false, message: BoundedVec::new() }
 }
 
-pub fn valid_candidate_signature(candidate: u64) -> UintAuthorityId {
-	UintAuthorityId(candidate)
+/// The form of the message that a [`MockSignature`] signs.
+#[derive(
+	Encode, Decode, DecodeWithMemTracking, MaxEncodedLen, Clone, PartialEq, Eq, Debug, TypeInfo,
+)]
+pub enum SignedForm {
+	/// The message as the pallet builds it.
+	Raw,
+	/// The message in the personhood signing context.
+	InContext,
 }
 
-pub fn invalid_candidate_signature() -> UintAuthorityId {
-	UintAuthorityId(u64::MAX)
+fn signing_context() -> indiv_support::traits::Context {
+	indiv_support::context::build_product_context(
+		indiv_support::context::personhood::PRODUCT_NAME,
+		&NetworkSuffix::get(),
+		indiv_support::context::SIGNING,
+	)
+}
+
+/// An account signature that is valid for its own account over a message in its form.
+#[derive(
+	Encode, Decode, DecodeWithMemTracking, MaxEncodedLen, Clone, PartialEq, Eq, Debug, TypeInfo,
+)]
+pub struct MockSignature(pub u64, pub SignedForm);
+
+impl IdentifyAccount for MockSignature {
+	type AccountId = u64;
+	fn into_account(self) -> u64 {
+		self.0
+	}
+}
+
+impl Verify for MockSignature {
+	type Signer = Self;
+
+	fn verify<L: Lazy<[u8]>>(&self, mut msg: L, signer: &u64) -> bool {
+		let msg = msg.get();
+		let in_context = msg.starts_with(&signing_context());
+		let form_matches = match self.1 {
+			SignedForm::Raw => !in_context,
+			SignedForm::InContext => in_context,
+		};
+		self.0 == *signer && form_matches
+	}
+}
+
+pub fn valid_candidate_signature(candidate: u64) -> MockSignature {
+	MockSignature(candidate, SignedForm::InContext)
+}
+
+pub fn invalid_candidate_signature() -> MockSignature {
+	MockSignature(u64::MAX, SignedForm::InContext)
 }
 
 pub fn set_attestation_allowance(attester: u64, count: u32) {
@@ -544,13 +663,13 @@ pub fn person_registration_origin(alias: Alias) -> RuntimeOrigin {
 }
 
 /// Mock signature from `signer`
-pub fn offchain_signature(signer: u64) -> UintAuthorityId {
-	UintAuthorityId(signer)
+pub fn offchain_signature(signer: u64) -> MockSignature {
+	MockSignature(signer, SignedForm::Raw)
 }
 
 /// Invalid signature
-pub fn invalid_offchain_signature() -> UintAuthorityId {
-	UintAuthorityId(u64::MAX)
+pub fn invalid_offchain_signature() -> MockSignature {
+	MockSignature(u64::MAX, SignedForm::Raw)
 }
 
 /// Drives the pallet extension `validate_only` against the `register_name` call. Returns the
@@ -559,7 +678,7 @@ pub fn validate_register(
 	proof: ProofOf<Test>,
 	ring_index: RingIndex,
 	revision: RevisionIndex,
-	signature: UintAuthorityId,
+	signature: MockSignature,
 	who: u64,
 	label: BaseLabel,
 	link: Link,

@@ -109,7 +109,7 @@ pub fn claims_chain_origin() -> RuntimeOrigin {
 }
 
 impl CreditsWeightInfo for MockWeightInfo {
-	fn build_credit_tree(_n: u32) -> Weight {
+	fn build_credit_tree(_c: u32) -> Weight {
 		Weight::zero()
 	}
 	fn build_credit_tree_empty() -> Weight {
@@ -241,7 +241,7 @@ pub fn last_sent_credit_tree_batch() -> crate::CreditTreeBatch<Test> {
 		.0
 		.into_iter()
 		.find_map(|instruction| match instruction {
-			Instruction::Transact { call, .. } => Some(call.into_encoded()),
+			Instruction::Transact { call, .. } => Some(call.encoded().to_vec()),
 			_ => None,
 		})
 		.expect("the XCM carries a Transact");
