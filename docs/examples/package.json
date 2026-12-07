@@ -43,5 +43,11 @@
     "@types/node": "^24.0.0",
     "tsx": "^4.19.0",
     "typescript": "^5.4.0"
-  }
+  },
+  "pnpm": {
+    "overrides": {
+      "deepmerge-ts": "^8.0.2"
+    }
+  },
+  "packageManager": "pnpm@10.34.9"
 }
