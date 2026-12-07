@@ -33,7 +33,7 @@ jobs:
     runs-on: parity-ubuntu
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Validate release inputs
         env:
@@ -129,7 +129,7 @@ jobs:
       actions: read
       checks: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/notify-gate-failure
         with:
           kind: Release
@@ -140,7 +140,7 @@ jobs:
     needs: [build-runtimes, chain-tests]
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the initial commit is the PR-diff base of the first release
 
@@ -272,7 +272,7 @@ jobs:
     needs: [publish-release]
     steps:
       - name: Checkout main
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
