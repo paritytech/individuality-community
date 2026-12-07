@@ -27,7 +27,7 @@ jobs:
             path: runtimes/next-asset-hub-paseo
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Stamp spec version
         if: inputs.spec-version != ''

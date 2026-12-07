@@ -23,13 +23,13 @@ jobs:
         run: sudo apt update && sudo apt install --assume-yes cmake protobuf-compiler build-essential
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Load common env file
         run: cat .github/env >> $GITHUB_ENV
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1.16.0
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           cache: false
 
@@ -39,12 +39,12 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:$PATH"
 
-          curl -sL --fail -o "$HOME/.local/bin/solc" \
+          curl -sSL --fail --retry 5 --retry-delay 10 --retry-max-time 120 --retry-all-errors -o "$HOME/.local/bin/solc" \
             "https://github.com/ethereum/solidity/releases/download/v$SOLC_VERSION/solc-static-linux"
           chmod +x "$HOME/.local/bin/solc"
           solc --version
 
-          curl -L --fail -o "$HOME/.local/bin/resolc" \
+          curl -sSL --fail --retry 5 --retry-delay 10 --retry-max-time 120 --retry-all-errors -o "$HOME/.local/bin/resolc" \
             "https://github.com/paritytech/revive/releases/download/v$RESOLC_VERSION/resolc-x86_64-unknown-linux-musl"
           chmod +x "$HOME/.local/bin/resolc"
           resolc --version
@@ -75,7 +75,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Build e2e runtime WASM artifacts
         uses: ./.github/actions/build-e2e-runtime-wasm
@@ -86,12 +86,9 @@ jobs:
   #
   # Reuses the wasm from build-e2e-runtime-wasm rather than building again — a
   # called workflow's jobs run in this run, so the gate downloads that artifact
-  # directly. Skipped on drafts, matching the jobs around it.
+  # directly. Runs on pull requests only and skips drafts.
   chain-tests:
-    # No draft guard of its own: build-e2e-runtime-wasm already carries one, and a
-    # job whose dependency skipped skips too. Spelling it out here also broke on
-    # workflow_dispatch, where github.event.pull_request is absent and comparing
-    # its .draft to false does not evaluate true.
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     needs: [build-e2e-runtime-wasm]
     # A called workflow inherits the caller's token. It only reads this repo's
     # artifacts, so hand it nothing else.
@@ -121,7 +118,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Run e2e TypeScript checks
         uses: ./.github/actions/e2e-ts-checks
@@ -136,7 +133,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Run runtime upgrade Chopsticks suite
         uses: ./.github/actions/test-runtime-upgrade
@@ -161,13 +158,13 @@ jobs:
         run: sudo apt update && sudo apt install --assume-yes cmake protobuf-compiler build-essential clang
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Load common env file
         run: cat .github/env >> $GITHUB_ENV
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1.16.0
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           cache: false
 
@@ -177,12 +174,12 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:$PATH"
 
-          curl -sL --fail -o "$HOME/.local/bin/solc" \
+          curl -sSL --fail --retry 5 --retry-delay 10 --retry-max-time 120 --retry-all-errors -o "$HOME/.local/bin/solc" \
             "https://github.com/ethereum/solidity/releases/download/v$SOLC_VERSION/solc-static-linux"
           chmod +x "$HOME/.local/bin/solc"
           solc --version
 
-          curl -L --fail -o "$HOME/.local/bin/resolc" \
+          curl -sSL --fail --retry 5 --retry-delay 10 --retry-max-time 120 --retry-all-errors -o "$HOME/.local/bin/resolc" \
             "https://github.com/paritytech/revive/releases/download/v$RESOLC_VERSION/resolc-x86_64-unknown-linux-musl"
           chmod +x "$HOME/.local/bin/resolc"
           resolc --version
@@ -203,7 +200,7 @@ jobs:
       - name: Download frame-omni-bencher if OMNI_BENCHER_COMMIT is not set
         if: env.OMNI_BENCHER_COMMIT == null
         run: |
-          curl -sL "https://github.com/paritytech/polkadot-sdk/releases/download/$OMNI_BENCHER_POLKADOT_RELEASE_VERSION/frame-omni-bencher" -o frame-omni-bencher
+          curl -sSL --fail --retry 5 --retry-delay 10 --retry-max-time 120 --retry-all-errors "https://github.com/paritytech/polkadot-sdk/releases/download/$OMNI_BENCHER_POLKADOT_RELEASE_VERSION/frame-omni-bencher" -o frame-omni-bencher
           chmod +x ./frame-omni-bencher
           ./frame-omni-bencher --version
         shell: bash
