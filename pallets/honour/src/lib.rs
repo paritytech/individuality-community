@@ -23,6 +23,10 @@
 //! different direction) or cleared. A voter clears a point to withdraw its vote without casting a
 //! new one.
 //!
+//! [`Tally`] holds the net honour score of each subject. [`Counts`] holds the up and down votes
+//! of each subject. For each subject, `tally == up - down - 1`, unless a remove from a count of 0
+//! logged an error and kept the count at 0, or the tally saturated at the bounds of [`Honour`].
+//!
 //! Every use of a point, bestowing or clearing, freezes the point for
 //! [`Config::PointFreezeDuration`] seconds. The transactions are feeless, so the freeze is the
 //! spam protection: each person can submit at most one transaction per point in that duration.
@@ -71,7 +75,9 @@ pub mod pallet {
 	use sp_runtime::traits::{BadOrigin, Dispatchable};
 	use verifiable::GenerateVerifiable;
 
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
+
+	const LOG_TARGET: &str = "runtime::indiv-pallet-honour";
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -149,6 +155,12 @@ pub mod pallet {
 	/// Absolute honour score of a subject. Initialized to -1 to offset self-votes.
 	#[pallet::storage]
 	pub type Tally<T: Config> = StorageMap<_, Blake2_128Concat, SubjectId, Honour>;
+
+	/// Up and down votes on a subject. A missing entry means 0 and 0.
+	///
+	/// The pallet removes an entry when both counts return to 0.
+	#[pallet::storage]
+	pub type Counts<T: Config> = StorageMap<_, Blake2_128Concat, SubjectId, VoteCounts>;
 
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -277,6 +289,7 @@ pub mod pallet {
 				});
 
 				let result = Self::tally(&old_subject, old_direction.opposite());
+				Self::count(&old_subject, old_direction, CountChange::Remove)?;
 
 				Pallet::<T>::deposit_event(Event::<T>::HonourChanged {
 					subject: old_subject,
@@ -307,6 +320,7 @@ pub mod pallet {
 			);
 
 			let result = Self::tally(&vote.subject, vote.direction);
+			Self::count(&vote.subject, vote.direction, CountChange::Add)?;
 
 			Pallet::<T>::deposit_event(Event::<T>::HonourChanged {
 				subject: vote.subject,
@@ -333,6 +347,7 @@ pub mod pallet {
 			Pallet::<T>::deposit_event(Event::<T>::VoteCleared { subject, direction });
 
 			let result = Self::tally(&subject, direction.opposite());
+			Self::count(&subject, direction, CountChange::Remove)?;
 
 			Pallet::<T>::deposit_event(Event::<T>::HonourChanged {
 				subject,
@@ -341,6 +356,35 @@ pub mod pallet {
 			});
 
 			Ok(())
+		}
+
+		/// Add a vote to or remove a vote from the counts of a subject.
+		///
+		/// A remove from a count of 0 means that [`Counts`] disagrees with [`Points`]. The count
+		/// stays at 0 and the pallet logs an error, so that the voter can still move or clear the
+		/// vote.
+		pub(crate) fn count(
+			subject: &SubjectId,
+			direction: Direction,
+			change: CountChange,
+		) -> Result<(), Error<T>> {
+			Counts::<T>::try_mutate_exists(subject, |entry| {
+				let mut counts = entry.unwrap_or_default();
+				let count = counts.of_mut(direction);
+				match change {
+					CountChange::Add =>
+						*count = count.checked_add(1).ok_or(Error::<T>::Arithmetic)?,
+					CountChange::Remove => match count.checked_sub(1) {
+						Some(decremented) => *count = decremented,
+						None => log::error!(
+							target: LOG_TARGET,
+							"no {direction:?} vote to remove from the counts of subject {subject:?}",
+						),
+					},
+				}
+				*entry = (!counts.is_empty()).then_some(counts);
+				Ok(())
+			})
 		}
 
 		/// Amend the tally of a subject without knowing whether it exists.

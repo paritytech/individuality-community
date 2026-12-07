@@ -16,6 +16,10 @@
 
 //! Storage migrations for the honour pallet.
 //!
+//! [`v1::MigratePointsToActive`] stores every point in the layout of version 1. Then
+//! [`v2::CountActivePoints`] counts the votes that the points hold. Both are multi-block
+//! migrations and run in that order.
+//!
 //! `try-runtime on-runtime-upgrade` reports a storage version mismatch and undecodable entries
 //! for the upgrade that carries a multi-block migration. Both are expected: the pallet checks run
 //! after the single-block migrations and before the multi-block migrations.
@@ -158,4 +162,116 @@ pub mod v1 {
 	/// [`MigratePointsToActive::post_upgrade`].
 	#[cfg(feature = "try-runtime")]
 	type PreUpgradeState = alloc::vec::Vec<(PointAlias, v0::PointInfo)>;
+}
+
+pub mod v2 {
+	use super::*;
+	use crate::types::CountChange;
+
+	/// Counts every [`PointInfo::Active`] point into [`Counts`](crate::Counts) over several blocks.
+	///
+	/// The migration runs only at storage version 1 and sets the version to 2 when it completes. It
+	/// must run after [`v1::MigratePointsToActive`]: at version 0 it logs an error and does
+	/// nothing.
+	///
+	/// [`v1::MigratePointsToActive`]: super::v1::MigratePointsToActive
+	pub struct CountActivePoints<T>(PhantomData<T>);
+
+	impl<T: Config> SteppedMigration for CountActivePoints<T> {
+		type Cursor = PointAlias;
+		type Identifier = MigrationId<19>;
+
+		fn id() -> Self::Identifier {
+			MigrationId { pallet_id: *b"indiv-pallet-honour", version_from: 1, version_to: 2 }
+		}
+
+		fn step(
+			mut cursor: Option<Self::Cursor>,
+			meter: &mut WeightMeter,
+		) -> Result<Option<Self::Cursor>, SteppedMigrationError> {
+			let version = Pallet::<T>::on_chain_storage_version();
+			if version == 0 {
+				log::error!(
+					target: LOG_TARGET,
+					"the storage version is 0; `MigratePointsToActive` must run first",
+				);
+				return Ok(None);
+			}
+			if version != 1 {
+				return Ok(None);
+			}
+			let required = T::WeightInfo::migrate_v2_step();
+			if meter.remaining().any_lt(required) {
+				return Err(SteppedMigrationError::InsufficientWeight { required });
+			}
+			while meter.try_consume(required).is_ok() {
+				// The iteration excludes the cursor, so a step never counts a point twice.
+				let mut points = match cursor {
+					Some(last) => Points::<T>::iter_from(Points::<T>::hashed_key_for(last)),
+					None => Points::<T>::iter(),
+				};
+				let Some((point_alias, point)) = points.next() else {
+					log::info!(target: LOG_TARGET, "counted all active points");
+					StorageVersion::new(2).put::<Pallet<T>>();
+					return Ok(None);
+				};
+				if let PointInfo::Active { subject, direction, .. } = point {
+					// The step logs the error and continues. A failed migration freezes the chain.
+					if let Err(error) = Pallet::<T>::count(&subject, direction, CountChange::Add) {
+						log::error!(
+							target: LOG_TARGET,
+							"cannot count the point {point_alias:?}: {error:?}",
+						);
+					}
+				}
+				cursor = Some(point_alias);
+			}
+			Ok(cursor)
+		}
+
+		#[cfg(feature = "try-runtime")]
+		fn pre_upgrade() -> Result<alloc::vec::Vec<u8>, sp_runtime::TryRuntimeError> {
+			let version = Pallet::<T>::on_chain_storage_version();
+			ensure!(version != 0, "`MigratePointsToActive` must run first");
+			Ok((version == 1).encode())
+		}
+
+		#[cfg(feature = "try-runtime")]
+		fn post_upgrade(state: alloc::vec::Vec<u8>) -> Result<(), sp_runtime::TryRuntimeError> {
+			let from_version_1 = bool::decode_all(&mut &state[..])
+				.map_err(|_| "the pre-upgrade state must decode")?;
+			if !from_version_1 {
+				log::info!(target: LOG_TARGET, "the storage version was not 1; nothing to check");
+				return Ok(());
+			}
+			ensure!(
+				crate::Counts::<T>::iter().collect::<CountsBySubject>() ==
+					counts_from_points::<T>(),
+				"the counts must match the active points"
+			);
+			ensure!(
+				Pallet::<T>::on_chain_storage_version() == 2,
+				"the storage version must be 2 after the migration"
+			);
+			Ok(())
+		}
+	}
+
+	/// The counts of each subject, ordered by subject.
+	#[cfg(any(test, feature = "try-runtime"))]
+	pub(crate) type CountsBySubject =
+		alloc::collections::BTreeMap<SubjectId, crate::types::VoteCounts>;
+
+	/// The counts that the [`PointInfo::Active`] points imply, without subjects that hold no
+	/// votes.
+	#[cfg(any(test, feature = "try-runtime"))]
+	pub(crate) fn counts_from_points<T: Config>() -> CountsBySubject {
+		let mut counts = CountsBySubject::new();
+		for point in Points::<T>::iter_values() {
+			if let PointInfo::Active { subject, direction, .. } = point {
+				*counts.entry(subject).or_default().of_mut(direction) += 1;
+			}
+		}
+		counts
+	}
 }

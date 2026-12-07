@@ -61,15 +61,20 @@ impl<T: frame_system::Config> indiv_pallet_honour::WeightInfo for WeightInfo<T> 
 	/// Proof: `Honour::Tally` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	/// Storage: `Honour::Votes` (r:1 w:2)
 	/// Proof: `Honour::Votes` (`max_values`: None, `max_size`: Some(48), added: 2523, mode: `MaxEncodedLen`)
+	/// Storage: `Honour::Counts` (r:2 w:2)
+	/// Proof: `Honour::Counts` (`max_values`: None, `max_size`: Some(56), added: 2531, mode: `MaxEncodedLen`)
+	///
+	/// Hand-written estimate: the benchmarked weight plus `Honour::Counts`. The benchmark bot must
+	/// regenerate this file.
 	fn bestow() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `372`
-		//  Estimated: `6044`
+		//  Estimated: `11106`
 		// Minimum execution time: 38_558_000 picoseconds.
 		Weight::from_parts(40_493_000, 0)
-			.saturating_add(Weight::from_parts(0, 6044))
-			.saturating_add(T::DbWeight::get().reads(5))
-			.saturating_add(T::DbWeight::get().writes(5))
+			.saturating_add(Weight::from_parts(0, 11106))
+			.saturating_add(T::DbWeight::get().reads(7))
+			.saturating_add(T::DbWeight::get().writes(7))
 	}
 	/// Storage: `Honour::Points` (r:1 w:1)
 	/// Proof: `Honour::Points` (`max_values`: None, `max_size`: Some(122), added: 2597, mode: `MaxEncodedLen`)
@@ -79,15 +84,20 @@ impl<T: frame_system::Config> indiv_pallet_honour::WeightInfo for WeightInfo<T> 
 	/// Proof: `Honour::Tally` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	/// Storage: `Honour::Votes` (r:0 w:1)
 	/// Proof: `Honour::Votes` (`max_values`: None, `max_size`: Some(48), added: 2523, mode: `MaxEncodedLen`)
+	/// Storage: `Honour::Counts` (r:1 w:1)
+	/// Proof: `Honour::Counts` (`max_values`: None, `max_size`: Some(56), added: 2531, mode: `MaxEncodedLen`)
+	///
+	/// Hand-written estimate: the benchmarked weight plus `Honour::Counts`. The benchmark bot must
+	/// regenerate this file.
 	fn clear() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `336`
-		//  Estimated: `3587`
+		//  Estimated: `6118`
 		// Minimum execution time: 27_566_000 picoseconds.
 		Weight::from_parts(28_960_000, 0)
-			.saturating_add(Weight::from_parts(0, 3587))
-			.saturating_add(T::DbWeight::get().reads(3))
-			.saturating_add(T::DbWeight::get().writes(3))
+			.saturating_add(Weight::from_parts(0, 6118))
+			.saturating_add(T::DbWeight::get().reads(4))
+			.saturating_add(T::DbWeight::get().writes(4))
 	}
 	/// Storage: `Timestamp::Now` (r:1 w:0)
 	/// Proof: `Timestamp::Now` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)
@@ -137,6 +147,20 @@ impl<T: frame_system::Config> indiv_pallet_honour::WeightInfo for WeightInfo<T> 
 		Weight::from_parts(14_037_000, 0)
 			.saturating_add(Weight::from_parts(0, 6184))
 			.saturating_add(T::DbWeight::get().reads(3))
+			.saturating_add(T::DbWeight::get().writes(1))
+	}
+	/// Storage: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a665574e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
+	/// Proof: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a665574e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
+	/// Storage: `Honour::Points` (r:2 w:0)
+	/// Proof: `Honour::Points` (`max_values`: None, `max_size`: Some(122), added: 2597, mode: `MaxEncodedLen`)
+	/// Storage: `Honour::Counts` (r:1 w:1)
+	/// Proof: `Honour::Counts` (`max_values`: None, `max_size`: Some(56), added: 2531, mode: `MaxEncodedLen`)
+	///
+	/// Hand-written estimate. The benchmark bot must regenerate this file.
+	fn migrate_v2_step() -> Weight {
+		Weight::from_parts(15_000_000, 0)
+			.saturating_add(Weight::from_parts(0, 8715))
+			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(1))
 	}
 }
