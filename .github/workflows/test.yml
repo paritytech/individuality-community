@@ -144,6 +144,7 @@ jobs:
     timeout-minutes: 60
     if: github.event.pull_request.draft == false || github.event_name != 'pull_request'
     strategy:
+      fail-fast: false
       matrix:
         runtime:
           - name: next-people-paseo-runtime
