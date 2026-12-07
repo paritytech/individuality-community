@@ -40,13 +40,13 @@ jobs:
         run: sudo apt update && sudo apt install --assume-yes cmake protobuf-compiler build-essential clang llvm-dev libclang-dev jq bc
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Load common env file
         run: cat .github/env >> "$GITHUB_ENV"
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1.16.0
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           cache: false
 
@@ -56,7 +56,7 @@ jobs:
           shared-key: individuality-cache-zombienet-snapshot
 
       - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version-file: e2e/.nvmrc
 
@@ -72,7 +72,7 @@ jobs:
       # (downloaded at ZOMBIENET_SDK_VERSION) only change when those pins change. Cache the per-ref build/
       # download dirs — NOT _src (the multi-GB polkadot-sdk clone), needed only on a cache miss.
       - name: Cache node binaries
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             e2e/zombienet/.tools/cache/polkadot-node

@@ -23,13 +23,13 @@ jobs:
         run: sudo apt update && sudo apt install --assume-yes cmake protobuf-compiler build-essential
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Load common env file
         run: cat .github/env >> $GITHUB_ENV
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1.16.0
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           cache: false
 
@@ -75,7 +75,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Build e2e runtime WASM artifacts
         uses: ./.github/actions/build-e2e-runtime-wasm
@@ -118,7 +118,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Run e2e TypeScript checks
         uses: ./.github/actions/e2e-ts-checks
@@ -133,7 +133,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Run runtime upgrade Chopsticks suite
         uses: ./.github/actions/test-runtime-upgrade
@@ -159,13 +159,13 @@ jobs:
         run: sudo apt update && sudo apt install --assume-yes cmake protobuf-compiler build-essential clang
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Load common env file
         run: cat .github/env >> $GITHUB_ENV
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1.16.0
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           cache: false
 

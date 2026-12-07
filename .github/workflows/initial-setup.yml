@@ -30,7 +30,7 @@ jobs:
     environment: ${{ inputs.environment == 'next' && 'paseo-next-v2' || 'previewnet' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Run initial setup
         uses: ./.github/actions/initial-setup
