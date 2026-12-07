@@ -33,12 +33,12 @@ runs:
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         export PATH="$HOME/.local/bin:$PATH"
 
-        curl -sL --fail -o "$HOME/.local/bin/solc" \
+        curl -sSL --fail --retry 5 --retry-delay 10 --retry-max-time 120 --retry-all-errors -o "$HOME/.local/bin/solc" \
           "https://github.com/ethereum/solidity/releases/download/v${{ env.SOLC_VERSION }}/solc-static-linux"
         chmod +x "$HOME/.local/bin/solc"
         solc --version
 
-        curl -L --fail -o "$HOME/.local/bin/resolc" \
+        curl -sSL --fail --retry 5 --retry-delay 10 --retry-max-time 120 --retry-all-errors -o "$HOME/.local/bin/resolc" \
           "https://github.com/paritytech/revive/releases/download/v${{ env.RESOLC_VERSION }}/resolc-x86_64-unknown-linux-musl"
         chmod +x "$HOME/.local/bin/resolc"
         resolc --version

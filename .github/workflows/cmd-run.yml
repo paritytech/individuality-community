@@ -157,7 +157,7 @@ jobs:
       - name: Download frame-omni-bencher
         if: startsWith(github.event.inputs.cmd, 'bench') && env.OMNI_BENCHER_COMMIT == null
         run: |
-          curl --max-time 10 --retry 5 --retry-delay 10 --retry-max-time 120 -sL \
+          curl -sSL --fail --retry 5 --retry-delay 10 --retry-max-time 120 --retry-all-errors \
             "https://github.com/paritytech/polkadot-sdk/releases/download/$OMNI_BENCHER_POLKADOT_RELEASE_VERSION/frame-omni-bencher" \
             -o frame-omni-bencher
           chmod +x ./frame-omni-bencher
