@@ -154,19 +154,20 @@ jobs:
     runs-on: parity-ubuntu
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.x"
 
       - name: Get command
-        uses: actions-ecosystem/action-regex-match@9e6c4fb3d5e898f505be7a1fb6e7b0a278f6665b # v2.0.2
+        uses: actions/github-script@v9
         id: get-pr-comment
         with:
-          text: ${{ github.event.comment.body }}
-          regex: '^(\/cmd )([-\s\w.=:]+)$'
+          script: |
+            const match = context.payload.comment.body.trim().match(/^(\/cmd )([-\s\w.=:]+)$/);
+            core.setOutput('group2', match ? match[2] : '');
 
       - name: Save output of help
         id: help
@@ -233,11 +234,12 @@ jobs:
       repo: ${{ steps.get-pr.outputs.repo }}
     steps:
       - name: Get command
-        uses: actions-ecosystem/action-regex-match@9e6c4fb3d5e898f505be7a1fb6e7b0a278f6665b # v2.0.2
+        uses: actions/github-script@v9
         id: get-pr-comment
         with:
-          text: ${{ github.event.comment.body }}
-          regex: '^(\/cmd )([-\s\w.=:]+)$'
+          script: |
+            const match = context.payload.comment.body.trim().match(/^(\/cmd )([-\s\w.=:]+)$/);
+            core.setOutput('group2', match ? match[2] : '');
 
       - name: Check if the issue is a PR
         id: check-pr

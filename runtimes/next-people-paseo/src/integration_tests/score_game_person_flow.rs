@@ -68,26 +68,24 @@ fn alias_player_flow() {
 		exec_as_alias_with_proof(&amy_secret, score_context(), set_alias.into());
 
 		// ─────────────────────────────────────
-		// Schedule 5 games and 12 payouts. Game #4 (= schedules[3]) carries two airdrop
-		// events — one drawn at the game play time, one drawn half a game-interval later —
-		// so Amy can exercise the alias-VRF path across several draws end-to-end. Game #4 is
-		// also Amy's last attended game in the segment below, so `last_attended_game ==
-		// Some(4)` lines up with the claim targets.
+		// Schedule 5 games and 12 payouts. Game #4 (= schedules[3]) carries an airdrop event
+		// drawn half a game-interval after the game play time, so Amy can exercise the
+		// alias-VRF path end-to-end. Game #4 is also Amy's last attended game in the segment
+		// below, so `last_attended_game == Some(4)` lines up with the claim target.
 		// ─────────────────────────────────────
 		reduce_game_phase_durations();
 		const AIRDROP_MAX_WINNERS: u32 = 4;
-		// Two events, each with its own `max_winners` prize allocation.
-		setup_airdrop_prize_asset(2 * AIRDROP_MAX_WINNERS);
+		setup_airdrop_prize_asset(AIRDROP_MAX_WINNERS);
 		let now = (pallet_timestamp::Now::<Runtime>::get() / 1000) as u32; // seconds
 		let in_between_games = IN_BETWEEN_GAMES;
-		let second_draw_offset = in_between_games / 2;
+		let draw_offset = in_between_games / 2;
 		let schedules = (1..=5)
 			.map(|i| indiv_pallet_game::GameSchedule {
 				game_play_time: now + i * in_between_games,
 				rounds: 1,
 				max_group_size: 3,
 				airdrops: if i == 4 {
-					game_airdrops(&[0, second_draw_offset], AIRDROP_MAX_WINNERS)
+					game_airdrops(&[draw_offset], AIRDROP_MAX_WINNERS)
 				} else {
 					Default::default()
 				},
@@ -96,10 +94,7 @@ fn alias_player_flow() {
 			.collect::<Vec<_>>();
 		Game::schedule_games(RuntimeOrigin::root(), schedules.clone()).unwrap();
 		let airdrop_game_index = 4u32;
-		let airdrop_event_ids = [
-			airdrop_event_id_for(airdrop_game_index, 0),
-			airdrop_event_id_for(airdrop_game_index, 1),
-		];
+		let airdrop_event_id = airdrop_event_id_for(airdrop_game_index, 0);
 		FungibleExternalAsset::mint_into(
 			&Score::score_pot_id(),
 			10 * UNITS * 12 + FungibleExternalAsset::minimum_balance(),
@@ -194,21 +189,19 @@ fn alias_player_flow() {
 		);
 
 		// ─────────────────────────────────────
-		// Game #4: sign up with alias and one Alias VRF per airdrop event — each proof is
-		// bound to its own event id. After this game `last_attended_game` is `Some(4)` — the
-		// index of the airdrops' game.
+		// Game #4: sign up with alias and the Alias VRF of the airdrop event; the proof is
+		// bound to the event id. After this game `last_attended_game` is `Some(4)`, the index
+		// of the airdrop's game.
 		// ─────────────────────────────────────
 		advance_until_time(GameTimes::<Runtime>::registration_start(&schedules[3]));
-		for event_id in airdrop_event_ids {
-			drive_airdrop_to_registering(event_id);
-		}
+		drive_airdrop_to_registering(airdrop_event_id);
 		let sign_up_alias = indiv_pallet_game::Call::<Runtime>::sign_up_with_alias {
 			identifier_key: [3u8; 65],
 			statement_account: amy_stmt_acc.clone(),
 			sig: amy_stmt_acc_proof_of_ownership.clone(),
 			airdrops: Some(build_alias_airdrop_vrfs(
 				&amy_secret,
-				&airdrop_event_ids,
+				&[airdrop_event_id],
 				RegistrationEntry::Alias { alias: amy_score_alias },
 			)),
 		};
@@ -233,26 +226,24 @@ fn alias_player_flow() {
 		);
 
 		// ─────────────────────────────────────
-		// Amy claims both airdrops scheduled on game #4 to a fresh beneficiary, each one
-		// separately once its own draw has run. She is recognized, so she signs the claims
-		// as her personal alias. She never attends another game in between, so
-		// `last_attended_game` stays at `Some(4)` for the later draw too.
+		// Amy claims the airdrop scheduled on game #4 to a fresh beneficiary once its draw has
+		// run. She is recognized, so she signs the claim as her personal alias. She never
+		// attends another game in between, so `last_attended_game` stays at `Some(4)` until
+		// the draw.
 		// ─────────────────────────────────────
 		let beneficiary = pair_to_account_id(&sr25519::Pair::from_seed(&[200u8; 32]));
 		let beneficiary_before = FungibleExternalAsset::balance(&beneficiary);
-		for (airdrop_index, event_id) in airdrop_event_ids.into_iter().enumerate() {
-			drive_airdrop_to_claiming(event_id);
-			let claim = indiv_pallet_game::Call::<Runtime>::claim_airdrop {
-				game_index: airdrop_game_index,
-				airdrop_index: airdrop_index as u8,
-				beneficiary: beneficiary.clone(),
-			};
-			exec_signed_as_alias_with_account(&amy_alias_acc_pair, claim.into());
-			assert_eq!(
-				FungibleExternalAsset::balance(&beneficiary),
-				beneficiary_before + (airdrop_index as Balance + 1) * AIRDROP_PRIZE_PER_WINNER,
-				"airdrop prize must arrive at the beneficiary",
-			);
-		}
+		drive_airdrop_to_claiming(airdrop_event_id);
+		let claim = indiv_pallet_game::Call::<Runtime>::claim_airdrop {
+			game_index: airdrop_game_index,
+			airdrop_index: 0,
+			beneficiary: beneficiary.clone(),
+		};
+		exec_signed_as_alias_with_account(&amy_alias_acc_pair, claim.into());
+		assert_eq!(
+			FungibleExternalAsset::balance(&beneficiary),
+			beneficiary_before + AIRDROP_PRIZE_PER_WINNER,
+			"airdrop prize must arrive at the beneficiary",
+		);
 	});
 }
