@@ -39,7 +39,7 @@
     "tsx": "^4.21.0",
     "typescript": "^5",
     "verifiablejs": "1.2.0",
-    "vitest": "^3.2.6",
+    "vitest": "^4.1.11",
     "ws": "8.21.0"
   },
   "overrides": {
