@@ -2074,8 +2074,7 @@ pub mod pallet {
 					OldRoot { root: root.root, archived_at: T::Clock::now().as_secs() },
 				);
 
-				// Replace the root with an empty root at the next revision. Subscribers receive it
-				// and stop accepting the previous root after the retention period.
+				// Replace the root with an empty root at the next revision.
 				let empty_intermediate = T::Crypto::start_members(capacity);
 				root.root = T::Crypto::finish_members(empty_intermediate.clone());
 				root.intermediate = empty_intermediate;

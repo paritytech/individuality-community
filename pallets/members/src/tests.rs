@@ -719,7 +719,7 @@ mod removal_session_tests {
 				"revision should be incremented after removing suspended keys"
 			);
 
-			// Subscribers receive the empty root before the ring is rebuilt.
+			// `OnRingRootChange` receives the empty root before the ring is rebuilt.
 			assert_eq!(
 				take_ring_root_changes(),
 				vec![(
@@ -846,7 +846,8 @@ mod removal_session_tests {
 				"empty ring should not be marked as stale"
 			);
 
-			// An ring without members does not rebuild, so subscribers learn only from the `remove_suspended_keys` fn.
+			// A ring without members is not rebuilt, so only `remove_suspended_keys` reports it to
+			// `OnRingRootChange`.
 			let root_after = Root::<Test>::get(TEST_IDENTIFIER, 0).expect("root is kept");
 			assert!(root_after.root.is_empty());
 			assert_eq!(root_after.revision, root_before.revision + 1);
@@ -859,7 +860,7 @@ mod removal_session_tests {
 				)]
 			);
 
-			// The previous root stays valid for the retention period.
+			// The old root stays valid for the retention period.
 			assert_eq!(
 				OldRoots::<Test>::get((TEST_IDENTIFIER, 0, BigEndianU32(root_before.revision)))
 					.map(|old| old.root),
