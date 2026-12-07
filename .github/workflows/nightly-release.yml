@@ -27,7 +27,7 @@ jobs:
       next-spec: ${{ steps.spec.outputs.next-spec }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the previous nightly tag is needed for the commit count
 
@@ -131,7 +131,7 @@ jobs:
       actions: read
       checks: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/notify-gate-failure
         with:
           kind: Nightly
@@ -142,7 +142,7 @@ jobs:
     needs: [check-changes, build-runtimes, chain-tests]
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0 # tag history is needed to compute the PR diff
 
