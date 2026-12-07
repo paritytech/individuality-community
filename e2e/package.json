@@ -40,11 +40,5 @@
     "verifiablejs": "1.2.0",
     "vitest": "^4.1.11",
     "ws": "8.23.1"
-  },
-  "pnpm": {
-    "overrides": {
-      "@substrate/connect": "^2.1.8",
-      "deepmerge-ts": "^8.0.2"
-    }
   }
 }
