@@ -112,7 +112,7 @@ jobs:
       weight_deviation: ${{ steps.weight_deviation.outputs.result }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: ${{ github.event.inputs.repo }}
           ref: ${{ github.event.inputs.pr_branch }}
@@ -121,7 +121,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.x"
 
@@ -133,7 +133,7 @@ jobs:
         run: cat .github/env >> "$GITHUB_ENV"
 
       - name: Install nightly toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1.16.0
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         if: startsWith(github.event.inputs.cmd, 'fmt')
         with:
           toolchain: nightly-${{ env.RUST_NIGHTLY_VERSION }}
@@ -141,7 +141,7 @@ jobs:
           cache: false
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1.16.0
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         if: startsWith(github.event.inputs.cmd, 'bench')
         with:
           cache: false
@@ -279,7 +279,7 @@ jobs:
           private-key: ${{ secrets.CMD_BOT_APP_KEY }}
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           token: ${{ steps.generate_token.outputs.token }}
           repository: ${{ github.event.inputs.repo }}

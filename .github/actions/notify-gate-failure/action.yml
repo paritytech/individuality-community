@@ -48,7 +48,7 @@ runs:
     - name: Collect the gate's test results
       if: steps.preempted.outputs.skip != 'true'
       continue-on-error: true
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         pattern: release-gate-test-results-*
         path: gate-results
