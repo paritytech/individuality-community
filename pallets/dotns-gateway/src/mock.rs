@@ -432,6 +432,7 @@ impl indiv_pallet_members_subscriber::Config for Test {
 	type MaxDeletedRingsPerCollection = MaxDeletedRingsPerCollection;
 	type MaxGapScanPerCall = MaxGapScanPerCall;
 	type GapScanCooldownSeconds = GapScanCooldownSeconds;
+	type MaxBatchWaitSeconds = ConstU64<300>;
 	type PurgePageSize = PurgePageSize;
 	type MaxUpdatesPerBatch = MaxUpdatesPerBatch;
 	type EnsureNotifierOrigin = MockEnsureNotifierOrigin;

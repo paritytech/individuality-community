@@ -2540,6 +2540,334 @@ mod members_subscriber_xcm_budget {
 	}
 }
 
+/// The gap scan and the replay requests of a collection that receives batches without a pause.
+/// The tests run the offchain worker of the pallet and apply its transactions through `Executive`,
+/// against the runtime's own configuration. Every block count is relative to the initialization.
+mod members_subscriber_max_batch_wait {
+	use super::*;
+	use frame_support::traits::{Get, Hooks};
+	use indiv_pallet_members_subscriber::{
+		types::{
+			Identifier, MembersOf, RevisionIndex, RingIndex, RingRootOp, RingRootUpdate,
+			RingRootUpdatesBatch, SequenceNumber,
+		},
+		Call as MembersSubscriberCall, Config as MembersSubscriberConfig, RingCollectionStates,
+	};
+	use indiv_support::{crypto::BandersnatchVrfVerifiable, traits::RingExponent};
+	use next_asset_hub_paseo_runtime::MembersSubscriber;
+	use paseo_runtime_constants::system_parachain::PEOPLE_ID;
+	use sp_core::offchain::{
+		testing::{TestOffchainExt, TestTransactionPoolExt},
+		OffchainDbExt, OffchainWorkerExt, TransactionPoolExt,
+	};
+	use sp_runtime::BoundedVec;
+	use system_parachains_constants::paseo::consensus::elastic_scaling::BLOCK_PROCESSING_VELOCITY;
+	use verifiable::{ring::RingDomainSize, GenerateVerifiable};
+
+	/// Milliseconds between two blocks of the runtime.
+	const BLOCK_MILLIS: u32 = RELAY_CHAIN_SLOT_DURATION_MILLIS / BLOCK_PROCESSING_VELOCITY;
+	const _: () = assert!(BLOCK_MILLIS.is_multiple_of(1_000), "the block time is whole seconds");
+	/// Seconds between two blocks. The offchain worker runs once per block.
+	const BLOCK_SECS: u64 = (BLOCK_MILLIS / 1_000) as u64;
+	/// Unix time in seconds of the initialization.
+	const START_SECS: u64 = 1_000_000;
+	/// The block number of the initialization.
+	const INIT_BLOCK: u32 = 1;
+	/// The ring whose root the notifier does not deliver.
+	const MISSING_RING: RingIndex = 1;
+	/// The ring whose root the notifier updates without a pause.
+	const BUSY_RING: RingIndex = 2;
+	/// The ring that the notifier adds after the initialization. Its first root raises the
+	/// frontier.
+	const NEW_RING: RingIndex = 3;
+
+	fn collection() -> Identifier {
+		*indiv_pallet_alias_accounts::PEOPLE_IDENTIFIER
+	}
+
+	fn max_batch_wait_secs() -> u64 {
+		<Runtime as MembersSubscriberConfig>::MaxBatchWaitSeconds::get()
+	}
+
+	fn gap_scan_cooldown_secs() -> u64 {
+		<Runtime as MembersSubscriberConfig>::GapScanCooldownSeconds::get()
+	}
+
+	fn replay_cooldown_secs() -> u64 {
+		<Runtime as MembersSubscriberConfig>::ReplayCooldownSeconds::get()
+	}
+
+	/// Number of blocks between two batches of a collection that receives batches without a pause.
+	/// The interval is one block shorter than the shorter batch cooldown, so no batch cooldown
+	/// ends.
+	fn batch_interval_blocks() -> u32 {
+		let cooldown_secs = gap_scan_cooldown_secs().min(replay_cooldown_secs());
+		let interval = (cooldown_secs / BLOCK_SECS).saturating_sub(1);
+		assert!(interval > 0, "the batch cooldowns span at least two blocks");
+		u32::try_from(interval).expect("the batch interval fits in u32")
+	}
+
+	/// Number of blocks until `secs` seconds have passed.
+	fn blocks_in(secs: u64) -> u32 {
+		u32::try_from(secs.div_ceil(BLOCK_SECS)).expect("the number of blocks fits in u32")
+	}
+
+	/// Number of seconds in `blocks` blocks.
+	fn secs_in(blocks: u32) -> u64 {
+		u64::from(blocks) * BLOCK_SECS
+	}
+
+	/// Sets the block number and the time to `blocks_since_init` blocks after the initialization.
+	fn go_to_block(blocks_since_init: u32) {
+		System::set_block_number(INIT_BLOCK + blocks_since_init);
+		pallet_timestamp::Now::<Runtime>::put(
+			(START_SECS + secs_in(blocks_since_init)).saturating_mul(1_000),
+		);
+	}
+
+	fn people_chain_origin() -> RuntimeOrigin {
+		cumulus_pallet_xcm::Origin::SiblingParachain(PEOPLE_ID.into()).into()
+	}
+
+	fn ring_root() -> MembersOf<Runtime> {
+		let domain = RingDomainSize::try_from(RingExponent::R2e9)
+			.expect("every ring exponent has a domain size");
+		BandersnatchVrfVerifiable::finish_members(BandersnatchVrfVerifiable::start_members(domain))
+	}
+
+	/// The notifier of the collection. It sends every batch with the next sequence number.
+	struct Notifier {
+		root: MembersOf<Runtime>,
+		sequence: SequenceNumber,
+		busy_ring_revision: RevisionIndex,
+		next_ring_index: u32,
+		/// Block number of the last batch.
+		last_batch_block: u32,
+	}
+
+	impl Notifier {
+		/// Initializes the collection at `INIT_BLOCK` with a root for ring 0 and for `BUSY_RING`.
+		/// `MISSING_RING` receives no root, so a gap scan is due.
+		fn initialize() -> Self {
+			go_to_block(0);
+			let mut notifier = Self {
+				root: ring_root(),
+				sequence: 0,
+				busy_ring_revision: 0,
+				next_ring_index: NEW_RING,
+				last_batch_block: INIT_BLOCK,
+			};
+			let batch = notifier.next_batch(&[0, BUSY_RING], 0);
+			assert_ok!(MembersSubscriber::initialize_ring_roots(
+				people_chain_origin(),
+				RingExponent::R2e9,
+				batch
+			));
+			notifier
+		}
+
+		/// Returns the next batch. It contains `revision` of the root of every ring in `rings`.
+		fn next_batch(
+			&mut self,
+			rings: &[RingIndex],
+			revision: RevisionIndex,
+		) -> RingRootUpdatesBatch<Runtime> {
+			self.sequence += 1;
+			self.last_batch_block = System::block_number();
+			let updates = rings
+				.iter()
+				.map(|&ring_index| RingRootUpdate {
+					ring_index,
+					op: RingRootOp::Built { revision, root: self.root.clone() },
+				})
+				.collect::<Vec<_>>();
+			RingRootUpdatesBatch {
+				identifier: collection(),
+				sequence: self.sequence,
+				source_time: START_SECS,
+				updates: BoundedVec::try_from(updates).expect("within MaxUpdatesPerBatch"),
+				next_ring_index: self.next_ring_index,
+			}
+		}
+
+		/// Sends the first root of `NEW_RING`, which raises the frontier.
+		fn add_new_ring(&mut self) {
+			self.next_ring_index = NEW_RING + 1;
+			let batch = self.next_batch(&[NEW_RING], 0);
+			assert_ok!(MembersSubscriber::process_ring_updates(people_chain_origin(), batch));
+		}
+
+		/// Sends the next revision of the root of `BUSY_RING` when `batch_interval_blocks` have
+		/// passed since the last batch.
+		fn update_busy_ring_if_due(&mut self) {
+			if System::block_number() - self.last_batch_block < batch_interval_blocks() {
+				return;
+			}
+			self.busy_ring_revision += 1;
+			let batch = self.next_batch(&[BUSY_RING], self.busy_ring_revision);
+			assert_ok!(MembersSubscriber::process_ring_updates(people_chain_origin(), batch));
+		}
+	}
+
+	/// Returns externalities with the offchain worker extensions, and a function that runs the
+	/// offchain worker in the current block and returns the transactions that it submits.
+	fn new_test_ext() -> (sp_io::TestExternalities, impl Fn() -> Vec<Vec<u8>>) {
+		let mut ext = ExtBuilder::<Runtime>::default().build();
+		let (offchain, _) = TestOffchainExt::new();
+		let (pool, pool_state) = TestTransactionPoolExt::new();
+		ext.register_extension(OffchainDbExt::new(offchain.clone()));
+		ext.register_extension(OffchainWorkerExt::new(offchain));
+		ext.register_extension(TransactionPoolExt::new(pool));
+		let run_offchain_worker = move || {
+			MembersSubscriber::offchain_worker(System::block_number());
+			std::mem::take(&mut pool_state.write().transactions)
+		};
+		(ext, run_offchain_worker)
+	}
+
+	/// Returns the first of the `submitted` transactions whose call is `wanted`. The offchain
+	/// worker can submit other transactions in the same block.
+	fn find_transaction(
+		submitted: Vec<Vec<u8>>,
+		wanted: impl Fn(&RuntimeCall) -> bool,
+	) -> Option<UncheckedExtrinsic> {
+		submitted
+			.into_iter()
+			.map(|encoded| {
+				UncheckedExtrinsic::decode(&mut &encoded[..])
+					.expect("the offchain worker transaction decodes")
+			})
+			.find(|xt| wanted(&xt.0.function))
+	}
+
+	/// Whether `call` is a gap scan of the collection.
+	fn is_gap_scan(call: &RuntimeCall) -> bool {
+		matches!(
+			call,
+			RuntimeCall::MembersSubscriber(MembersSubscriberCall::detect_missing_rings {
+				identifier,
+				..
+			}) if *identifier == collection()
+		)
+	}
+
+	/// Whether `call` is a replay request of the collection that contains `MISSING_RING`.
+	fn is_replay_of_missing_ring(call: &RuntimeCall) -> bool {
+		matches!(
+			call,
+			RuntimeCall::MembersSubscriber(MembersSubscriberCall::replay_missing_roots {
+				identifier,
+				indices,
+				..
+			}) if *identifier == collection() && indices.contains(&MISSING_RING)
+		)
+	}
+
+	/// The replay attempts of `MISSING_RING`, or `None` when the ring is not recorded as missing.
+	fn missing_ring_replay_attempts() -> Option<u32> {
+		RingCollectionStates::<Runtime>::get(collection())
+			.missing_indices
+			.get(&MISSING_RING)
+			.copied()
+	}
+
+	/// Setup: rings 0 and 2 with frontier 3. Ring 1 has no root, so a gap scan is due.
+	///
+	/// 1. Before `MaxBatchWaitSeconds`: a batch for `BUSY_RING` arrives one block before every end
+	///    of the cooldown, and the offchain worker submits no gap scan.
+	/// 2. At `MaxBatchWaitSeconds`: the offchain worker submits a gap scan.
+	/// 3. The gap scan applies through `Executive` and records ring 1 as missing.
+	#[test]
+	fn collection_that_receives_batches_without_a_pause_is_scanned() {
+		let (mut ext, run_offchain_worker) = new_test_ext();
+		ext.execute_with(|| {
+			let mut notifier = Notifier::initialize();
+
+			let scan_block = blocks_in(max_batch_wait_secs());
+			for block in 1..scan_block {
+				go_to_block(block);
+				notifier.update_busy_ring_if_due();
+				assert!(
+					find_transaction(run_offchain_worker(), is_gap_scan).is_none(),
+					"the offchain worker submits no gap scan {} seconds after the initialization",
+					secs_in(block)
+				);
+			}
+
+			go_to_block(scan_block);
+			notifier.update_busy_ring_if_due();
+			let gap_scan = find_transaction(run_offchain_worker(), is_gap_scan)
+				.expect("the offchain worker submits a gap scan at the maximum wait");
+			assert_eq!(Executive::apply_extrinsic(gap_scan), Ok(Ok(())), "the gap scan applies");
+			assert_eq!(
+				missing_ring_replay_attempts(),
+				Some(0),
+				"the gap scan records the ring without a root as missing"
+			);
+		});
+	}
+
+	/// Setup: rings 0 and 2 with frontier 3. Ring 1 has no root.
+	///
+	/// 1. No batch arrives for `GapScanCooldownSeconds`. The gap scan runs and records ring 1 as
+	///    missing.
+	/// 2. In the same block a batch adds ring 3. It raises the frontier, which starts the wait for
+	///    batches.
+	/// 3. Before `MaxBatchWaitSeconds`: a batch for `BUSY_RING` arrives one block before every end
+	///    of the cooldown, and the offchain worker submits no replay request for ring 1.
+	/// 4. At `MaxBatchWaitSeconds`: the offchain worker submits a replay request for ring 1. It
+	///    applies through `Executive` and is the first replay attempt of ring 1.
+	#[test]
+	fn collection_that_receives_batches_without_a_pause_requests_a_replay() {
+		let (mut ext, run_offchain_worker) = new_test_ext();
+		ext.execute_with(|| {
+			let mut notifier = Notifier::initialize();
+
+			let quiet_scan_block = blocks_in(gap_scan_cooldown_secs());
+			go_to_block(quiet_scan_block);
+			let gap_scan = find_transaction(run_offchain_worker(), is_gap_scan)
+				.expect("the offchain worker submits a gap scan after a cooldown without a batch");
+			assert_eq!(Executive::apply_extrinsic(gap_scan), Ok(Ok(())), "the gap scan applies");
+			assert_eq!(
+				missing_ring_replay_attempts(),
+				Some(0),
+				"the gap scan records the ring without a root as missing"
+			);
+
+			// One block later the offchain worker submits the replay request, because the
+			// collection has received no batch for `ReplayCooldownSeconds`. The batch arrives
+			// before that block.
+			notifier.add_new_ring();
+
+			let replay_block = quiet_scan_block + blocks_in(max_batch_wait_secs());
+			for block in quiet_scan_block + 1..replay_block {
+				go_to_block(block);
+				notifier.update_busy_ring_if_due();
+				assert!(
+					find_transaction(run_offchain_worker(), is_replay_of_missing_ring).is_none(),
+					"the offchain worker submits no replay request {} seconds after the wait starts",
+					secs_in(block - quiet_scan_block)
+				);
+			}
+
+			go_to_block(replay_block);
+			notifier.update_busy_ring_if_due();
+			let replay = find_transaction(run_offchain_worker(), is_replay_of_missing_ring)
+				.expect("the offchain worker submits a replay request at the maximum wait");
+			assert_eq!(
+				Executive::apply_extrinsic(replay),
+				Ok(Ok(())),
+				"the replay request applies"
+			);
+			assert_eq!(
+				missing_ring_replay_attempts(),
+				Some(1),
+				"the replay request is the first replay attempt of the missing ring"
+			);
+		});
+	}
+}
+
 /// The removal of a credit tree, from the claim that mints its last credit to the message the game
 /// chain receives. These tests run against the runtime's own configuration, not the pallet's mock.
 mod credit_tree_removal {

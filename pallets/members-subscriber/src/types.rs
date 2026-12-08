@@ -147,6 +147,10 @@ pub struct RingCollectionState<MaxMissing: Get<u32>, MaxDeleted: Get<u32>> {
 	/// Unix time in seconds when the last batch for this collection was stored.
 	/// The gap scan and replay batch cooldowns count from it.
 	pub last_batch_received_time: u64,
+	/// Unix time in seconds when the collection started to wait for its batches to stop. That is
+	/// the time of the batch that raised the frontier above the scanned indices, or of the last
+	/// initialization part. `MaxBatchWaitSeconds` counts from it.
+	pub waiting_since: u64,
 }
 
 /// Subscription status tracking.

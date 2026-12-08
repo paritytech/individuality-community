@@ -83,9 +83,17 @@ fn last_batch_received_time(identifier: Identifier) -> u64 {
 	RingCollectionStates::<Test>::get(identifier).last_batch_received_time
 }
 
-/// Records a batch for the collection at `secs`, as `store_ring_roots` does.
+fn waiting_since(identifier: Identifier) -> u64 {
+	RingCollectionStates::<Test>::get(identifier).waiting_since
+}
+
+/// Records a batch for the collection at `secs` that starts its wait for batches, as
+/// `store_ring_roots` does for a batch that raises the frontier above the scanned indices.
 fn stamp_batch_received(identifier: Identifier, secs: u64) {
-	RingCollectionStates::<Test>::mutate(identifier, |s| s.last_batch_received_time = secs);
+	RingCollectionStates::<Test>::mutate(identifier, |s| {
+		s.last_batch_received_time = secs;
+		s.waiting_since = secs;
+	});
 }
 
 /// Roots stored under the current generation prefix.
@@ -541,6 +549,28 @@ mod ring_roots_initialization {
 			// MockUnixTime returns 1_700_000_000 seconds; only the batch's collection is stamped.
 			assert_eq!(last_batch_received_time(PEOPLE), 1_700_000_000);
 			assert_eq!(last_batch_received_time(PEOPLE_LITE), 0);
+		});
+	}
+
+	#[test]
+	fn every_part_restarts_the_wait_for_batches() {
+		new_test_ext().execute_with(|| {
+			// Both parts contain the same frontier, so only the first part raises it.
+			set_time_secs(1_000);
+			assert_ok!(MembersSubscriber::initialize_ring_roots(
+				RuntimeOrigin::root(),
+				TEST_RING_EXPONENT,
+				mock_ring_root_updates_batch(1, 0, [0], PEOPLE, 2)
+			));
+			assert_eq!(waiting_since(PEOPLE), 1_000);
+
+			set_time_secs(1_250);
+			assert_ok!(MembersSubscriber::initialize_ring_roots(
+				RuntimeOrigin::root(),
+				TEST_RING_EXPONENT,
+				mock_ring_root_updates_batch(1, 0, [1], PEOPLE, 2)
+			));
+			assert_eq!(waiting_since(PEOPLE), 1_250);
 		});
 	}
 
@@ -1133,6 +1163,75 @@ mod ring_roots_updates {
 			// MockUnixTime returns 1_700_000_000 seconds; only the batch's collection is stamped.
 			assert_eq!(last_batch_received_time(PEOPLE), 1_700_000_000);
 			assert_eq!(last_batch_received_time(PEOPLE_LITE), 0);
+		});
+	}
+
+	/// A collection state in which the gap scan has examined every index below `frontier`.
+	fn put_scanned_collection(frontier: u32) {
+		let mut state = make_collection_ring_state(0, frontier, &[], &[]);
+		state.next_scan_index = frontier;
+		RingCollectionStates::<Test>::insert(PEOPLE, state);
+	}
+
+	#[test]
+	fn batch_that_raises_the_frontier_above_the_scanned_indices_starts_the_wait() {
+		new_test_ext().execute_with(|| {
+			setup_active_subscription();
+			put_scanned_collection(2);
+
+			set_time_secs(1_000);
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(2, 0, [2], PEOPLE, 3)
+			));
+
+			assert_eq!(waiting_since(PEOPLE), 1_000);
+		});
+	}
+
+	#[test]
+	fn later_batches_keep_the_start_of_the_wait() {
+		new_test_ext().execute_with(|| {
+			setup_active_subscription();
+			put_scanned_collection(2);
+			set_time_secs(1_000);
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(2, 0, [2], PEOPLE, 3)
+			));
+
+			// The gap scan has not run. One batch raises the frontier again and one does not.
+			set_time_secs(1_030);
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(3, 0, [3], PEOPLE, 4)
+			));
+			set_time_secs(1_060);
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(4, 0, [1], PEOPLE, 4)
+			));
+
+			assert_eq!(waiting_since(PEOPLE), 1_000);
+			assert_eq!(last_batch_received_time(PEOPLE), 1_060);
+		});
+	}
+
+	#[test]
+	fn batch_below_the_scanned_indices_does_not_start_a_wait() {
+		new_test_ext().execute_with(|| {
+			setup_active_subscription();
+			put_scanned_collection(3);
+			stamp_batch_received(PEOPLE, 500);
+
+			set_time_secs(1_000);
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(2, 0, [1], PEOPLE, 3)
+			));
+
+			assert_eq!(waiting_since(PEOPLE), 500);
+			assert_eq!(last_batch_received_time(PEOPLE), 1_000);
 		});
 	}
 
@@ -2543,6 +2642,56 @@ mod offchain_worker {
 	}
 
 	#[test]
+	fn scans_and_replays_a_busy_collection_after_the_maximum_wait() {
+		new_test_ext().execute_with(|| {
+			setup_active_subscription();
+			let start = now_secs();
+			// The batch raises the frontier to 3 and contains no root for ring 1.
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(1, 0, [0, 2], PEOPLE, 3)
+			));
+
+			// A batch arrives every 30 seconds, so the collection has no batch cooldown.
+			let max_wait = MaxBatchWaitSeconds::get();
+			for elapsed in (30..max_wait).step_by(30) {
+				set_time_secs(start + elapsed);
+				assert_ok!(MembersSubscriber::process_ring_updates(
+					RuntimeOrigin::root(),
+					mock_ring_root_updates_batch(1, 0, [2], PEOPLE, 3)
+				));
+				Pallet::<Test>::offchain_worker(OCW_BLOCK);
+				assert_eq!(pending_ocw_tx_count(), 0, "{elapsed} seconds after the wait started");
+			}
+
+			set_time_secs(start + max_wait);
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(1, 0, [2], PEOPLE, 3)
+			));
+			Pallet::<Test>::offchain_worker(OCW_BLOCK);
+			assert_eq!(
+				pending_ocw_calls(),
+				vec![RuntimeCall::MembersSubscriber(gap_scan_call(PEOPLE))]
+			);
+			drain_ocw_transactions();
+			assert!(is_missing(PEOPLE, 1));
+
+			// The last batch arrived 6 seconds ago.
+			set_time_secs(start + max_wait + 6);
+			Pallet::<Test>::offchain_worker(OCW_BLOCK);
+			assert_eq!(
+				pending_ocw_calls(),
+				vec![RuntimeCall::MembersSubscriber(crate::pallet::Call::replay_missing_roots {
+					identifier: PEOPLE,
+					indices: bounded_vec![1],
+					discriminator: OCW_BLOCK,
+				})]
+			);
+		});
+	}
+
+	#[test]
 	fn skips_gap_scan_when_caught_up() {
 		new_test_ext().execute_with(|| {
 			// The default collection state has the cursor at the frontier.
@@ -3364,6 +3513,71 @@ mod gap_scan {
 	}
 
 	#[test]
+	fn authorize_scan_accepts_a_busy_collection_after_the_maximum_wait() {
+		new_test_ext().execute_with(|| {
+			setup_lagging_scan(5);
+			let start = now_secs();
+			stamp_batch_received(PEOPLE, start);
+			let max_wait = MaxBatchWaitSeconds::get();
+
+			// A batch below the frontier arrives one second before the end of the maximum wait.
+			set_time_secs(start + max_wait - 1);
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(1, 0, [0], PEOPLE, 5)
+			));
+			let before = gap_scan_call(PEOPLE).authorize(TransactionSource::InBlock).unwrap();
+			assert_eq!(
+				before.unwrap_err(),
+				TransactionValidityError::from(InvalidTransaction::Future)
+			);
+
+			// The next batch arrives at the end of the maximum wait.
+			set_time_secs(start + max_wait);
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(1, 0, [1], PEOPLE, 5)
+			));
+			let after = gap_scan_call(PEOPLE).authorize(TransactionSource::InBlock).unwrap();
+			assert!(after.is_ok());
+		});
+	}
+
+	#[test]
+	fn authorize_scan_waits_again_after_the_scan_reaches_the_frontier() {
+		new_test_ext().execute_with(|| {
+			// The collection has waited for longer than the maximum wait, and its scan has
+			// examined every index below the frontier.
+			setup_lagging_scan(3);
+			let start = now_secs();
+			stamp_batch_received(PEOPLE, start);
+			set_time_secs(start + MaxBatchWaitSeconds::get());
+			run_gap_scan(PEOPLE);
+			assert_eq!(next_scan_index(PEOPLE), 3);
+
+			// A batch raises the frontier, and a second batch arrives 30 seconds later.
+			let raised_at = now_secs() + 30;
+			set_time_secs(raised_at);
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(1, 0, [3], PEOPLE, 5)
+			));
+			set_time_secs(raised_at + 30);
+			assert_ok!(MembersSubscriber::process_ring_updates(
+				RuntimeOrigin::root(),
+				mock_ring_root_updates_batch(1, 0, [3], PEOPLE, 5)
+			));
+
+			// The maximum wait counts from the batch that raised the frontier.
+			let result = gap_scan_call(PEOPLE).authorize(TransactionSource::InBlock).unwrap();
+			assert_eq!(
+				result.unwrap_err(),
+				TransactionValidityError::from(InvalidTransaction::Future)
+			);
+		});
+	}
+
+	#[test]
 	fn authorize_scan_rejects_when_caught_up() {
 		new_test_ext().execute_with(|| {
 			// The default collection state has the cursor at the frontier.
@@ -4052,7 +4266,7 @@ mod collection_bound {
 
 mod migration {
 	use super::*;
-	use crate::migration::MigrateV0ToV1;
+	use crate::migration::{v1, MigrateV0ToV1, MigrateV1ToV2};
 	use codec::Encode;
 	use frame_support::{
 		storage::unhashed,
@@ -4064,7 +4278,7 @@ mod migration {
 	const OLD_REPLAY_TIME: u64 = 2_000;
 
 	/// Writes both storages in the shape stored before version 1.
-	fn put_old_state() {
+	fn put_v0_state() {
 		let old_processing = (OLD_SEQUENCE, OLD_BATCH_TIME, OLD_REPLAY_TIME);
 		unhashed::put_raw(&ProcessingState::<Test>::hashed_key(), &old_processing.encode());
 
@@ -4077,13 +4291,28 @@ mod migration {
 		);
 	}
 
+	/// Writes the collection state in the shape stored at version 1.
+	fn put_v1_state() {
+		let missing = BTreeMap::from([(3u32, 2u32)]);
+		let deleted = BTreeSet::from([5u32]);
+		let old_collection = (9u32, 10u32, 8u32, missing, deleted, OLD_BATCH_TIME);
+		unhashed::put_raw(
+			&RingCollectionStates::<Test>::hashed_key_for(PEOPLE),
+			&old_collection.encode(),
+		);
+	}
+
+	fn raw_collection_state() -> Option<Vec<u8>> {
+		unhashed::get_raw(&RingCollectionStates::<Test>::hashed_key_for(PEOPLE))
+	}
+
 	#[test]
-	fn versioned_migration_translates_and_bumps_the_version() {
+	fn v0_to_v1_translates_and_bumps_the_version() {
 		new_test_ext().execute_with(|| {
 			StorageVersion::new(0).put::<MembersSubscriber>();
-			put_old_state();
-			// The old collection state does not decode under the current type.
-			assert_eq!(RingCollectionStates::<Test>::get(PEOPLE), Default::default());
+			put_v0_state();
+			// The old collection state does not decode under the version 1 type.
+			assert!(v1::RingCollectionStates::<Test>::get(PEOPLE).is_none());
 
 			<MigrateV0ToV1<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
 
@@ -4093,7 +4322,8 @@ mod migration {
 			assert_eq!(processing.last_replay_request_time, OLD_REPLAY_TIME);
 
 			// Collection state keeps every old field and takes the old global batch time.
-			let state = RingCollectionStates::<Test>::get(PEOPLE);
+			let state = v1::RingCollectionStates::<Test>::get(PEOPLE)
+				.expect("the state decodes under the version 1 type");
 			assert_eq!(state.ring_count, 9);
 			assert_eq!(state.next_ring_index, 10);
 			assert_eq!(state.next_scan_index, 8);
@@ -4106,22 +4336,76 @@ mod migration {
 	}
 
 	#[test]
-	fn versioned_migration_does_nothing_at_the_current_version() {
+	fn v0_to_v1_does_nothing_at_version_1() {
 		new_test_ext().execute_with(|| {
 			StorageVersion::new(0).put::<MembersSubscriber>();
-			put_old_state();
+			put_v0_state();
 			<MigrateV0ToV1<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
-			let migrated =
-				(ProcessingState::<Test>::get(), RingCollectionStates::<Test>::get(PEOPLE));
+			let migrated = (ProcessingState::<Test>::get(), raw_collection_state());
 
 			// Without the gate a second run would reset every collection's batch time to zero.
 			<MigrateV0ToV1<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
 
-			assert_eq!(
-				(ProcessingState::<Test>::get(), RingCollectionStates::<Test>::get(PEOPLE)),
-				migrated
-			);
+			assert_eq!((ProcessingState::<Test>::get(), raw_collection_state()), migrated);
 			assert_eq!(MembersSubscriber::on_chain_storage_version(), 1);
+		});
+	}
+
+	#[test]
+	fn v1_to_v2_translates_and_bumps_the_version() {
+		new_test_ext().execute_with(|| {
+			StorageVersion::new(1).put::<MembersSubscriber>();
+			put_v1_state();
+			// The old collection state does not decode under the current type.
+			assert_eq!(RingCollectionStates::<Test>::get(PEOPLE), Default::default());
+
+			<MigrateV1ToV2<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+
+			// Collection state keeps every old field and waits since its last batch.
+			let state = RingCollectionStates::<Test>::get(PEOPLE);
+			assert_eq!(state.ring_count, 9);
+			assert_eq!(state.next_ring_index, 10);
+			assert_eq!(state.next_scan_index, 8);
+			assert_eq!(state.missing_indices.get(&3), Some(&2));
+			assert!(state.deleted_indices.contains(&5));
+			assert_eq!(state.last_batch_received_time, OLD_BATCH_TIME);
+			assert_eq!(state.waiting_since, OLD_BATCH_TIME);
+
+			assert_eq!(MembersSubscriber::on_chain_storage_version(), 2);
+		});
+	}
+
+	#[test]
+	fn v1_to_v2_does_nothing_at_the_current_version() {
+		new_test_ext().execute_with(|| {
+			StorageVersion::new(1).put::<MembersSubscriber>();
+			put_v1_state();
+			<MigrateV1ToV2<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+			// A batch after the migration starts a new wait.
+			RingCollectionStates::<Test>::mutate(PEOPLE, |state| state.waiting_since = 3_000);
+
+			// Without the gate a second run would set the start of the wait to the batch time.
+			<MigrateV1ToV2<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+
+			assert_eq!(waiting_since(PEOPLE), 3_000);
+			assert_eq!(MembersSubscriber::on_chain_storage_version(), 2);
+		});
+	}
+
+	#[test]
+	fn v0_state_reaches_the_current_version_through_both_migrations() {
+		new_test_ext().execute_with(|| {
+			StorageVersion::new(0).put::<MembersSubscriber>();
+			put_v0_state();
+
+			<MigrateV0ToV1<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+			<MigrateV1ToV2<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+
+			let state = RingCollectionStates::<Test>::get(PEOPLE);
+			assert_eq!(state.next_ring_index, 10);
+			assert_eq!(state.last_batch_received_time, OLD_BATCH_TIME);
+			assert_eq!(state.waiting_since, OLD_BATCH_TIME);
+			assert_eq!(MembersSubscriber::on_chain_storage_version(), 2);
 		});
 	}
 }

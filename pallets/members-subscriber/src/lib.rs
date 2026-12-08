@@ -80,7 +80,7 @@ pub mod pallet {
 
 	const LOG_TARGET: &str = "pallet-members-subscriber";
 
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -132,6 +132,13 @@ pub mod pallet {
 		/// not recorded as missing.
 		#[pallet::constant]
 		type GapScanCooldownSeconds: Get<u64>;
+
+		/// Maximum time (in seconds) that the gap scan and the replay requests of a collection
+		/// wait for a batch cooldown. After this time they run while batches still arrive, so a
+		/// collection that receives batches without a pause is still scanned.
+		/// Every initialization restarts it.
+		#[pallet::constant]
+		type MaxBatchWaitSeconds: Get<u64>;
 
 		/// Maximum number of `RingRoots` entries removed per `purge_stale_ring_roots` call.
 		/// Bounds the weight of a single purge page; the offchain worker submits pages
@@ -406,6 +413,12 @@ pub mod pallet {
 				"GapScanCooldownSeconds must be greater than 0"
 			);
 
+			assert!(
+				T::MaxBatchWaitSeconds::get() >=
+					T::GapScanCooldownSeconds::get().max(T::ReplayCooldownSeconds::get()),
+				"MaxBatchWaitSeconds must not be less than the batch cooldowns"
+			);
+
 			assert!(T::MaxCollections::get() > 0, "MaxCollections must be greater than 0");
 
 			assert!(
@@ -512,6 +525,12 @@ pub mod pallet {
 			}
 
 			Self::store_ring_roots(&roots);
+			// The parts of one initialization can arrive over a longer time than
+			// `MaxBatchWaitSeconds`. A scan between two parts records rings as missing that a
+			// later part contains.
+			RingCollectionStates::<T>::mutate(roots.identifier, |state| {
+				state.waiting_since = state.last_batch_received_time;
+			});
 			Self::record_batch_processed(roots.sequence);
 
 			Subscription::<T>::put(SubscriptionStatus::Active {
@@ -815,10 +834,9 @@ pub mod pallet {
 
 		/// Validates a gap scan request.
 		///
-		/// Checks that the transaction is local/in-block, the subscription is active, the gap scan
-		/// cooldown since the collection's last received batch has elapsed, the scan cursor is
-		/// behind the ring index frontier and neither `deleted_indices` nor `missing_indices` is
-		/// at capacity.
+		/// Checks that the transaction is local/in-block, the subscription is active, the
+		/// collection's wait for batches is over, the scan cursor is behind the ring index
+		/// frontier and neither `deleted_indices` nor `missing_indices` is at capacity.
 		/// The scan cursor is part of the `provides` tag, so each page enters the pool once.
 		pub fn authorize_detect_missing_rings(
 			source: TransactionSource,
@@ -834,10 +852,9 @@ pub mod pallet {
 
 			let state = RingCollectionStates::<T>::get(identifier);
 			let now = T::UnixTime::now().as_secs();
-			if now.saturating_sub(state.last_batch_received_time) < T::GapScanCooldownSeconds::get()
-			{
-				// The cooldown elapses on its own, so the pool keeps the transaction and
-				// revalidates it in a later view.
+			if !Self::is_batch_wait_over(&state, now, T::GapScanCooldownSeconds::get()) {
+				// The wait ends on its own, so the pool keeps the transaction and revalidates it
+				// in a later view.
 				return Err(InvalidTransaction::Future.into());
 			}
 
@@ -957,6 +974,7 @@ pub mod pallet {
 			let generation = CurrentGeneration::<T>::get();
 			let mut state = RingCollectionStates::<T>::get(identifier);
 			let mut deleted_at_capacity = false;
+			let was_scan_pending = state.next_scan_index < state.next_ring_index;
 
 			state.next_ring_index = state.next_ring_index.max(batch.next_ring_index);
 
@@ -1029,7 +1047,13 @@ pub mod pallet {
 				}
 			}
 
-			state.last_batch_received_time = T::UnixTime::now().as_secs();
+			let now = T::UnixTime::now().as_secs();
+			// The wait for batches starts when indices appear that the gap scan has not examined.
+			// Later batches **do not** restart it, so that `MaxBatchWaitSeconds` limits it.
+			if !was_scan_pending && state.next_scan_index < state.next_ring_index {
+				state.waiting_since = now;
+			}
+			state.last_batch_received_time = now;
 			RingCollectionStates::<T>::insert(identifier, state);
 
 			// One event per batch, so that a batch of untracked deletions reports once
@@ -1210,16 +1234,28 @@ pub mod pallet {
 			submit_authorized::<T, _>(call, call_name, LOG_TARGET);
 		}
 
+		/// Whether the collection's wait for batches is over at `now`. It is over after `cooldown`
+		/// seconds without a batch, or `MaxBatchWaitSeconds` after the wait started.
+		fn is_batch_wait_over(
+			state: &RingCollectionState<
+				T::MaxMissingRootsPerCollection,
+				T::MaxDeletedRingsPerCollection,
+			>,
+			now: u64,
+			cooldown: u64,
+		) -> bool {
+			now.saturating_sub(state.last_batch_received_time) >= cooldown ||
+				now.saturating_sub(state.waiting_since) >= T::MaxBatchWaitSeconds::get()
+		}
+
 		/// Submits one gap-scan transaction for each collection whose scan cursor is behind the
-		/// ring index frontier and whose batch cooldown has elapsed.
+		/// ring index frontier and whose wait for batches is over.
 		fn submit_gap_scan_if_due(discriminator: BlockNumberFor<T>, now: u64) {
 			for (identifier, state) in RingCollectionStates::<T>::iter() {
 				// Some rest time after the collection's last received batch is given to account
 				// for incoming batches that may contain indices considered as missing
 				// in the current state.
-				if now.saturating_sub(state.last_batch_received_time) <
-					T::GapScanCooldownSeconds::get()
-				{
+				if !Self::is_batch_wait_over(&state, now, T::GapScanCooldownSeconds::get()) {
 					continue;
 				}
 
@@ -1263,7 +1299,7 @@ pub mod pallet {
 
 			for (identifier, state) in RingCollectionStates::<T>::iter() {
 				// Giving some time for multi-part batches of this collection to arrive
-				if now.saturating_sub(state.last_batch_received_time) < cooldown {
+				if !Self::is_batch_wait_over(&state, now, cooldown) {
 					continue;
 				}
 
