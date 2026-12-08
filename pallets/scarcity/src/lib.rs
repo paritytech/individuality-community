@@ -283,6 +283,17 @@ impl<Key, Value> ValidateMetadata<Key, Value> for () {
 }
 
 #[cfg(feature = "runtime-benchmarks")]
+pub trait BenchmarkHelper {
+	/// Moves [`Config::UnixTime`] to `secs` since the UNIX epoch.
+	fn set_unix_time(secs: u64);
+}
+
+#[cfg(feature = "runtime-benchmarks")]
+impl BenchmarkHelper for () {
+	fn set_unix_time(_secs: u64) {}
+}
+
+#[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
 
 #[cfg(test)]
@@ -920,6 +931,10 @@ pub mod pallet {
 		/// The accounts that can hold more than one instance. Defaults to `()` for runtimes
 		/// without contracts.
 		type ContractAccounts: crate::ContractAccounts<Self::AccountId>;
+
+		/// Helper for benchmarks.
+		#[cfg(feature = "runtime-benchmarks")]
+		type BenchmarkHelper: crate::BenchmarkHelper;
 	}
 
 	#[pallet::call]

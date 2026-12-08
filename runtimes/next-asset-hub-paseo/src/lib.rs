@@ -1184,6 +1184,18 @@ impl indiv_pallet_scarcity::Config for Runtime {
 	// stakes. Every other key receives one while it holds none, and an address whose code is
 	// gone keeps what it held.
 	type ContractAccounts = indiv_precompile_scarcity::ReviveContracts<Runtime>;
+	#[cfg(feature = "runtime-benchmarks")]
+	type BenchmarkHelper = ScarcityBenchmarkHelper;
+}
+
+#[cfg(feature = "runtime-benchmarks")]
+pub struct ScarcityBenchmarkHelper;
+
+#[cfg(feature = "runtime-benchmarks")]
+impl indiv_pallet_scarcity::BenchmarkHelper for ScarcityBenchmarkHelper {
+	fn set_unix_time(secs: u64) {
+		pallet_timestamp::Now::<Runtime>::put(secs.saturating_mul(1_000));
+	}
 }
 
 /// XCM router instance to BridgeHub with bridging capabilities for `Kusama` global
@@ -1423,8 +1435,7 @@ impl pallet_revive::Config for Runtime {
 	type DepositPerItem = DepositPerItem;
 	type DepositPerChildTrieItem = DepositPerChildTrieItem;
 	type DepositPerByte = DepositPerByte;
-	// TODO(#840): use `weights::pallet_revive::WeightInfo` here
-	type WeightInfo = pallet_revive::weights::SubstrateWeight<Self>;
+	type WeightInfo = weights::pallet_revive::WeightInfo<Runtime>;
 	type Precompiles = (
 		ERC20<Self, InlineIdConfig<{ TRUST_BACKED_ASSETS_PRECOMPILE }>, TrustBackedAssetsInstance>,
 		// We will add ForeignAssetsInstance once we wire the Location to Id mapping
@@ -3381,9 +3392,7 @@ mod benches {
 		[pallet_conviction_voting, ConvictionVoting]
 		[pallet_referenda, Referenda]
 		[pallet_whitelist, Whitelist]
-		// TODO: uncomment this as soon as https://github.com/polkadot-fellows/runtimes/issues/840 is
-		// resolved
-		//[pallet_revive, Revive]
+		[pallet_revive, Revive]
 		[pallet_bounties, Bounties]
 		[pallet_child_bounties, ChildBounties]
 		[pallet_multi_asset_bounties, MultiAssetBounties]
