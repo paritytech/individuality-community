@@ -2515,6 +2515,7 @@ impl indiv_pallet_members_subscriber::Config for Runtime {
 	type MaxDeletedRingsPerCollection = ConstU32<100>;
 	type MaxGapScanPerCall = ConstU32<32>;
 	type GapScanCooldownSeconds = ConstU64<60>;
+	type MaxBatchWaitSeconds = ConstU64<300>;
 	type PurgePageSize = ConstU32<100>;
 	type EnsureNotifierOrigin = EnsureNotifierSibling;
 	type EnsureTerminationOrigin = EitherOfDiverse<EnsureRoot<AccountId>, EnsureNotifierSibling>;
@@ -3245,6 +3246,7 @@ pub mod migrations {
 		indiv_pallet_dotns_gateway::migration::MigrateV0ToV1<Runtime>,
 		indiv_pallet_nft_claims::migration::MigrateV0ToV1<Runtime>,
 		indiv_pallet_members_subscriber::migration::MigrateV0ToV1<Runtime>,
+		indiv_pallet_members_subscriber::migration::MigrateV1ToV2<Runtime>,
 		// polkadot-sdk#12876: `LastProcessedHrmpMessage` gains the HRMP sender.
 		cumulus_pallet_parachain_system::migration::MigrateV3ToV4<Runtime>,
 	);

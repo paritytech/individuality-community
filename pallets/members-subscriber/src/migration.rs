@@ -17,22 +17,32 @@
 //! Storage migrations for the members subscriber pallet.
 
 use crate::{
-	Config, Pallet, ProcessingState, RingCollectionState, RingCollectionStates, RingIndex,
-	SequenceNumber, UpdatesProcessingState,
+	Config, Identifier, Pallet, ProcessingState, RingCollectionState, RingCollectionStates,
+	RingIndex, SequenceNumber, UpdatesProcessingState,
 };
 use frame_support::{
-	migrations::VersionedMigration, pallet_prelude::*, traits::UncheckedOnRuntimeUpgrade,
+	migrations::VersionedMigration, pallet_prelude::*, storage_alias,
+	traits::UncheckedOnRuntimeUpgrade,
 };
 use sp_runtime::Saturating;
 
 const LOG_TARGET: &str = "runtime::indiv-pallet-members-subscriber::migration";
 
 /// Moves the batch timestamp from the global [`UpdatesProcessingState`] into every
-/// [`RingCollectionState`], as `last_batch_received_time`.
+/// [`v1::RingCollectionState`], as `last_batch_received_time`.
 pub type MigrateV0ToV1<T> = VersionedMigration<
 	0,
 	1,
 	v1::MigrateToPerCollectionBatchTime<T>,
+	Pallet<T>,
+	<T as frame_system::Config>::DbWeight,
+>;
+
+/// Adds `waiting_since` to every [`RingCollectionState`].
+pub type MigrateV1ToV2<T> = VersionedMigration<
+	1,
+	2,
+	v2::MigrateToWaitingSince<T>,
 	Pallet<T>,
 	<T as frame_system::Config>::DbWeight,
 >;
@@ -57,6 +67,30 @@ pub mod v1 {
 		pub missing_indices: BoundedBTreeMap<RingIndex, u32, MaxMissing>,
 		pub deleted_indices: BoundedBTreeSet<RingIndex, MaxDeleted>,
 	}
+
+	/// A collection state as stored at storage version 1.
+	#[derive(Encode, Decode)]
+	pub struct RingCollectionState<MaxMissing: Get<u32>, MaxDeleted: Get<u32>> {
+		pub ring_count: u32,
+		pub next_ring_index: u32,
+		pub next_scan_index: u32,
+		pub missing_indices: BoundedBTreeMap<RingIndex, u32, MaxMissing>,
+		pub deleted_indices: BoundedBTreeSet<RingIndex, MaxDeleted>,
+		pub last_batch_received_time: u64,
+	}
+
+	/// The collection states as stored at storage version 1.
+	#[storage_alias]
+	pub type RingCollectionStates<T: Config> = StorageMap<
+		Pallet<T>,
+		Blake2_128Concat,
+		Identifier,
+		RingCollectionState<
+			<T as Config>::MaxMissingRootsPerCollection,
+			<T as Config>::MaxDeletedRingsPerCollection,
+		>,
+		OptionQuery,
+	>;
 
 	pub struct MigrateToPerCollectionBatchTime<T>(PhantomData<T>);
 
@@ -97,6 +131,59 @@ pub mod v1 {
 			// The processing state, every collection state and the end of the prefix iteration.
 			T::DbWeight::get()
 				.reads_writes(translated.saturating_add(2), translated.saturating_add(1))
+		}
+
+		#[cfg(feature = "try-runtime")]
+		fn pre_upgrade() -> Result<alloc::vec::Vec<u8>, sp_runtime::TryRuntimeError> {
+			// Keys, not entries: the values do not decode under the current type yet, so `iter`
+			// would skip every one of them.
+			Ok((RingCollectionStates::<T>::iter_keys().count() as u32).encode())
+		}
+
+		#[cfg(feature = "try-runtime")]
+		fn post_upgrade(state: alloc::vec::Vec<u8>) -> Result<(), sp_runtime::TryRuntimeError> {
+			let before = u32::decode(&mut &state[..]).map_err(|_| {
+				sp_runtime::TryRuntimeError::Other("pre_upgrade state is not a u32")
+			})?;
+			// `iter` now, so an entry that failed to translate counts as missing.
+			let after = RingCollectionStates::<T>::iter().count() as u32;
+			ensure!(before == after, "a collection state did not survive the migration");
+			Ok(())
+		}
+	}
+}
+
+pub mod v2 {
+	use super::*;
+
+	pub struct MigrateToWaitingSince<T>(PhantomData<T>);
+
+	impl<T: Config> UncheckedOnRuntimeUpgrade for MigrateToWaitingSince<T> {
+		fn on_runtime_upgrade() -> Weight {
+			let mut translated = 0u64;
+			RingCollectionStates::<T>::translate_values(
+				|old: v1::RingCollectionState<
+					T::MaxMissingRootsPerCollection,
+					T::MaxDeletedRingsPerCollection,
+				>| {
+					translated.saturating_inc();
+					Some(RingCollectionState {
+						ring_count: old.ring_count,
+						next_ring_index: old.next_ring_index,
+						next_scan_index: old.next_scan_index,
+						missing_indices: old.missing_indices,
+						deleted_indices: old.deleted_indices,
+						last_batch_received_time: old.last_batch_received_time,
+						// A collection that waits for its batches to stop has waited since its
+						// last batch at the latest.
+						waiting_since: old.last_batch_received_time,
+					})
+				},
+			);
+			log::info!(target: LOG_TARGET, "translated {translated} collection states");
+
+			// Every collection state and the end of the prefix iteration.
+			T::DbWeight::get().reads_writes(translated.saturating_add(1), translated)
 		}
 
 		#[cfg(feature = "try-runtime")]

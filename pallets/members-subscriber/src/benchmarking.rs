@@ -139,6 +139,7 @@ fn seed_gap_scan_worst_case<T: Config + BenchmarkHelper<T>>(n: u32) -> RingIndex
 				.try_into()
 				.expect("one below the bound"),
 			last_batch_received_time: 0,
+			waiting_since: 0,
 		},
 	);
 	fill_in_ring_root_range::<T>(BENCH_IDENTIFIER, stored_from..scan_from);

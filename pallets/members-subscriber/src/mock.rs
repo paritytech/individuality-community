@@ -75,6 +75,7 @@ parameter_types! {
 	pub const MaxDeletedRingsPerCollection: u32 = 100;
 	pub const MaxGapScanPerCall: u32 = 32;
 	pub const GapScanCooldownSeconds: u64 = 60;
+	pub const MaxBatchWaitSeconds: u64 = 300;
 	pub const PurgePageSize: u32 = 100;
 	pub const MaxCollections: u32 = 10;
 	pub const ReplayCooldownSeconds: u64 = 60;
@@ -206,6 +207,7 @@ impl crate::Config for Test {
 	type MaxDeletedRingsPerCollection = MaxDeletedRingsPerCollection;
 	type MaxGapScanPerCall = MaxGapScanPerCall;
 	type GapScanCooldownSeconds = GapScanCooldownSeconds;
+	type MaxBatchWaitSeconds = MaxBatchWaitSeconds;
 	type PurgePageSize = PurgePageSize;
 	type MaxUpdatesPerBatch = MaxUpdatesPerBatch;
 	type EnsureNotifierOrigin = MockEnsureNotifierOrigin;
