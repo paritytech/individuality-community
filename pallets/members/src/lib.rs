@@ -2067,22 +2067,26 @@ pub mod pallet {
 				RingKeys::<T>::insert((*identifier, ring_index, 0u32), new_keys);
 			}
 
-			Root::<T>::mutate(identifier, ring_index, |maybe_root| {
-				if let Some(root) = maybe_root {
-					// Store the old root for the retention period.
-					OldRoots::<T>::insert(
-						(*identifier, ring_index, BigEndianU32(root.revision)),
-						OldRoot { root: root.root.clone(), archived_at: T::Clock::now().as_secs() },
-					);
+			if let Some(mut root) = Root::<T>::get(identifier, ring_index) {
+				// Store the old root for the retention period.
+				OldRoots::<T>::insert(
+					(*identifier, ring_index, BigEndianU32(root.revision)),
+					OldRoot { root: root.root, archived_at: T::Clock::now().as_secs() },
+				);
 
-					// The revision will be incremented on the next call of `build_ring` when at
-					// least `OnboardingSize` members are built into the root.
-					let empty_intermediate = T::Crypto::start_members(capacity);
-					root.intermediate = empty_intermediate.clone();
-					root.root = T::Crypto::finish_members(empty_intermediate);
-					root.revision = root.revision.saturating_add(1);
-				}
-			});
+				// Replace the root with an empty root at the next revision.
+				let empty_intermediate = T::Crypto::start_members(capacity);
+				root.root = T::Crypto::finish_members(empty_intermediate.clone());
+				root.intermediate = empty_intermediate;
+				root.revision = root.revision.saturating_add(1);
+				Root::<T>::insert(identifier, ring_index, &root);
+
+				T::OnRingRootChange::on_ring_root_change(
+					*identifier,
+					ring_index,
+					RingRootOp::Built { revision: root.revision, root: &root.root },
+				);
+			}
 
 			if retained_keys_count > 0 {
 				StaleRings::<T>::insert(identifier, ring_index, ());
