@@ -1,29 +1,33 @@
 #!/usr/bin/env bash
 # Print the spec version of the newest readable release, or nothing.
 #
-# Usage: latest_release_spec_version.sh [--exclude-pre-releases]
+# Usage: latest_release_spec_version.sh [--exclude-nightlies | --only-nightlies]
 #
 # Walks the non-draft releases whose tag starts with `nightly-` or `v`,
 # newest first. A release is readable when its attached srtool digests
 # (`*_srtool_output.json`) agree on one spec version, or when its
 # description carries a `Spec version: <n>` line. The first readable
 # release wins. Releases from before this scheme carry neither and are
-# skipped. `--exclude-pre-releases` skips the nightlies, which are
-# published as pre-releases.
+# skipped. `--exclude-nightlies` skips the nightlies, which are
+# published as pre-releases. `--only-nightlies` only includes the
+# nightlies.
 #
 # Requires GH_TOKEN and GITHUB_REPOSITORY in the environment.
 
 set -euo pipefail
 
+usage="usage: latest_release_spec_version.sh [--exclude-nightlies | --only-nightlies]"
 list_args=(--exclude-drafts)
+tag_filter='startswith("nightly-") or startswith("v")'
 case "${1-}" in
 	'') ;;
-	--exclude-pre-releases) list_args+=(--exclude-pre-releases) ;;
-	*) echo "usage: latest_release_spec_version.sh [--exclude-pre-releases]" >&2; exit 2 ;;
+	--exclude-nightlies) list_args+=(--exclude-pre-releases) ;;
+	--only-nightlies) tag_filter='startswith("nightly-")' ;;
+	*) echo "$usage" >&2; exit 2 ;;
 esac
 
 tags=$(gh release list --repo "$GITHUB_REPOSITORY" "${list_args[@]}" --limit 100 \
-	--json tagName --jq '.[].tagName | select(startswith("nightly-") or startswith("v"))')
+	--json tagName --jq ".[].tagName | select($tag_filter)")
 
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT

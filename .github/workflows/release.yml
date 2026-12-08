@@ -199,12 +199,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          # PREV_SPEC includes the nightlies, because the new spec version
-          # must be above every released one. PREV_RELEASE_SPEC skips them,
-          # so the table shows the previous release, the same baseline as
-          # the pull request list.
+          # PREV_SPEC includes every release, because the new spec version
+          # must be above every released one. PREV_RELEASE_SPEC skips the
+          # nightlies, so the table shows the previous release, the same
+          # baseline as the pull request list.
           PREV_SPEC=$(.github/scripts/latest_release_spec_version.sh)
-          PREV_RELEASE_SPEC=$(.github/scripts/latest_release_spec_version.sh --exclude-pre-releases)
+          PREV_RELEASE_SPEC=$(.github/scripts/latest_release_spec_version.sh --exclude-nightlies)
 
           BUILT=$(find artifacts -name '*_srtool_output.json' -exec \
             jq -r '.runtimes.compressed.subwasm.core_version.specVersion' {} + | sort -u)
