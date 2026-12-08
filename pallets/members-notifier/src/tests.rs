@@ -28,7 +28,13 @@ use crate::{
 };
 use alloc::vec::Vec;
 use cumulus_primitives_core::ParaId;
-use frame_support::{assert_noop, assert_ok, dispatch::GetDispatchInfo, traits::Hooks, BoundedVec};
+use frame_support::{
+	assert_noop, assert_ok,
+	dispatch::{DispatchErrorWithPostInfo, GetDispatchInfo},
+	traits::Hooks,
+	weights::Weight,
+	BoundedVec,
+};
 use indiv_support::traits::{Identifier, RingExponent};
 use sp_runtime::bounded_vec;
 
@@ -1802,6 +1808,151 @@ mod request_replay {
 				Some(ParaId::from(1000)),
 			));
 			assert!(!LastReplayTime::<Test>::contains_key(ParaId::from(1000), PEOPLE_IDENTIFIER));
+		});
+	}
+
+	#[test]
+	fn subscriber_request_neither_checks_nor_starts_cooldown() {
+		new_test_ext().execute_with(|| {
+			set_mock_ring_roots_count(10);
+			TestSubscriber::new(1000).subscribe_to(&[PEOPLE_IDENTIFIER]);
+
+			// A third party starts the cooldown at time 1000.
+			assert_ok!(MembersNotifier::request_replay(
+				RuntimeOrigin::signed(1),
+				ParaId::from(1000),
+				PEOPLE_IDENTIFIER,
+				bounded_indices(&[0])
+			));
+			set_mock_clock_time(1000 + 30);
+
+			assert_ok!(MembersNotifier::request_replay(
+				subscriber_origin(),
+				ParaId::from(1000),
+				PEOPLE_IDENTIFIER,
+				bounded_indices(&[0, 1])
+			));
+			Events::replay_requested().assert_count(2);
+
+			// The subscriber's request does not restart the cooldown.
+			assert_eq!(
+				LastReplayTime::<Test>::get(ParaId::from(1000), PEOPLE_IDENTIFIER),
+				Some(1000)
+			);
+		});
+	}
+
+	#[test]
+	fn subscriber_request_for_another_parachain_follows_cooldown() {
+		new_test_ext().execute_with(|| {
+			set_mock_ring_roots_count(10);
+			TestSubscriber::new(1000).subscribe_to(&[PEOPLE_IDENTIFIER]);
+			TestSubscriber::new(2000).subscribe_to(&[PEOPLE_IDENTIFIER]);
+
+			assert_ok!(MembersNotifier::request_replay(
+				subscriber_origin(),
+				ParaId::from(2000),
+				PEOPLE_IDENTIFIER,
+				bounded_indices(&[0])
+			));
+
+			assert_noop!(
+				MembersNotifier::request_replay(
+					subscriber_origin(),
+					ParaId::from(2000),
+					PEOPLE_IDENTIFIER,
+					bounded_indices(&[0])
+				),
+				Error::<Test>::ReplayCooldownActive
+			);
+		});
+	}
+
+	#[test]
+	fn subscriber_request_for_itself_does_not_carry_the_remote_surcharge() {
+		new_test_ext().execute_with(|| {
+			set_mock_ring_roots_count(10);
+			TestSubscriber::new(1000).subscribe_to(&[PEOPLE_IDENTIFIER]);
+			let local_weight = <Test as crate::Config>::WeightInfo::request_replay(2);
+			let declared_weight = crate::Call::<Test>::request_replay {
+				subscriber_parachain_id: ParaId::from(1000),
+				identifier: PEOPLE_IDENTIFIER,
+				ring_root_indices: bounded_indices(&[0, 1]),
+			}
+			.get_dispatch_info()
+			.call_weight;
+			assert!(local_weight.all_lt(declared_weight));
+
+			assert_ok!(
+				MembersNotifier::request_replay(
+					subscriber_origin(),
+					ParaId::from(1000),
+					PEOPLE_IDENTIFIER,
+					bounded_indices(&[0, 1])
+				),
+				Some(local_weight).into()
+			);
+
+			// A failed request carries the same weight.
+			assert_noop!(
+				MembersNotifier::request_replay(
+					subscriber_origin(),
+					ParaId::from(1000),
+					PEOPLE_IDENTIFIER,
+					bounded_indices(&[0, 10])
+				),
+				DispatchErrorWithPostInfo {
+					post_info: Some(local_weight).into(),
+					error: Error::<Test>::InvalidRingIndex.into(),
+				}
+			);
+		});
+	}
+
+	#[test]
+	fn other_requests_carry_the_remote_surcharge() {
+		new_test_ext().execute_with(|| {
+			set_mock_ring_roots_count(10);
+			TestSubscriber::new(1000).subscribe_to(&[PEOPLE_IDENTIFIER]);
+			TestSubscriber::new(2000).subscribe_to(&[PEOPLE_IDENTIFIER]);
+
+			// No actual weight: the request is charged its declared weight.
+			assert_ok!(
+				MembersNotifier::request_replay(
+					RuntimeOrigin::signed(1),
+					ParaId::from(1000),
+					PEOPLE_IDENTIFIER,
+					bounded_indices(&[0])
+				),
+				None::<Weight>.into()
+			);
+			assert_ok!(
+				MembersNotifier::request_replay(
+					subscriber_origin(),
+					ParaId::from(2000),
+					PEOPLE_IDENTIFIER,
+					bounded_indices(&[0])
+				),
+				None::<Weight>.into()
+			);
+		});
+	}
+
+	#[test]
+	fn fails_if_origin_is_neither_signed_nor_subscriber() {
+		new_test_ext().execute_with(|| {
+			set_mock_ring_roots_count(10);
+			TestSubscriber::new(1000).subscribe_to(&[PEOPLE_IDENTIFIER]);
+
+			assert_noop!(
+				MembersNotifier::request_replay(
+					RuntimeOrigin::none(),
+					ParaId::from(1000),
+					PEOPLE_IDENTIFIER,
+					bounded_indices(&[0])
+				),
+				sp_runtime::DispatchError::BadOrigin
+			);
 		});
 	}
 }
