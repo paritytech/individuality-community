@@ -25,7 +25,7 @@ jobs:
         run: sudo apt update && sudo apt install --assume-yes cmake protobuf-compiler build-essential
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Load common env file
         run: cat .github/env >> $GITHUB_ENV
@@ -42,18 +42,18 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:$PATH"
 
-          curl -sL --fail -o "$HOME/.local/bin/solc" \
+          curl -sSL --fail --retry 5 --retry-delay 10 --retry-max-time 120 --retry-all-errors -o "$HOME/.local/bin/solc" \
             "https://github.com/ethereum/solidity/releases/download/v$SOLC_VERSION/solc-static-linux"
           chmod +x "$HOME/.local/bin/solc"
           solc --version
 
-          curl -L --fail -o "$HOME/.local/bin/resolc" \
+          curl -sSL --fail --retry 5 --retry-delay 10 --retry-max-time 120 --retry-all-errors -o "$HOME/.local/bin/resolc" \
             "https://github.com/paritytech/revive/releases/download/v$RESOLC_VERSION/resolc-x86_64-unknown-linux-musl"
           chmod +x "$HOME/.local/bin/resolc"
           resolc --version
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1.16.0
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           cache: false
 
