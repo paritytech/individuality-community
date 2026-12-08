@@ -18,22 +18,11 @@
 
 use super::*;
 use crate::people::NEXT_ASSET_HUB_MEMBERS_SUBSCRIBER_INDEX;
-use cumulus_primitives_core::ParaId;
 use frame_support::{assert_noop, assert_ok, traits::Get};
 use indiv_pallet_members_notifier::{
 	PendingInit, SubscriberInfo, Subscribers, SubscriptionWhitelist,
 };
 use indiv_support::traits::{RingExponent, PEOPLE_IDENTIFIER, PEOPLE_LITE_IDENTIFIER};
-use paseo_runtime_constants::system_parachain::NEXT_ASSET_HUB_ID;
-
-fn asset_hub() -> ParaId {
-	ParaId::from(NEXT_ASSET_HUB_ID)
-}
-
-/// The call is feeless and authorized, so it carries no signature.
-fn authorized_origin() -> RuntimeOrigin {
-	RuntimeOrigin::from(frame_system::RawOrigin::Authorized)
-}
 
 /// Collections asset hub is whitelisted for, with the exponents it mirrors them at.
 fn expected_collections() -> Vec<(indiv_support::traits::Identifier, RingExponent)> {
