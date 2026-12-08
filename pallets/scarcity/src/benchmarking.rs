@@ -122,6 +122,7 @@ mod benchmarks {
 
 	#[benchmark]
 	fn mint(m: Linear<0, { T::MaxInstanceMetadata::get() }>) -> Result<(), BenchmarkError> {
+		T::BenchmarkHelper::set_unix_time(1);
 		let caller: T::AccountId = whitelisted_caller();
 		let destination: T::AccountId = account("destination", 0, 0);
 		NftsByOwner::<T>::remove(&destination);
@@ -146,6 +147,7 @@ mod benchmarks {
 
 	#[benchmark]
 	fn transfer() -> Result<(), BenchmarkError> {
+		T::BenchmarkHelper::set_unix_time(1);
 		let owner: T::AccountId = whitelisted_caller();
 		let destination: T::AccountId = account("destination", 0, 0);
 		NftsByOwner::<T>::remove(&destination);
@@ -165,6 +167,7 @@ mod benchmarks {
 
 	#[benchmark]
 	fn burn(m: Linear<0, { T::MaxInstanceMetadata::get() }>) -> Result<(), BenchmarkError> {
+		T::BenchmarkHelper::set_unix_time(1);
 		let owner: T::AccountId = whitelisted_caller();
 		let (collection, item) = create_definition::<T>(&owner)?;
 		let metadata = (0..m)
@@ -245,6 +248,7 @@ mod benchmarks {
 
 	#[benchmark]
 	fn set_instance_metadata() -> Result<(), BenchmarkError> {
+		T::BenchmarkHelper::set_unix_time(1);
 		let caller: T::AccountId = whitelisted_caller();
 		let destination: T::AccountId = account("destination", 0, 0);
 		let (collection, item) = create_definition::<T>(&caller)?;
@@ -266,6 +270,7 @@ mod benchmarks {
 
 	#[benchmark]
 	fn force_burn(m: Linear<0, { T::MaxInstanceMetadata::get() }>) -> Result<(), BenchmarkError> {
+		T::BenchmarkHelper::set_unix_time(1);
 		let caller: T::AccountId = whitelisted_caller();
 		let destination: T::AccountId = account("destination", 0, 0);
 		let (collection, item) = create_definition::<T>(&caller)?;
@@ -291,6 +296,7 @@ mod benchmarks {
 
 	#[benchmark]
 	fn force_transfer() -> Result<(), BenchmarkError> {
+		T::BenchmarkHelper::set_unix_time(1);
 		let caller: T::AccountId = whitelisted_caller();
 		let from: T::AccountId = account("from", 0, 0);
 		let to: T::AccountId = account("to", 0, 0);
@@ -315,6 +321,7 @@ mod benchmarks {
 	/// adds only the signed-origin check.
 	#[benchmark]
 	fn transfer_by_holder() -> Result<(), BenchmarkError> {
+		T::BenchmarkHelper::set_unix_time(1);
 		let owner: T::AccountId = account("owner", 0, 0);
 		let from: T::AccountId = whitelisted_caller();
 		let to: T::AccountId = account("to", 0, 0);
@@ -385,6 +392,7 @@ mod benchmarks {
 
 	#[benchmark]
 	fn as_scarcity_pipeline() -> Result<(), BenchmarkError> {
+		T::BenchmarkHelper::set_unix_time(1);
 		let owner: T::AccountId = whitelisted_caller();
 		let destination: T::AccountId = account("destination", 0, 0);
 		NftsByOwner::<T>::remove(&destination);
@@ -436,6 +444,7 @@ mod benchmarks {
 	/// The step that rewrites a valid entry: it reads the entry and its purse and writes the entry.
 	#[benchmark]
 	fn migrate_location() -> Result<(), BenchmarkError> {
+		T::BenchmarkHelper::set_unix_time(1);
 		let owner: T::AccountId = whitelisted_caller();
 		let holder: T::AccountId = account("holder", 0, 0);
 		let (collection, item) = create_definition::<T>(&owner)?;
