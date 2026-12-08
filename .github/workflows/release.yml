@@ -3,8 +3,7 @@ name: Release
 # Manual release of the two paseo runtimes. See RELEASE.md for the process.
 # The given spec version is stamped into the build, the release is tagged
 # v<release-version> and, as the final step, the new spec version is committed
-# back to main (directly, or through a pull request when the branch ruleset
-# rejects the push).
+# back to main through a pull request.
 on:
   workflow_dispatch:
     inputs:
@@ -22,7 +21,7 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write # for the bump-main fallback pull request
+  pull-requests: write # for the bump-main pull request
 
 concurrency:
   group: release
@@ -200,7 +199,12 @@ jobs:
         run: |
           set -euo pipefail
 
+          # PREV_SPEC includes the nightlies, because the new spec version
+          # must be above every released one. PREV_RELEASE_SPEC skips them,
+          # so the table shows the previous release, the same baseline as
+          # the pull request list.
           PREV_SPEC=$(.github/scripts/latest_release_spec_version.sh)
+          PREV_RELEASE_SPEC=$(.github/scripts/latest_release_spec_version.sh --exclude-pre-releases)
 
           BUILT=$(find artifacts -name '*_srtool_output.json' -exec \
             jq -r '.runtimes.compressed.subwasm.core_version.specVersion' {} + | sort -u)
@@ -222,7 +226,7 @@ jobs:
             printf '|---|---|---|\n'
             for JSON in $(find artifacts -name '*_srtool_output.json' | sort); do
               NAME=$(basename "$JSON" _srtool_output.json)
-              printf '| %s | %s | %s |\n' "$NAME" "${PREV_SPEC:-n/a}" \
+              printf '| %s | %s | %s |\n' "$NAME" "${PREV_RELEASE_SPEC:-n/a}" \
                 "$(jq -r '.runtimes.compressed.subwasm.core_version.specVersion' "$JSON")"
             done
           } >> RELEASE_NOTES.md
@@ -233,7 +237,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # The newest final release is the baseline; nightlies are skipped.
+          # The newest release is the baseline; nightlies are skipped.
           # The first release lists every pull request since the initial
           # commit.
           PREV_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
@@ -277,7 +281,7 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Commit released spec version to main
+      - name: Open a pull request with the released spec version
         env:
           GH_TOKEN: ${{ github.token }}
           SPEC_VERSION: ${{ inputs.spec-version }}
@@ -308,19 +312,12 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "Bump spec_version to $UNDERSCORED after release v$RELEASE_VERSION"
 
-          if git push origin HEAD:main; then
-            echo "pushed the spec_version bump to main"
-            exit 0
-          fi
-
-          # The main ruleset requires pull requests; fall back to one. A PR
-          # opened with the workflow token does not trigger CI, so a
-          # maintainer must close and reopen it (or push to it) before the
-          # required checks can pass.
-          echo "::warning::direct push to main was rejected by the branch ruleset; opening a pull request instead"
+          # The main ruleset requires pull requests. A PR opened with the
+          # workflow token does not run CI, so a maintainer must re-run its
+          # workflows.
           BRANCH="bump-spec-version-v$RELEASE_VERSION"
           git push origin "HEAD:refs/heads/$BRANCH"
           gh pr create --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
             --title "Bump spec_version to $UNDERSCORED after release v$RELEASE_VERSION" \
-            --label "D2-no audit" \
-            --body "$(printf '## Changes\n\n- Bump `spec_version` to `%s` in both runtimes, matching release v%s.\n\nOpened automatically by the release workflow; close and reopen to trigger CI.' "$UNDERSCORED" "$RELEASE_VERSION")"
+            --label "C0-non-breaking" --label "D2-no audit" \
+            --body "$(printf '## Changes\n\n- Bump `spec_version` to `%s` in both runtimes, matching release v%s.\n\nOpened automatically by the release workflow, so CI runs only after a maintainer re-runs its workflows.' "$UNDERSCORED" "$RELEASE_VERSION")"
