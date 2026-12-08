@@ -268,32 +268,12 @@ pub type UncheckedExtrinsic = generic::UncheckedExtrinsic<
 
 /// Migrations to apply on runtime upgrade.
 pub type Migrations = (
-	pallet_collator_selection::migration::v2::MigrationToV2<Runtime>,
-	cumulus_pallet_xcmp_queue::migration::v6::MigrateV5ToV6<Runtime>,
-	cumulus_pallet_xcmp_queue::migration::v7::MigrateV6ToV7<Runtime>,
-	// Single use! - remove once the upgrade carrying it is live.
-	indiv_pallet_nft_credits::migration::MigrateV0ToV1<Runtime>,
-	// Single use! - remove once the upgrade carrying it is live.
-	indiv_pallet_score::migration::MigrateV0ToV1<Runtime>,
 	// Single use! - remove once the upgrade carrying it is live.
 	indiv_pallet_score::migration::MigrateV1ToV2<Runtime>,
 	// Single use! - remove once the upgrade carrying it is live.
-	indiv_pallet_airdrop::migration::MigrateV0ToV1<Runtime>,
-	// Single use! - remove once the upgrade carrying it is live.
-	indiv_pallet_game::migration::MigrateV0ToV1<Runtime>,
-	// Single use! - remove once the upgrade carrying it is live.
 	indiv_pallet_game::migration::MigrateV1ToV2<Runtime, people::PlayerStatementLimitBeforeV2>,
-	// Single use! - remove once the upgrade carrying it is live.
-	// polkadot-sdk#12876: `LastProcessedHrmpMessage` gains the HRMP sender.
-	cumulus_pallet_parachain_system::migration::MigrateV3ToV4<Runtime>,
 	// permanent
 	pallet_xcm::migration::MigrateToLatestXcmVersion<Runtime>,
-	// permanent, a no-op once the chunk page hashes are set (via genesis on this runtime)
-	migrations::ChunkPageHashesInitialization<Runtime, indiv_support::crypto::BandersnatchSuite>,
-	// permanent, a no-op once the people collection exists
-	indiv_pallet_people::migration::CreatePeopleCollection<Runtime>,
-	// permanent, a no-op once the lite people collection exists
-	indiv_pallet_people_lite::migration::CreateLitePeopleCollection<Runtime>,
 );
 
 /// Executive: handles dispatch to the various modules.
@@ -811,11 +791,6 @@ impl pallet_migrations::Config for Runtime {
 	#[cfg(not(feature = "runtime-benchmarks"))]
 	type Migrations = (
 		ForeignAssetsReservesMigration<Runtime, (), migrations::PeoplePaseoAssetsReservesProvider>,
-		// Single use! - remove once the upgrade carrying it is live.
-		indiv_pallet_people_lite::migration::v1::LazyMigrationV0ToV1<Runtime>,
-		indiv_pallet_people::migration::MigrateV0ToV1<Runtime>,
-		// Single use! - remove once the upgrade carrying it is live.
-		indiv_pallet_resources::migration::v1::RecordGrantedAllowances<Runtime>,
 		// Single use! - remove once the upgrade carrying it is live.
 		indiv_pallet_honour::migration::v1::MigratePointsToActive<Runtime>,
 		// Single use! - remove once the upgrade carrying it is live.

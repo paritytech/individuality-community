@@ -17,7 +17,6 @@
 import { describe, expect, test } from "vitest";
 
 import { hexToBigInt } from "@polkadot/util";
-import { xxhashAsHex } from "@polkadot/util-crypto";
 
 import { type Block, getAuraSlotDuration } from "@acala-network/chopsticks-core";
 import { setupContext } from "@acala-network/chopsticks-testing";
@@ -35,17 +34,6 @@ const repoRoot = resolve(import.meta.dirname, "../../..");
 const e2eRoot = resolve(import.meta.dirname, "../..");
 const SPEC_NAME = "next-people-paseo";
 const DEFAULT_ENDPOINT = "wss://paseo-people-next-system-rpc.polkadot.io";
-
-/** r2e9 (3 pages) + r2e10 (5 pages) at the runtime's `ChunkPageSize`. */
-const EXPECTED_CHUNK_PAGE_HASHES = 8;
-
-/**
- * `twox128(pallet) ++ twox128(item)` — the full key of a plain storage value and the key prefix
- * of a map. `pallet` is the name as declared in `construct_runtime!`.
- */
-function storagePrefix(pallet: string, item: string) {
-  return `${xxhashAsHex(pallet, 128)}${xxhashAsHex(item, 128).slice(2)}` as `0x${string}`;
-}
 
 /**
  * Seeds the chopsticks Aura slot duration cache with the value from the runtime in `block`.
@@ -159,28 +147,6 @@ describeRuntimeUpgrade("Paseo next-people-paseo -> local next-people-paseo runti
         expect(newVersion.specName).toBe(SPEC_NAME);
         expect(newVersion.specVersion).toBeGreaterThan(oldVersion.specVersion);
         expect(upgradedBlock.number).toBeGreaterThan(block.number);
-
-        // The bootstrap migrations run in the upgrade block. They log errors rather than
-        // panicking, so without these assertions a failed migration is invisible here.
-        const [peopleCollection, liteCollection] = await upgradedBlock.getMany([
-          storagePrefix("People", "PeopleCollectionCreated"),
-          storagePrefix("PeopleLite", "LitePeopleCollectionCreated"),
-        ]);
-        // `bool` encodes as a single byte; ValueQuery means absent == false.
-        expect(peopleCollection).toBe("0x01");
-        expect(liteCollection).toBe("0x01");
-
-        // Chunk page hashes for the configured ring exponents (r2e9: 3 pages, r2e10: 5).
-        // `getKeysPaged` returns a single page, so ask for one more than expected: a short
-        // page would truncate the count, a longer one would hide extra entries.
-        const chunkPageHashKeys = await upgradedBlock.getKeysPaged({
-          prefix: storagePrefix("ChunksManager", "ChunkPageHashes"),
-          // `pageSize` truncates entries to its set value.
-          // To detect misconfigurations we make room for 9 hashes
-          pageSize: EXPECTED_CHUNK_PAGE_HASHES + 1,
-          startKey: "0x",
-        });
-        expect(chunkPageHashKeys.length).toBe(EXPECTED_CHUNK_PAGE_HASHES);
       } finally {
         await ctx.teardown();
       }
