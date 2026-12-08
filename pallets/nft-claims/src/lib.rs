@@ -263,9 +263,6 @@ pub trait BenchmarkHelper<AccountId> {
 	fn prepare_contract(owner: &AccountId) -> H160;
 
 	/// Moves [`Config::UnixTime`] to `secs` since the UNIX epoch.
-	///
-	/// A sweep's validity depends on the clock, so a benchmark of it sets the clock. Only the
-	/// runtime knows which pallet holds it.
 	fn set_unix_time(secs: u64);
 
 	/// Opens a channel to the game chain that carries `max_message_size` bytes per message.
