@@ -46,8 +46,8 @@ gh workflow run release.yml -f spec-version=3001000 -f release-version=0.3.1
    attached. The notes carry the runtime info, the Polkadot SDK version the release is compatible
    with, the previous and current spec versions and the list of pull requests since the previous
    release with their audit (`D<n>-`) and compatibility (`C<n>-`) labels.
-4. Commits the released spec version back to `main`. The branch ruleset rejects a direct push, so
-   this opens a pull request instead; close and reopen it to trigger CI, then merge it. Granting the
-   repository's GitHub Actions a bypass on the `main` ruleset makes this step fully automatic.
+4. Commits the released spec version back to `main` through a pull request. A pull request opened
+   with the workflow token does not run CI, so a maintainer must re-run its workflows, then merge
+   it.
 
 There are no release candidates; nightlies fill that role.
