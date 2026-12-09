@@ -18,9 +18,9 @@
 
 use super::{pallet::*, *};
 use crate::{
-	migration::v2::{self, v1 as v1_storage, RecordConsumerAllowances},
+	migration::v2::{v1 as v1_storage, RecordConsumerAllowances},
 	mock::*,
-	types::{Credibility, NotificationReference},
+	types::{Credibility, NotificationReference, PersonalUsernameChoice},
 	Error,
 };
 use codec::Encode;
@@ -46,21 +46,48 @@ use sp_statement_store::{get_allowance, increase_allowance_by, StatementAllowanc
 
 // --- Test Helpers ---
 
-/// Register a lite person with the given index. Uses a default communication identifier
-/// (`comm_id(b"key1")`). Returns the account ID.
-fn register_lite(idx: u64) -> AccountId32 {
-	assert_ok!(Resources::register_lite_person(lite_person_origin(idx), comm_id(b"key1")));
+/// Register a lite person with the given index, username, and optional reservation.
+/// Uses a default communication identifier (`comm_id(b"key1")`). Returns the account ID.
+fn register_lite(idx: u64, lite_uname: &[u8], reservation: Option<&[u8]>) -> AccountId32 {
+	let reserved = reservation.map(username::<Test>);
+	assert_ok!(Resources::register_lite_person(
+		lite_person_origin(idx),
+		comm_id(b"key1"),
+		username::<Test>(lite_uname),
+		reserved
+	));
 	id_to_account(idx)
 }
 
 /// Register a full person: first registers a lite identity, then links it to a person
-/// alias. The caller should set the clock beforehand. Returns the lite account ID.
-fn register_full_person(lite_idx: u64, person_id: u64) -> AccountId32 {
-	let lite_account = register_lite(lite_idx);
+/// alias with a standalone username. The caller should set the clock beforehand.
+/// Returns the lite account ID.
+fn register_full_person(
+	lite_idx: u64,
+	person_id: u64,
+	lite_uname: &[u8],
+	person_uname: &[u8],
+) -> AccountId32 {
+	let lite_account = register_lite(lite_idx, lite_uname, None);
 	let proof = mock_lite_proof(lite_account.clone());
 	let origin = person_origin_for(person_id, 0, 0);
-	assert_ok!(Resources::register_person(origin, lite_account.clone(), proof));
+	assert_ok!(Resources::register_person(
+		origin,
+		lite_account.clone(),
+		proof,
+		PersonalUsernameChoice::Standalone(username::<Test>(person_uname))
+	));
 	lite_account
+}
+
+/// Assert that the reservation queue for a username contains exactly the given
+/// account IDs (by index), in order.
+fn assert_queue_members(reserved_uname: &Username, expected_ids: &[u64]) {
+	let queue = UsernameReservationQueue::<Test>::get(reserved_uname).expect("Queue should exist");
+	assert_eq!(queue.len(), expected_ids.len(), "Queue length mismatch");
+	for (i, &id) in expected_ids.iter().enumerate() {
+		assert_eq!(queue[i].account, id_to_account(id), "Queue member mismatch at position {i}");
+	}
 }
 
 // --- Tests ---
@@ -71,13 +98,17 @@ fn register_lite_person_success() {
 		System::set_block_number(1);
 		let user_account = id_to_account(1);
 		let origin = lite_person_origin(1);
+		let uname = username::<Test>(b"testuser.12");
 		let comm = comm_id(b"key1");
 
-		assert_ok!(Resources::register_lite_person(origin.clone(), comm));
+		assert_ok!(Resources::register_lite_person(origin.clone(), comm, uname.clone(), None));
 
 		let consumer_info = Consumers::<Test>::get(&user_account).unwrap();
 		assert_eq!(consumer_info.identifier_key, comm);
+		assert_eq!(consumer_info.lite_username, uname.clone());
+		assert_eq!(consumer_info.full_username, None);
 		assert_eq!(consumer_info.credibility, Credibility::Lite);
+		assert_eq!(UsernameOwnerOf::<Test>::get(&uname), Some(user_account.clone()));
 		assert_eq!(System::sufficients(&user_account), 1); // Sufficiency increased
 
 		System::assert_has_event(
@@ -87,26 +118,68 @@ fn register_lite_person_success() {
 }
 
 #[test]
-fn register_person_success() {
+fn register_lite_person_with_reservation_success() {
+	new_test_ext().execute_with(|| {
+		let user_account = id_to_account(1);
+		let origin = lite_person_origin(1);
+		let uname = username::<Test>(b"testuser.12");
+		let reserved_uname = username::<Test>(b"reserved");
+		let comm = comm_id(b"key1");
+		set_time_sec(100);
+
+		assert_ok!(Resources::register_lite_person(
+			origin.clone(),
+			comm,
+			uname.clone(),
+			Some(reserved_uname.clone())
+		));
+
+		let consumer_info = Consumers::<Test>::get(&user_account).unwrap();
+		assert_eq!(consumer_info.lite_username, uname.clone());
+		assert_eq!(UsernameOwnerOf::<Test>::get(&uname), Some(user_account.clone()));
+
+		let queue = UsernameReservationQueue::<Test>::get(&reserved_uname)
+			.expect("Username reservation in queue should exist");
+		let front = queue.first().unwrap();
+		assert_eq!(front.account, user_account);
+		assert_eq!(front.joined_at, 100);
+		// ReservationOf should be set for the account
+		assert_eq!(ReservationOf::<Test>::get(&user_account), Some(reserved_uname));
+	});
+}
+
+#[test]
+fn register_person_success_standalone_username() {
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
 		let person_id = 10;
 		let person_alias = id_to_alias(person_id);
 		let origin = person_origin_for(person_id, 0, 0);
+		let lite_uname = username::<Test>(b"liteuser.12");
+		let person_uname = username::<Test>(b"personuser");
 
-		let lite_account = register_lite(1);
+		let lite_account = register_lite(1, b"liteuser.12", None);
 		set_time_sec(100);
 
 		let proof = mock_lite_proof(lite_account.clone());
 
-		assert_ok!(Resources::register_person(origin.clone(), lite_account.clone(), proof));
+		assert_ok!(Resources::register_person(
+			origin.clone(),
+			lite_account.clone(),
+			proof,
+			PersonalUsernameChoice::Standalone(person_uname.clone())
+		));
 
 		let consumer_info = Consumers::<Test>::get(&lite_account).unwrap();
 		assert_eq!(consumer_info.identifier_key, comm_id(b"key1"));
+		assert_eq!(consumer_info.lite_username, lite_uname);
+		assert_eq!(consumer_info.full_username, Some(person_uname.clone()));
 		assert_eq!(
 			consumer_info.credibility,
 			Credibility::Person { alias: person_alias, last_update: 100, demoted: false }
 		);
+		assert_eq!(UsernameOwnerOf::<Test>::get(&lite_uname), Some(lite_account.clone()));
+		assert_eq!(UsernameOwnerOf::<Test>::get(&person_uname), Some(lite_account.clone()));
 		assert_eq!(AccountOfAlias::<Test>::get(person_alias), Some(lite_account.clone()));
 		assert_eq!(System::sufficients(&lite_account), 1); // Should still be 1
 
@@ -117,13 +190,137 @@ fn register_person_success() {
 }
 
 #[test]
+fn register_person_standalone_auto_leaves_reservation_queue() {
+	new_test_ext().execute_with(|| {
+		let person_id = 10;
+		let person_alias = id_to_alias(person_id);
+		let origin = person_origin_for(person_id, 0, 0);
+		let reserved_uname = username::<Test>(b"reserved");
+		let person_uname = username::<Test>(b"personuser");
+		set_time_sec(100);
+
+		// Register a lite person with a reservation — they become the active holder.
+		let lite_account = register_lite(1, b"liteuser.12", Some(b"reserved"));
+		// Add a second person to the queue so we can verify promotion.
+		advance_time_sec(10);
+		let lite_user_two = register_lite(2, b"usertwo.12", Some(b"reserved"));
+
+		assert_queue_members(&reserved_uname, &[1, 2]);
+		assert_eq!(ReservationOf::<Test>::get(&lite_account), Some(reserved_uname.clone()));
+
+		// Register as a full person with a Standalone username — should auto-leave the queue.
+		advance_time_sec(10);
+		let proof = mock_lite_proof(lite_account.clone());
+		assert_ok!(Resources::register_person(
+			origin,
+			lite_account.clone(),
+			proof,
+			PersonalUsernameChoice::Standalone(person_uname.clone())
+		));
+
+		// The lite identity's reservation was cleaned up.
+		assert_eq!(ReservationOf::<Test>::get(&lite_account), None);
+		// User 2 was promoted to active holder, keeping their original joined_at.
+		assert_queue_members(&reserved_uname, &[2]);
+		let queue = UsernameReservationQueue::<Test>::get(&reserved_uname).unwrap();
+		assert_eq!(queue[0].account, lite_user_two);
+		assert_eq!(queue[0].joined_at, 110, "Promoted holder keeps original joined_at");
+
+		// The full person registration succeeded with the standalone username.
+		let consumer_info = Consumers::<Test>::get(&lite_account).unwrap();
+		assert_eq!(consumer_info.full_username, Some(person_uname.clone()));
+		assert_eq!(
+			consumer_info.credibility,
+			Credibility::Person { alias: person_alias, last_update: 120, demoted: false }
+		);
+		assert_eq!(UsernameOwnerOf::<Test>::get(&person_uname), Some(lite_account));
+	});
+}
+
+#[test]
+fn register_person_standalone_auto_leaves_queue_as_non_holder() {
+	new_test_ext().execute_with(|| {
+		let person_id = 10;
+		let origin = person_origin_for(person_id, 0, 0);
+		let reserved_uname = username::<Test>(b"reserved");
+		let person_uname = username::<Test>(b"personuser");
+		set_time_sec(100);
+
+		// User 1 is the holder, user 2 (our lite identity) joins the queue behind them.
+		register_lite(1, b"userone.12", Some(b"reserved"));
+		advance_time_sec(10);
+		let lite_account = register_lite(2, b"liteuser.12", Some(b"reserved"));
+
+		assert_queue_members(&reserved_uname, &[1, 2]);
+
+		// Register as a full person with a Standalone username — auto-leaves queue.
+		advance_time_sec(10);
+		let proof = mock_lite_proof(lite_account.clone());
+		assert_ok!(Resources::register_person(
+			origin,
+			lite_account.clone(),
+			proof,
+			PersonalUsernameChoice::Standalone(person_uname.clone())
+		));
+
+		// User 2's reservation was cleaned up, holder (user 1) is unaffected.
+		assert_eq!(ReservationOf::<Test>::get(&lite_account), None);
+		assert_queue_members(&reserved_uname, &[1]);
+		let queue = UsernameReservationQueue::<Test>::get(&reserved_uname).unwrap();
+		assert_eq!(queue[0].joined_at, 100, "Holder's joined_at must not change");
+	});
+}
+
+#[test]
+fn register_person_success_with_reservation() {
+	new_test_ext().execute_with(|| {
+		let person_id = 10;
+		let person_alias = id_to_alias(person_id);
+		let origin = person_origin_for(person_id, 0, 0);
+		let reserved_uname = username::<Test>(b"reserved");
+		set_time_sec(50);
+
+		let lite_account = register_lite(1, b"liteuser.12", Some(b"reserved"));
+		assert!(UsernameReservationQueue::<Test>::get(&reserved_uname).is_some());
+		assert_eq!(ReservationOf::<Test>::get(&lite_account), Some(reserved_uname.clone()));
+		set_time_sec(100);
+
+		let proof = mock_lite_proof(lite_account.clone());
+
+		assert_ok!(Resources::register_person(
+			origin.clone(),
+			lite_account.clone(),
+			proof,
+			PersonalUsernameChoice::Reservation(reserved_uname.clone())
+		));
+
+		let consumer_info = Consumers::<Test>::get(&lite_account).unwrap();
+		assert_eq!(consumer_info.full_username, Some(reserved_uname.clone()));
+		assert_eq!(
+			consumer_info.credibility,
+			Credibility::Person { alias: person_alias, last_update: 100, demoted: false }
+		);
+		assert_eq!(UsernameOwnerOf::<Test>::get(&reserved_uname), Some(lite_account.clone()));
+		assert_eq!(AccountOfAlias::<Test>::get(person_alias), Some(lite_account.clone()));
+		assert!(UsernameReservationQueue::<Test>::get(&reserved_uname).is_none()); // Reservation consumed
+																			 // ReservationOf should be cleaned up after claiming
+		assert_eq!(ReservationOf::<Test>::get(&lite_account), None);
+	});
+}
+
+#[test]
 fn register_fails_if_already_registered() {
 	new_test_ext().execute_with(|| {
-		let user_account = register_lite(1);
+		let user_account = register_lite(1, b"testuser.12", None);
 
 		// Try registering lite again
 		assert_noop!(
-			Resources::register_lite_person(lite_person_origin(1), comm_id(b"key1")),
+			Resources::register_lite_person(
+				lite_person_origin(1),
+				comm_id(b"key1"),
+				username::<Test>(b"secondtestuser.12"),
+				None
+			),
 			Error::<Test>::AlreadyRegistered
 		);
 
@@ -131,6 +328,7 @@ fn register_fails_if_already_registered() {
 		let person_id = 10;
 		let person_alias = id_to_alias(person_id);
 		let person_origin = person_origin_for(person_id, 0, 0);
+		let person_uname = username::<Test>(b"personuser");
 		let proof = mock_lite_proof(user_account.clone());
 
 		// Need to upgrade credibility before this check
@@ -143,8 +341,143 @@ fn register_fails_if_already_registered() {
 		AccountOfAlias::<Test>::insert(person_alias, user_account.clone()); // Mock alias already used
 
 		assert_noop!(
-			Resources::register_person(person_origin.clone(), user_account.clone(), proof),
+			Resources::register_person(
+				person_origin.clone(),
+				user_account.clone(),
+				proof,
+				PersonalUsernameChoice::Standalone(person_uname.clone())
+			),
 			Error::<Test>::AlreadyRegistered // Because alias is already registered
+		);
+	});
+}
+
+#[test]
+fn register_fails_if_username_taken() {
+	new_test_ext().execute_with(|| {
+		let uname = username::<Test>(b"takenuser.12");
+
+		// User 1 registers with uname
+		register_lite(1, b"takenuser.12", None);
+
+		// User 2 tries to register lite with same uname
+		assert_noop!(
+			Resources::register_lite_person(
+				lite_person_origin(2),
+				comm_id(b"key1"),
+				uname.clone(),
+				None
+			),
+			Error::<Test>::UsernameTaken
+		);
+
+		// User 3 (full person) tries to register with same uname (standalone)
+		let person_id = 10;
+		let person_origin = person_origin_for(person_id, 0, 0);
+		let lite_account_for_person = register_lite(3, b"another.34", None);
+		let proof = mock_lite_proof(lite_account_for_person.clone());
+		assert_noop!(
+			Resources::register_person(
+				person_origin.clone(),
+				lite_account_for_person.clone(),
+				proof.clone(),
+				PersonalUsernameChoice::Standalone(uname.clone()), // Trying taken username
+			),
+			Error::<Test>::UsernameTaken
+		);
+
+		// User 3 tries to register using a reservation for the taken username
+		// (This scenario shouldn't happen if reservation checks work, but test anyway)
+		assert_noop!(
+			Resources::register_person(
+				person_origin.clone(),
+				lite_account_for_person.clone(),
+				proof.clone(),
+				PersonalUsernameChoice::Reservation(uname.clone()), // Trying taken username
+			),
+			Error::<Test>::NoReservation // It will fail here first as reservation doesn't exist
+		);
+	});
+}
+
+#[test]
+fn register_fails_if_username_invalid() {
+	new_test_ext().execute_with(|| {
+		// Lite person invalid names
+		let invalid_lite_unames = [
+			b"invalid".to_vec(),  // No digits
+			b"invalid.".to_vec(), // No digits
+			b"invalid.1".to_vec(), /* Not enough
+			                       * digits */
+			b"Invalid.12".to_vec(),  // Uppercase
+			b"in_valid.12".to_vec(), // Underscore
+			b"short.12".to_vec(),    // Too short base
+		];
+		for uname_bytes in invalid_lite_unames {
+			let uname = username::<Test>(&uname_bytes);
+			assert_noop!(
+				Resources::register_lite_person(
+					lite_person_origin(1),
+					comm_id(b"key1"),
+					uname.clone(),
+					None
+				),
+				Error::<Test>::InvalidUsername,
+			);
+		}
+
+		// Person invalid names
+		let person_id = 10;
+		let person_origin = person_origin_for(person_id, 0, 0);
+		let lite_account_for_person = register_lite(2, b"linking.12", None);
+		let proof = mock_lite_proof(lite_account_for_person.clone());
+
+		let invalid_person_unames = [
+			b"Invalid".to_vec(),  // Uppercase
+			b"in_valid".to_vec(), // Underscore
+			b"invalid.12".to_vec(), /* Dot separator (only allowed for
+			                       * lite) */
+			b"short".to_vec(), // Too short
+		];
+		for uname_bytes in invalid_person_unames {
+			let uname = username::<Test>(&uname_bytes);
+			assert_noop!(
+				Resources::register_person(
+					person_origin.clone(),
+					lite_account_for_person.clone(),
+					proof.clone(),
+					PersonalUsernameChoice::Standalone(uname.clone())
+				),
+				Error::<Test>::InvalidUsername
+			);
+		}
+
+		// Test invalid reserved username for lite person
+		let valid_uname = username::<Test>(b"gooduser.12");
+		let invalid_reserved = username::<Test>(b"Invalid");
+		assert_noop!(
+			Resources::register_lite_person(
+				lite_person_origin(1),
+				comm_id(b"key1"),
+				valid_uname.clone(),
+				Some(invalid_reserved)
+			),
+			Error::<Test>::InvalidUsername // validate_username runs even for reservation
+		);
+
+		// Test invalid reserved username for full person
+		register_lite(1, b"gooduser.12", Some(b"reserved"));
+		let invalid_reserved = username::<Test>(b"Invalid");
+		// reservation doesn't exist; it it did, the reserved username must have been validated when
+		// the reservation was made, as checked above
+		assert_noop!(
+			Resources::register_person(
+				person_origin.clone(),
+				lite_account_for_person.clone(),
+				proof.clone(),
+				PersonalUsernameChoice::Reservation(invalid_reserved)
+			),
+			Error::<Test>::NoReservation
 		);
 	});
 }
@@ -154,7 +487,8 @@ fn register_person_fails_invalid_proof() {
 	new_test_ext().execute_with(|| {
 		let person_id = 10;
 		let origin = person_origin_for(person_id, 0, 0);
-		let lite_account = register_lite(1);
+		let lite_account = register_lite(1, b"linking.12", None);
+		let person_uname = username::<Test>(b"personuser");
 
 		// Create proof using a different account's authority
 		let invalid_proof = mock_lite_proof(id_to_account(99)); // Proof for account 99
@@ -163,9 +497,57 @@ fn register_person_fails_invalid_proof() {
 			Resources::register_person(
 				origin.clone(),
 				lite_account.clone(),
-				invalid_proof // Incorrect proof
+				invalid_proof, // Incorrect proof
+				PersonalUsernameChoice::Standalone(person_uname.clone())
 			),
 			Error::<Test>::InvalidProofOfOwnership
+		);
+	});
+}
+
+#[test]
+fn register_fails_reserved_username_taken() {
+	new_test_ext().execute_with(|| {
+		let reserved_uname = username::<Test>(b"reserved");
+		set_time_sec(100);
+
+		// User 1 registers and reserves "reserved"
+		register_lite(1, b"userone.12", Some(b"reserved"));
+
+		// User 2 tries to reserve the same name - should join the queue
+		register_lite(2, b"usertwo.12", Some(b"reserved"));
+
+		// User 2 is now in the queue (behind user 1 who is at front)
+		assert_queue_members(&reserved_uname, &[1, 2]);
+		assert_eq!(ReservationOf::<Test>::get(id_to_account(2)), Some(reserved_uname.clone()));
+
+		// User 3 (full person) tries to use the reservation made by User 1
+		let person_id = 10;
+		let person_origin = person_origin_for(person_id, 0, 0);
+		let lite_account_for_person = register_lite(3, b"userthree.12", None);
+		let proof = mock_lite_proof(lite_account_for_person.clone());
+		assert_noop!(
+			Resources::register_person(
+				person_origin.clone(),
+				lite_account_for_person.clone(),
+				proof.clone(),
+				PersonalUsernameChoice::Reservation(reserved_uname.clone())
+			),
+			Error::<Test>::NotReservationHolder
+		);
+
+		// Test scenario where reserved name is already taken as a primary name
+		let uname4 = username::<Test>(b"userfour.12");
+		register_lite(4, b"userfour.12", None);
+		// User 5 tries to reserve it
+		assert_noop!(
+			Resources::register_lite_person(
+				lite_person_origin(5),
+				comm_id(b"key1"),
+				username::<Test>(b"userfive.12"),
+				Some(uname4)
+			),
+			Error::<Test>::UsernameReservationTaken
 		);
 	});
 }
@@ -176,13 +558,15 @@ fn register_person_fails_no_linked_lite_identity() {
 		let person_id = 10;
 		let origin = person_origin_for(person_id, 0, 0);
 		let non_existent_lite_account = id_to_account(99); // This account is not registered
+		let person_uname = username::<Test>(b"personuser");
 		let proof = mock_lite_proof(non_existent_lite_account.clone());
 
 		assert_noop!(
 			Resources::register_person(
 				origin.clone(),
 				non_existent_lite_account.clone(), // Non-existent account
-				proof
+				proof,
+				PersonalUsernameChoice::Standalone(person_uname.clone())
 			),
 			Error::<Test>::NoLinkedIdentity
 		);
@@ -198,14 +582,18 @@ fn register_person_fails_lite_identity_already_linked() {
 		let person2_id = 20;
 		let person2_origin = person_origin_for(person2_id, 1, 0); // Different ring/rev
 
-		let lite_account = register_lite(1);
+		let person1_uname = username::<Test>(b"firstpersonuser");
+		let person2_uname = username::<Test>(b"secondpersonuser");
+
+		let lite_account = register_lite(1, b"liteuser.12", None);
 
 		// Person 1 links the lite account
 		let proof1 = mock_lite_proof(lite_account.clone());
 		assert_ok!(Resources::register_person(
 			person1_origin.clone(),
 			lite_account.clone(),
-			proof1
+			proof1,
+			PersonalUsernameChoice::Standalone(person1_uname.clone())
 		));
 
 		// Person 2 tries to link the same lite account
@@ -214,7 +602,8 @@ fn register_person_fails_lite_identity_already_linked() {
 			Resources::register_person(
 				person2_origin.clone(),
 				lite_account.clone(), // Already linked lite account
-				proof2
+				proof2,
+				PersonalUsernameChoice::Standalone(person2_uname.clone())
 			),
 			Error::<Test>::AlreadyLinked
 		);
@@ -229,7 +618,7 @@ fn touch_authorization_success() {
 		let person_alias = id_to_alias(person_id);
 		let person_origin = person_origin_for(person_id, 0, 0);
 		set_time_sec(100);
-		let lite_account = register_full_person(1, person_id);
+		let lite_account = register_full_person(1, person_id, b"liteper.12", b"fullperson");
 		assert_eq!(
 			Consumers::<Test>::get(&lite_account).unwrap().credibility,
 			Credibility::Person { alias: person_alias, last_update: 100, demoted: false }
@@ -271,7 +660,7 @@ fn touch_authorization_fails_not_registered() {
 #[test]
 fn touch_authorization_fails_not_full_person() {
 	new_test_ext().execute_with(|| {
-		let lite_account = register_lite(1);
+		let lite_account = register_lite(1, b"liteper.12", None);
 
 		// Try touching with a Person origin (that isn't linked) - should fail NotRegistered
 		let person_id = 10;
@@ -301,7 +690,7 @@ fn touch_authorization_fails_too_early() {
 		let person_id = 10;
 		let person_origin = person_origin_for(person_id, 0, 0);
 		set_time_sec(100);
-		register_full_person(1, person_id);
+		register_full_person(1, person_id, b"liteper.12", b"fullperson");
 
 		// Advance time less than the minimum interval
 		let duration: u32 = <Test as Config>::MinPersonAuthUpdateInterval::get();
@@ -316,10 +705,110 @@ fn touch_authorization_fails_too_early() {
 }
 
 #[test]
+fn remove_username_reservation_success() {
+	new_test_ext().execute_with(|| {
+		System::set_block_number(1);
+		let reserved_uname = username::<Test>(b"reserved");
+		let reservation_time = 100;
+		set_time_sec(reservation_time);
+		let reservation_duration = 40;
+		UsernameReservationDuration::<Test>::put(reservation_duration);
+
+		register_lite(1, b"liteper.12", Some(b"reserved"));
+		assert!(UsernameReservationQueue::<Test>::contains_key(&reserved_uname));
+
+		// Advance time past expiry
+		advance_time_sec(reservation_duration + 1u64);
+
+		let account = id_to_account(1);
+		// Remove expired reservation (permissionless authorized call).
+		assert_ok!(Resources::remove_expired_username_reservation(
+			SystemOrigin::Authorized.into(),
+			reserved_uname.clone(),
+			account.clone(),
+		));
+
+		// Check reservation is gone
+		assert!(!UsernameReservationQueue::<Test>::contains_key(&reserved_uname));
+
+		System::assert_has_event(
+			Event::<Test>::ExpiredUsernameReservationRemoved { username: reserved_uname, account }
+				.into(),
+		);
+	});
+}
+
+#[test]
+fn remove_username_reservation_fails_no_reservation() {
+	new_test_ext().execute_with(|| {
+		let non_reserved_uname = username::<Test>(b"notreserved");
+
+		assert_noop!(
+			Resources::remove_expired_username_reservation(
+				SystemOrigin::Authorized.into(),
+				non_reserved_uname.clone(),
+				id_to_account(1),
+			),
+			Error::<Test>::NoReservation
+		);
+	});
+}
+
+#[test]
+fn remove_username_reservation_fails_too_early() {
+	new_test_ext().execute_with(|| {
+		let reserved_uname = username::<Test>(b"reserved");
+		let reservation_time = 100;
+		set_time_sec(reservation_time);
+		let reservation_duration = 40;
+		UsernameReservationDuration::<Test>::put(reservation_duration);
+
+		register_lite(1, b"liteper.12", Some(b"reserved"));
+
+		// Advance time, but not past expiry
+		advance_time_sec(reservation_duration - 1u64);
+
+		// The expiry check is enforced in the authorize closure; verify it rejects here.
+		assert!(matches!(
+			Resources::validate_reservation_expiry(&reserved_uname, &id_to_account(1)),
+			Err(Error::<Test>::ReservationFresh),
+		));
+	});
+}
+
+#[test]
+fn remove_username_reservation_authorize_returns_custom_invalidity_when_too_early() {
+	new_test_ext().execute_with(|| {
+		let reserved_uname = username::<Test>(b"reserved");
+		let reservation_time = 100;
+		set_time_sec(reservation_time);
+		let reservation_duration = 40;
+		UsernameReservationDuration::<Test>::put(reservation_duration);
+
+		register_lite(1, b"liteper.12", Some(b"reserved"));
+		advance_time_sec(reservation_duration - 1u64);
+
+		let call = crate::Call::<Test>::remove_expired_username_reservation {
+			username: reserved_uname,
+			account: id_to_account(1),
+		};
+		let result = call.authorize(TransactionSource::External);
+
+		assert_eq!(
+			result,
+			Some(Err(InvalidTransaction::Custom(
+				crate::extension::CustomValidity::InvalidExpiredUsernameReservationRemoval as u8
+			)
+			.into()))
+		);
+	});
+}
+
+#[test]
 fn update_identifier_key_success() {
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
-		let user_account = register_lite(1);
+		let user_account = register_lite(1, b"liteper.12", None);
 		let origin = RuntimeOrigin::signed(user_account.clone());
 		let new_comm = comm_id(b"key2");
 
@@ -346,6 +835,114 @@ fn update_identifier_key_fails_not_registered() {
 	});
 }
 
+#[test]
+fn validate_username_variants() {
+	new_test_ext().execute_with(|| {
+		// Valid lite
+		assert_ok!(Resources::validate_username(&username::<Test>(b"abcdefg.12"), false));
+		assert_ok!(Resources::validate_username(&username::<Test>(b"userlongname.12345"), false));
+
+		// Invalid lite
+
+		// Empty username
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b""), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Too short base
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcdef.12"), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Digit in base
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcdef1.12"), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Too few digits
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcdefg.1"), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// No digits
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcdefg."), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// No separator/digits
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcdefg"), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Multiple separators
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abc.defg.12"), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Hyphen in base
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcdef-g.12"), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Uppercase base
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcDefg.12"), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Non-digit suffix
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcdefg.1a"), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Underscore
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abc_defg.12"), false),
+			Err(Error::<Test>::InvalidUsername)
+		));
+
+		// Valid person
+		assert_ok!(Resources::validate_username(&username::<Test>(b"abcdefg"), true)); // Meets min length if MinUsernameLength is <= 7
+
+		// Invalid person
+
+		// Empty username
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b""), true),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Too short
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abc"), true),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// One character below the minimum length
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcdef"), true),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Digits not allowed
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcd123"), true),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Uppercase
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"Abcdefg"), true),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Hyphen
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abc-defg"), true),
+			Err(Error::<Test>::InvalidUsername)
+		));
+		// Dot separator not allowed
+		assert!(matches!(
+			Resources::validate_username(&username::<Test>(b"abcdefg.12"), true),
+			Err(Error::<Test>::InvalidUsername)
+		));
+	});
+}
+
 // --- Statement Allowance Tests ---
 
 #[test]
@@ -362,7 +959,12 @@ fn allowance_increases_for_full_person_and_reverts_on_demote() {
 		assert_eq!(get_allowance(&lite_account), StatementAllowance::default());
 
 		// Register lite person first.
-		assert_ok!(Resources::register_lite_person(lite_person_origin(1), comm_id(b"key")));
+		assert_ok!(Resources::register_lite_person(
+			lite_person_origin(1),
+			comm_id(b"key"),
+			username::<Test>(b"liteper.12"),
+			None
+		));
 
 		// Verify lite person gets lite statement limit.
 		let allowance_after_lite = get_allowance(&lite_account);
@@ -371,7 +973,12 @@ fn allowance_increases_for_full_person_and_reverts_on_demote() {
 		// Upgrade to full person
 		let proof = mock_lite_proof(lite_account.clone());
 		set_time_sec(100);
-		assert_ok!(Resources::register_person(person_origin.clone(), lite_account.clone(), proof));
+		assert_ok!(Resources::register_person(
+			person_origin.clone(),
+			lite_account.clone(),
+			proof,
+			PersonalUsernameChoice::Standalone(username::<Test>(b"fullperson"))
+		));
 
 		// Verify full person gets higher statement limit.
 		let allowance_after_person = get_allowance(&lite_account);
@@ -401,11 +1008,21 @@ fn allowance_not_increased_on_duplicate_lite_register() {
 
 		assert_eq!(get_allowance(&lite_account), StatementAllowance::default());
 
-		assert_ok!(Resources::register_lite_person(lite_person_origin(1), comm_id(b"key1")));
+		assert_ok!(Resources::register_lite_person(
+			lite_person_origin(1),
+			comm_id(b"key1"),
+			username::<Test>(b"liteone.12"),
+			None
+		));
 		assert_eq!(get_allowance(&lite_account), lite_allowance);
 
 		assert_noop!(
-			Resources::register_lite_person(lite_person_origin(1), comm_id(b"key2")),
+			Resources::register_lite_person(
+				lite_person_origin(1),
+				comm_id(b"key2"),
+				username::<Test>(b"litetwo.12"),
+				None
+			),
 			Error::<Test>::AlreadyRegistered
 		);
 		assert_eq!(get_allowance(&lite_account), lite_allowance);
@@ -415,15 +1032,26 @@ fn allowance_not_increased_on_duplicate_lite_register() {
 #[test]
 fn allowance_not_increased_on_failed_person_register_invalid_proof() {
 	new_test_ext().execute_with(|| {
+		let lite_account = id_to_account(1);
 		let person_origin = person_origin_for(10, 0, 0);
 		let lite_allowance = <Test as Config>::LitePersonStatementLimit::get();
 
-		let lite_account = register_lite(1);
+		assert_ok!(Resources::register_lite_person(
+			lite_person_origin(1),
+			comm_id(b"key1"),
+			username::<Test>(b"liteper.12"),
+			None
+		));
 		assert_eq!(get_allowance(&lite_account), lite_allowance);
 
 		let invalid_proof = mock_lite_proof(id_to_account(2));
 		assert_noop!(
-			Resources::register_person(person_origin, lite_account.clone(), invalid_proof),
+			Resources::register_person(
+				person_origin,
+				lite_account.clone(),
+				invalid_proof,
+				PersonalUsernameChoice::Standalone(username::<Test>(b"fullperson"))
+			),
 			Error::<Test>::InvalidProofOfOwnership
 		);
 		assert_eq!(get_allowance(&lite_account), lite_allowance);
@@ -439,7 +1067,12 @@ fn allowance_not_increased_on_failed_person_register_already_linked() {
 		let lite_allowance = <Test as Config>::LitePersonStatementLimit::get();
 		let person_allowance = <Test as Config>::PersonStatementLimit::get();
 
-		assert_ok!(Resources::register_lite_person(lite_person_origin(1), comm_id(b"key1")));
+		assert_ok!(Resources::register_lite_person(
+			lite_person_origin(1),
+			comm_id(b"key1"),
+			username::<Test>(b"liteper.12"),
+			None
+		));
 		assert_eq!(get_allowance(&lite_account), lite_allowance);
 
 		let proof = mock_lite_proof(lite_account.clone());
@@ -447,12 +1080,18 @@ fn allowance_not_increased_on_failed_person_register_already_linked() {
 		assert_ok!(Resources::register_person(
 			first_person_origin,
 			lite_account.clone(),
-			proof.clone()
+			proof.clone(),
+			PersonalUsernameChoice::Standalone(username::<Test>(b"fullperson"))
 		));
 		assert_eq!(get_allowance(&lite_account), person_allowance);
 
 		assert_noop!(
-			Resources::register_person(second_person_origin, lite_account.clone(), proof),
+			Resources::register_person(
+				second_person_origin,
+				lite_account.clone(),
+				proof,
+				PersonalUsernameChoice::Standalone(username::<Test>(b"secondperson"))
+			),
 			Error::<Test>::AlreadyLinked
 		);
 		assert_eq!(get_allowance(&lite_account), person_allowance);
@@ -462,10 +1101,25 @@ fn allowance_not_increased_on_failed_person_register_already_linked() {
 #[test]
 fn allowance_not_decreased_when_demote_not_expired() {
 	new_test_ext().execute_with(|| {
+		let lite_account = id_to_account(1);
+		let person_origin = person_origin_for(10, 0, 0);
 		let person_allowance = <Test as Config>::PersonStatementLimit::get();
 
+		assert_ok!(Resources::register_lite_person(
+			lite_person_origin(1),
+			comm_id(b"key1"),
+			username::<Test>(b"liteper.12"),
+			None
+		));
+
+		let proof = mock_lite_proof(lite_account.clone());
 		set_time_sec(100);
-		let lite_account = register_full_person(1, 10);
+		assert_ok!(Resources::register_person(
+			person_origin,
+			lite_account.clone(),
+			proof,
+			PersonalUsernameChoice::Standalone(username::<Test>(b"fullperson"))
+		));
 		assert_eq!(get_allowance(&lite_account), person_allowance);
 
 		assert_noop!(
@@ -479,9 +1133,15 @@ fn allowance_not_decreased_when_demote_not_expired() {
 #[test]
 fn allowance_not_decreased_when_demote_not_full_person() {
 	new_test_ext().execute_with(|| {
+		let lite_account = id_to_account(1);
 		let lite_allowance = <Test as Config>::LitePersonStatementLimit::get();
 
-		let lite_account = register_lite(1);
+		assert_ok!(Resources::register_lite_person(
+			lite_person_origin(1),
+			comm_id(b"key1"),
+			username::<Test>(b"liteper.12"),
+			None
+		));
 		assert_eq!(get_allowance(&lite_account), lite_allowance);
 
 		assert_noop!(
@@ -495,7 +1155,12 @@ fn allowance_not_decreased_when_demote_not_full_person() {
 #[test]
 fn demote_auth_expired_authorize_returns_custom_invalidity_when_not_demotable() {
 	new_test_ext().execute_with(|| {
-		assert_ok!(Resources::register_lite_person(lite_person_origin(1), comm_id(b"key1")));
+		assert_ok!(Resources::register_lite_person(
+			lite_person_origin(1),
+			comm_id(b"key1"),
+			username::<Test>(b"liteper.12"),
+			None
+		));
 
 		let call = crate::Call::<Test>::demote_auth_expired { account: id_to_account(1) };
 		let result = call.authorize(TransactionSource::External);
@@ -510,11 +1175,67 @@ fn demote_auth_expired_authorize_returns_custom_invalidity_when_not_demotable() 
 	});
 }
 
+// --- Set Username Reservation Duration Tests ---
+
+#[test]
+fn set_username_reservation_duration_success() {
+	new_test_ext().execute_with(|| {
+		System::set_block_number(1);
+		let new_duration = 12345u64;
+
+		// Ensure initial value is different (or default)
+		assert_ne!(UsernameReservationDuration::<Test>::get(), new_duration);
+
+		// Set duration with root origin
+		assert_ok!(Resources::set_username_reservation_duration(
+			RuntimeOrigin::root(),
+			new_duration
+		));
+
+		// Verify storage updated
+		assert_eq!(UsernameReservationDuration::<Test>::get(), new_duration);
+
+		System::assert_has_event(
+			Event::<Test>::UsernameReservationDurationSet { duration: new_duration }.into(),
+		);
+	});
+}
+
+#[test]
+fn set_username_reservation_duration_fails_non_root() {
+	new_test_ext().execute_with(|| {
+		let new_duration = 12345u64;
+		let non_root_account = id_to_account(1);
+
+		// Try with signed origin (non-root)
+		assert_noop!(
+			Resources::set_username_reservation_duration(
+				RuntimeOrigin::signed(non_root_account),
+				new_duration
+			),
+			sp_runtime::DispatchError::BadOrigin
+		);
+
+		// Try with lite person origin (non-root)
+		assert_noop!(
+			Resources::set_username_reservation_duration(lite_person_origin(1), new_duration),
+			sp_runtime::DispatchError::BadOrigin
+		);
+
+		// Try with person origin (non-root)
+		assert_noop!(
+			Resources::set_username_reservation_duration(person_origin_for(10, 0, 0), new_duration),
+			sp_runtime::DispatchError::BadOrigin
+		);
+	});
+}
+
 #[test]
 fn statement_allowance_lifecycle() {
 	new_test_ext().execute_with(|| {
 		let person_id = 10;
 		let person_origin = person_origin_for(person_id, 0, 0);
+		let person_uname = username::<Test>(b"personuser");
 
 		let lite_allowance = <Test as Config>::LitePersonStatementLimit::get();
 		let person_allowance = <Test as Config>::PersonStatementLimit::get();
@@ -525,13 +1246,18 @@ fn statement_allowance_lifecycle() {
 
 		// 2. Register as a lite person - should acquire lite person allowance.
 		set_time_sec(100);
-		let lite_account = register_lite(1);
+		let lite_account = register_lite(1, b"liteuser.12", None);
 		let allowance_after_lite = get_allowance(&lite_account);
 		assert_eq!(allowance_after_lite, lite_allowance);
 
 		// 3. Promote to a full person - should increase allowance to full person level.
 		let proof = mock_lite_proof(lite_account.clone());
-		assert_ok!(Resources::register_person(person_origin.clone(), lite_account.clone(), proof));
+		assert_ok!(Resources::register_person(
+			person_origin.clone(),
+			lite_account.clone(),
+			proof,
+			PersonalUsernameChoice::Standalone(person_uname.clone())
+		));
 		let allowance_after_person = get_allowance(&lite_account);
 		assert_eq!(allowance_after_person, person_allowance);
 
@@ -561,19 +1287,69 @@ fn statement_allowance_lifecycle() {
 	});
 }
 
+#[test]
+fn queue_full_error() {
+	new_test_ext().execute_with(|| {
+		let reserved_uname = username::<Test>(b"reserved");
+		set_time_sec(100);
+
+		let max_queue_length: u32 = <Test as Config>::MaxReservationQueueLength::get();
+		let min_username_length: u32 = <Test as Config>::MinUsernameLength::get();
+		let min_username_length = min_username_length as usize;
+
+		// Fill the queue to capacity with dynamically generated lite usernames.
+		// Lite usernames require: >= MinUsernameLength lowercase letters, '.', then >= 2 digits.
+		// Pad "user" with 'x' to reach MinUsernameLength.
+		let base: String = "user"
+			.chars()
+			.chain(core::iter::repeat('x'))
+			.take(min_username_length)
+			.collect();
+		for idx in 1..=max_queue_length as u64 {
+			let lite_name = format!("{base}.{idx:02}");
+			register_lite(idx, lite_name.as_bytes(), Some(b"reserved"));
+		}
+
+		let queue = UsernameReservationQueue::<Test>::get(&reserved_uname).unwrap();
+		assert_eq!(queue.len(), max_queue_length as usize);
+
+		// Next user trying to join the same queue should fail with QueueFull
+		let overflow_idx = max_queue_length as u64 + 1;
+		assert_noop!(
+			Resources::register_lite_person(
+				lite_person_origin(overflow_idx),
+				comm_id(b"key1"),
+				username::<Test>(b"overflow.12"),
+				Some(reserved_uname.clone())
+			),
+			Error::<Test>::QueueFull
+		);
+	})
+}
+
 /// Registers account 1 as a lite person holding `other` from another grant.
 fn register_lite_person_with_other_grant(other: &StatementAllowance) -> AccountId32 {
 	let lite_account = id_to_account(1);
 	increase_allowance_by(&lite_account, other.clone());
 	set_time_sec(100);
-	assert_ok!(Resources::register_lite_person(lite_person_origin(1), comm_id(b"key1")));
+	assert_ok!(Resources::register_lite_person(
+		lite_person_origin(1),
+		comm_id(b"key1"),
+		username::<Test>(b"liteuser.12"),
+		None
+	));
 	lite_account
 }
 
 /// Promotes the lite person `account` to a person with id 10.
 fn promote_to_person(account: &AccountId32) {
 	let proof = mock_lite_proof(account.clone());
-	assert_ok!(Resources::register_person(person_origin_for(10, 0, 0), account.clone(), proof));
+	assert_ok!(Resources::register_person(
+		person_origin_for(10, 0, 0),
+		account.clone(),
+		proof,
+		PersonalUsernameChoice::Standalone(username::<Test>(b"personuser"))
+	));
 }
 
 /// Lets the person authorisation of `account` expire and demotes it.
@@ -632,80 +1408,31 @@ fn promotion_keeps_another_grant_with_one_empty_dimension() {
 	});
 }
 
-/// A username in the storage version 1 layout.
-fn v1_username(name: &[u8]) -> v1_storage::Username {
-	name.to_vec().try_into().unwrap()
-}
-
-/// Rewrites the consumer `account` in the storage version 1 layout, with usernames and without
-/// its allowance.
-fn downgrade_consumer_to_v1(account: &AccountId32) {
-	let info = Consumers::<Test>::get(account).unwrap();
-	let full_username = match info.credibility {
-		Credibility::Lite => None,
-		Credibility::Person { .. } => Some(v1_username(b"personuser")),
-	};
-	v1_storage::Consumers::<Test>::insert(
-		account,
-		v1_storage::ConsumerInfo {
-			identifier_key: info.identifier_key,
-			full_username,
-			lite_username: v1_username(b"liteuser.12"),
-			credibility: info.credibility,
-		},
-	);
-}
-
-/// Rewrites every consumer in the storage version 1 layout and sets storage version 1.
+/// Rewrites every consumer in the storage version 1 layout, without its allowance, and sets
+/// storage version 1.
 fn downgrade_consumers_to_v1() {
-	for account in Consumers::<Test>::iter_keys().collect::<Vec<_>>() {
-		downgrade_consumer_to_v1(&account);
+	for (account, info) in Consumers::<Test>::iter().collect::<Vec<_>>() {
+		v1_storage::Consumers::<Test>::insert(
+			account,
+			v1_storage::ConsumerInfo {
+				identifier_key: info.identifier_key,
+				full_username: info.full_username,
+				lite_username: info.lite_username,
+				credibility: info.credibility,
+			},
+		);
 	}
 	StorageVersion::new(1).put::<Resources>();
 }
 
-/// Stores the username reservation duration and one entry for each of `owners` in every username
-/// storage map.
-fn seed_username_storage(owners: &[AccountId32]) {
-	v1_storage::UsernameReservationDuration::<Test>::put(60);
-	for (i, owner) in owners.iter().enumerate() {
-		let lite = v1_username(format!("liteuser.{i}").as_bytes());
-		let reserved = v1_username(format!("reserved{i}").as_bytes());
-		v1_storage::UsernameOwnerOf::<Test>::insert(lite, owner);
-		v1_storage::UsernameReservationQueue::<Test>::insert(&reserved, vec![(owner.clone(), 100)]);
-		v1_storage::ReservationOf::<Test>::insert(owner, reserved);
-	}
-}
-
-/// The number of entries in the username storage maps, plus one for the reservation duration.
-fn username_storage_len() -> usize {
-	v1_storage::UsernameOwnerOf::<Test>::iter_keys().count() +
-		v1_storage::UsernameReservationQueue::<Test>::iter_keys().count() +
-		v1_storage::ReservationOf::<Test>::iter_keys().count() +
-		usize::from(v1_storage::UsernameReservationDuration::<Test>::exists())
-}
-
-/// The weight of the step that removes one username storage entry.
-fn username_step_weight() -> Weight {
-	<Test as Config>::WeightInfo::migrate_username_entry_step()
-}
-
-/// The weight of the step that migrates one consumer.
-fn consumer_step_weight() -> Weight {
-	<Test as Config>::WeightInfo::migrate_consumer_allowances_step()
-}
-
-/// Run [`RecordConsumerAllowances`] to completion, one username storage entry or consumer per
-/// step, and return the number of steps.
+/// Run [`RecordConsumerAllowances`] to completion, one consumer per step, and return the number
+/// of steps.
 fn run_consumer_allowances_migration() -> u32 {
+	let required = <Test as Config>::WeightInfo::migrate_consumer_allowances_step();
 	let mut cursor = None;
 	let mut steps = 0;
 	loop {
-		let limit = match cursor {
-			Some(v2::Cursor::Consumers(_)) => consumer_step_weight(),
-			_ => username_step_weight(),
-		};
-		let mut meter = WeightMeter::with_limit(limit);
+		let mut meter = WeightMeter::with_limit(required);
 		cursor = RecordConsumerAllowances::<Test>::step(cursor, &mut meter).unwrap();
 		steps += 1;
 		if cursor.is_none() {
@@ -714,59 +1441,46 @@ fn run_consumer_allowances_migration() -> u32 {
 	}
 }
 
-/// Runs one step of [`RecordConsumerAllowances`] with `limit` and commits it, as a block does.
-fn step_and_commit(
-	ext: &mut sp_io::TestExternalities,
-	cursor: Option<v2::Cursor<AccountId32>>,
-	limit: Weight,
-) -> Option<v2::Cursor<AccountId32>> {
-	let cursor = ext.execute_with(|| {
-		RecordConsumerAllowances::<Test>::step(cursor, &mut WeightMeter::with_limit(limit)).unwrap()
-	});
-	ext.commit_all().unwrap();
-	cursor
-}
-
 /// The allowance recorded in the consumer `account`.
 fn recorded_allowance(account: &AccountId32) -> Option<StatementAllowance> {
 	Consumers::<Test>::get(account).map(|info| info.allowance.into())
 }
 
 #[test]
-fn consumers_decode_wrongly_before_the_migration_rewrites_them() {
-	new_test_ext().execute_with(|| {
-		set_time_sec(100);
-		register_lite(1);
-		register_full_person(2, 20);
-		let expected = Consumers::<Test>::iter().collect::<Vec<_>>();
-		assert_eq!(expected.len(), 2);
-		downgrade_consumers_to_v1();
-
-		for (account, info) in expected {
-			assert!(Consumers::<Test>::contains_key(&account));
-			assert_ne!(Consumers::<Test>::get(&account), Some(info));
-		}
-	});
-}
-
-#[test]
-fn migration_removes_the_username_storage_and_migrates_each_credibility() {
+fn migration_records_the_allowance_of_each_credibility() {
 	new_test_ext().execute_with(|| {
 		let lite = register_lite_person_with_other_grant(&OTHER_GRANT);
 		promote_to_person(&lite);
 		demote_expired_person(&lite);
-		let person = register_full_person(2, 20);
-		let still_lite = register_lite(3);
+		let person = id_to_account(2);
+		assert_ok!(Resources::register_lite_person(
+			lite_person_origin(2),
+			comm_id(b"key2"),
+			username::<Test>(b"liteuser.22"),
+			None
+		));
+		let person_proof = mock_lite_proof(person.clone());
+		assert_ok!(Resources::register_person(
+			person_origin_for(20, 0, 0),
+			person.clone(),
+			person_proof,
+			PersonalUsernameChoice::Standalone(username::<Test>(b"seconduser"))
+		));
+		let still_lite = id_to_account(3);
+		assert_ok!(Resources::register_lite_person(
+			lite_person_origin(3),
+			comm_id(b"key3"),
+			username::<Test>(b"liteuser.33"),
+			None
+		));
 		let expected = Consumers::<Test>::iter().collect::<Vec<_>>();
 		downgrade_consumers_to_v1();
-		seed_username_storage(&[lite.clone(), person.clone()]);
+		assert_eq!(Consumers::<Test>::iter().count(), 0);
 
-		// One step per username storage entry, one per emptied map, one for the reservation
-		// duration, one per consumer and a final step that finds no more consumers.
-		assert_eq!(run_consumer_allowances_migration(), 6 + 3 + 1 + 3 + 1);
+		// One step per consumer and a final step that finds no more consumers.
+		assert_eq!(run_consumer_allowances_migration(), 4);
 		assert_eq!(Resources::on_chain_storage_version(), 2);
 
-		assert_eq!(username_storage_len(), 0);
 		assert_eq!(recorded_allowance(&lite), Some(LitePersonStatementLimit::get()));
 		assert_eq!(recorded_allowance(&still_lite), Some(LitePersonStatementLimit::get()));
 		assert_eq!(recorded_allowance(&person), Some(PersonStatementLimit::get()));
@@ -777,69 +1491,17 @@ fn migration_removes_the_username_storage_and_migrates_each_credibility() {
 }
 
 #[test]
-fn migration_removes_committed_username_entries_across_steps() {
-	let owners = [id_to_account(1), id_to_account(2), id_to_account(3)];
-	let mut ext = new_test_ext();
-	ext.execute_with(|| {
-		seed_username_storage(&owners);
-		StorageVersion::new(1).put::<Resources>();
-	});
-	// The migration removes backend entries, as on a live chain.
-	ext.commit_all().unwrap();
-	let limit = username_step_weight().saturating_mul(2);
-
-	let cursor = step_and_commit(&mut ext, None, limit);
-
-	assert_eq!(cursor, Some(v2::Cursor::UsernameOwnerOf));
-	ext.execute_with(|| assert_eq!(v1_storage::UsernameOwnerOf::<Test>::iter_keys().count(), 1));
-
-	// The step removes the last entry and then finds the map empty.
-	let cursor = step_and_commit(&mut ext, cursor, limit);
-
-	assert_eq!(cursor, Some(v2::Cursor::UsernameReservationQueue));
-	ext.execute_with(|| {
-		assert_eq!(v1_storage::UsernameOwnerOf::<Test>::iter_keys().count(), 0);
-		assert_eq!(v1_storage::UsernameReservationQueue::<Test>::iter_keys().count(), 3);
-	});
-}
-
-#[test]
-fn migration_completes_in_one_step_on_empty_storage() {
+fn migration_step_fails_without_weight_for_one_consumer() {
 	new_test_ext().execute_with(|| {
-		StorageVersion::new(1).put::<Resources>();
-		let mut meter = WeightMeter::new();
-
-		assert_eq!(RecordConsumerAllowances::<Test>::step(None, &mut meter), Ok(None));
-
-		assert_eq!(Resources::on_chain_storage_version(), 2);
-		// One step per empty map, one for the reservation duration and one that finds no
-		// consumer.
-		assert_eq!(
-			meter.consumed(),
-			username_step_weight().saturating_mul(4).saturating_add(consumer_step_weight())
-		);
-	});
-}
-
-#[test]
-fn migration_step_fails_without_weight_for_one_entry_or_consumer() {
-	new_test_ext().execute_with(|| {
-		let account = register_lite_person_with_other_grant(&OTHER_GRANT);
+		register_lite_person_with_other_grant(&OTHER_GRANT);
 		downgrade_consumers_to_v1();
-		seed_username_storage(&[account]);
+		let required = <Test as Config>::WeightInfo::migrate_consumer_allowances_step();
+		let mut meter = WeightMeter::with_limit(required.saturating_sub(Weight::from_parts(1, 0)));
 
-		for (cursor, required) in [
-			(None, username_step_weight()),
-			(Some(v2::Cursor::Consumers(None)), consumer_step_weight()),
-		] {
-			let mut meter =
-				WeightMeter::with_limit(required.saturating_sub(Weight::from_parts(1, 0)));
-
-			assert_eq!(
-				RecordConsumerAllowances::<Test>::step(cursor, &mut meter),
-				Err(SteppedMigrationError::InsufficientWeight { required })
-			);
-		}
+		assert_eq!(
+			RecordConsumerAllowances::<Test>::step(None, &mut meter),
+			Err(SteppedMigrationError::InsufficientWeight { required })
+		);
 	});
 }
 
@@ -848,39 +1510,28 @@ fn consumer_allowances_migration_skips_a_chain_not_at_version_1() {
 	new_test_ext().execute_with(|| {
 		let account = register_lite_person_with_other_grant(&OTHER_GRANT);
 		downgrade_consumers_to_v1();
-		seed_username_storage(std::slice::from_ref(&account));
-		let stored = v1_storage::Consumers::<Test>::get(&account);
-		assert!(stored.is_some());
 		StorageVersion::new(2).put::<Resources>();
-		let mut meter = WeightMeter::new();
+		let mut meter = WeightMeter::with_limit(
+			<Test as Config>::WeightInfo::migrate_consumer_allowances_step(),
+		);
 
 		assert_eq!(RecordConsumerAllowances::<Test>::step(None, &mut meter), Ok(None));
 
 		assert_eq!(meter.consumed(), Weight::zero());
-		assert_eq!(v1_storage::Consumers::<Test>::get(&account), stored);
-		assert_eq!(username_storage_len(), 4);
+		assert!(v1_storage::Consumers::<Test>::contains_key(&account));
+		assert_eq!(recorded_allowance(&account), None);
 	});
-}
-
-/// Registers account 1 as a person and account 2 as a lite person, moves the storage to version 1
-/// with username storage and migrates it. Returns the pre-upgrade state.
-#[cfg(feature = "try-runtime")]
-fn migrate_consumers_with_pre_upgrade_state() -> Vec<u8> {
-	let person = register_lite_person_with_other_grant(&OTHER_GRANT);
-	promote_to_person(&person);
-	register_lite(2);
-	downgrade_consumers_to_v1();
-	seed_username_storage(&[person]);
-	let state = RecordConsumerAllowances::<Test>::pre_upgrade().unwrap();
-	run_consumer_allowances_migration();
-	state
 }
 
 #[test]
 #[cfg(feature = "try-runtime")]
 fn consumer_allowances_try_runtime_checks_accept_a_complete_migration() {
 	new_test_ext().execute_with(|| {
-		let state = migrate_consumers_with_pre_upgrade_state();
+		let account = register_lite_person_with_other_grant(&OTHER_GRANT);
+		promote_to_person(&account);
+		downgrade_consumers_to_v1();
+		let state = RecordConsumerAllowances::<Test>::pre_upgrade().unwrap();
+		run_consumer_allowances_migration();
 
 		assert_ok!(RecordConsumerAllowances::<Test>::post_upgrade(state));
 	});
@@ -890,68 +1541,16 @@ fn consumer_allowances_try_runtime_checks_accept_a_complete_migration() {
 #[cfg(feature = "try-runtime")]
 fn consumer_allowances_try_runtime_checks_reject_a_wrong_allowance() {
 	new_test_ext().execute_with(|| {
-		let state = migrate_consumers_with_pre_upgrade_state();
-		Consumers::<Test>::mutate(id_to_account(1), |info| {
-			info.as_mut().unwrap().allowance = LitePersonStatementLimit::get().into()
+		let account = register_lite_person_with_other_grant(&OTHER_GRANT);
+		downgrade_consumers_to_v1();
+		let state = RecordConsumerAllowances::<Test>::pre_upgrade().unwrap();
+		run_consumer_allowances_migration();
+		Consumers::<Test>::mutate(&account, |info| {
+			info.as_mut().unwrap().allowance = PersonStatementLimit::get().into()
 		});
 
-		assert_eq!(
-			RecordConsumerAllowances::<Test>::post_upgrade(state),
-			Err("a consumer must keep its identifier key and credibility and record the \
-			     allowance of its credibility"
-				.into())
-		);
+		assert!(RecordConsumerAllowances::<Test>::post_upgrade(state).is_err());
 	});
-}
-
-#[test]
-#[cfg(feature = "try-runtime")]
-fn consumer_allowances_try_runtime_checks_reject_a_consumer_in_the_version_1_layout() {
-	// Account 1 is a person and account 2 is a lite person.
-	for account in [id_to_account(1), id_to_account(2)] {
-		new_test_ext().execute_with(|| {
-			let state = migrate_consumers_with_pre_upgrade_state();
-			downgrade_consumer_to_v1(&account);
-
-			assert!(RecordConsumerAllowances::<Test>::post_upgrade(state).is_err());
-		});
-	}
-}
-
-#[test]
-#[cfg(feature = "try-runtime")]
-fn consumer_allowances_try_runtime_checks_reject_leftover_username_storage() {
-	let leftovers: [(fn(), &str); 4] = [
-		(
-			|| v1_storage::UsernameOwnerOf::<Test>::insert(v1_username(b"name"), id_to_account(1)),
-			"the migration must remove every username owner",
-		),
-		(
-			|| {
-				v1_storage::UsernameReservationQueue::<Test>::insert(
-					v1_username(b"name"),
-					vec![(id_to_account(1), 100)],
-				)
-			},
-			"the migration must remove every username reservation queue",
-		),
-		(
-			|| v1_storage::ReservationOf::<Test>::insert(id_to_account(1), v1_username(b"name")),
-			"the migration must remove every username reservation",
-		),
-		(
-			|| v1_storage::UsernameReservationDuration::<Test>::put(60),
-			"the migration must remove the username reservation duration",
-		),
-	];
-	for (leave, message) in leftovers {
-		new_test_ext().execute_with(|| {
-			let state = migrate_consumers_with_pre_upgrade_state();
-			leave();
-
-			assert_eq!(RecordConsumerAllowances::<Test>::post_upgrade(state), Err(message.into()));
-		});
-	}
 }
 
 #[test]
@@ -992,6 +1591,7 @@ fn demotion_after_a_limit_change_revokes_the_migrated_allowance() {
 #[test]
 fn touch_restores_allowance_for_demoted_person() {
 	new_test_ext().execute_with(|| {
+		let lite_account = id_to_account(1);
 		let person_id = 10;
 		let person_alias = id_to_alias(person_id);
 		let person_origin = person_origin_for(person_id, 0, 0);
@@ -1001,7 +1601,19 @@ fn touch_restores_allowance_for_demoted_person() {
 
 		// Register as lite person, then promote to full person.
 		set_time_sec(100);
-		let lite_account = register_full_person(1, person_id);
+		assert_ok!(Resources::register_lite_person(
+			lite_person_origin(1),
+			comm_id(b"key1"),
+			username::<Test>(b"liteuser.12"),
+			None
+		));
+		let proof = mock_lite_proof(lite_account.clone());
+		assert_ok!(Resources::register_person(
+			person_origin.clone(),
+			lite_account.clone(),
+			proof,
+			PersonalUsernameChoice::Standalone(username::<Test>(b"personuser"))
+		));
 		assert_eq!(get_allowance(&lite_account), person_allowance);
 
 		// Let person auth expire and demote.
@@ -1029,6 +1641,123 @@ fn touch_restores_allowance_for_demoted_person() {
 			Credibility::Person { alias: person_alias, last_update: touch_time, demoted: false }
 		);
 	});
+}
+
+#[test]
+fn reservation_expiry_promotes_next() {
+	new_test_ext().execute_with(|| {
+		let reserved_uname = username::<Test>(b"reserved");
+		let reservation_duration = 40u64;
+		set_time_sec(100);
+		UsernameReservationDuration::<Test>::put(reservation_duration);
+
+		register_lite(1, b"userone.12", Some(b"reserved"));
+		register_lite(2, b"usertwo.12", Some(b"reserved"));
+
+		// Advance past the reservation duration
+		advance_time_sec(reservation_duration + 1);
+
+		// Remove expired reservation
+		assert_ok!(Resources::remove_expired_username_reservation(
+			SystemOrigin::Authorized.into(),
+			reserved_uname.clone(),
+			id_to_account(1),
+		));
+
+		// User 1's reservation should be cleaned up
+		assert_eq!(ReservationOf::<Test>::get(id_to_account(1)), None);
+
+		// User 2 should be promoted to active holder (front of queue)
+		assert_queue_members(&reserved_uname, &[2]);
+		let queue = UsernameReservationQueue::<Test>::get(&reserved_uname).unwrap();
+		assert_eq!(queue[0].joined_at, 100);
+	});
+}
+
+#[test]
+fn remove_expired_reservation_mid_queue() {
+	new_test_ext().execute_with(|| {
+		let reserved_uname = username::<Test>(b"reserved");
+		let reservation_duration = 40u64;
+		UsernameReservationDuration::<Test>::put(reservation_duration);
+
+		// User 1 joins at t=100, user 2 at t=110, user 3 at t=120.
+		set_time_sec(100);
+		register_lite(1, b"userone.12", Some(b"reserved"));
+		advance_time_sec(10);
+		register_lite(2, b"usertwo.12", Some(b"reserved"));
+		advance_time_sec(10);
+		register_lite(3, b"userthre.12", Some(b"reserved"));
+
+		assert_queue_members(&reserved_uname, &[1, 2, 3]);
+
+		// Advance to t=151: user 1 (joined 100, expires >140) and user 2 (joined 110,
+		// expires >150) are expired, but user 3 (joined 120, expires >160) is still fresh.
+		set_time_sec(151);
+
+		// Remove user 2 from the middle of the queue.
+		assert_ok!(Resources::remove_expired_username_reservation(
+			SystemOrigin::Authorized.into(),
+			reserved_uname.clone(),
+			id_to_account(2),
+		));
+
+		assert_eq!(ReservationOf::<Test>::get(id_to_account(2)), None);
+		assert_queue_members(&reserved_uname, &[1, 3]);
+
+		// User 3 is not expired yet — the authorize closure should reject this.
+		assert!(matches!(
+			Resources::validate_reservation_expiry(&reserved_uname, &id_to_account(3)),
+			Err(Error::<Test>::ReservationFresh),
+		));
+
+		// Remove user 1 (front) — user 3 becomes the new front.
+		assert_ok!(Resources::remove_expired_username_reservation(
+			SystemOrigin::Authorized.into(),
+			reserved_uname.clone(),
+			id_to_account(1),
+		));
+
+		assert_eq!(ReservationOf::<Test>::get(id_to_account(1)), None);
+		assert_queue_members(&reserved_uname, &[3]);
+		let queue = UsernameReservationQueue::<Test>::get(&reserved_uname).unwrap();
+		assert_eq!(queue[0].joined_at, 120, "User 3 keeps original joined_at");
+	});
+}
+
+#[test]
+fn claim_cleans_up_queue() {
+	new_test_ext().execute_with(|| {
+		let reserved_uname = username::<Test>(b"reserved");
+		set_time_sec(50);
+
+		register_lite(1, b"userone.12", Some(b"reserved"));
+		register_lite(2, b"usertwo.12", Some(b"reserved"));
+		register_lite(3, b"userthre.12", Some(b"reserved"));
+
+		// Verify queue has 3 entries (1 holder + 2 waiters)
+		assert_queue_members(&reserved_uname, &[1, 2, 3]);
+
+		set_time_sec(100);
+
+		// User 1 claims the reservation via register_person
+		let person_id = 10;
+		let origin = person_origin_for(person_id, 0, 0);
+		let proof = mock_lite_proof(id_to_account(1));
+
+		assert_ok!(Resources::register_person(
+			origin,
+			id_to_account(1),
+			proof,
+			PersonalUsernameChoice::Reservation(reserved_uname.clone())
+		));
+
+		// Everything should be cleaned up
+		assert!(UsernameReservationQueue::<Test>::get(&reserved_uname).is_none());
+		assert_eq!(ReservationOf::<Test>::get(id_to_account(1)), None);
+		assert_eq!(ReservationOf::<Test>::get(id_to_account(2)), None);
+		assert_eq!(ReservationOf::<Test>::get(id_to_account(3)), None);
+	})
 }
 
 #[test]
