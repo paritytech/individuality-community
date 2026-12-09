@@ -22,14 +22,10 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install build dependencies
-      run: sudo apt update && sudo apt install --assume-yes build-essential python3
-      shell: bash
-
     - name: Setup pnpm
       uses: pnpm/action-setup@v6
       with:
-        version: 10.33.4
+        version: 10.34.9
         run_install: false
 
     - name: Setup Node.js
