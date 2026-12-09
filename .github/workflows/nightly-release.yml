@@ -201,7 +201,12 @@ jobs:
         run: |
           set -euo pipefail
 
+          # PREV_SPEC includes every release, because the new spec version
+          # must be above every released one. PREV_NIGHTLY_SPEC only includes
+          # the nightlies, so the table shows the previous nightly, the same
+          # baseline as the pull request list.
           PREV_SPEC=$(.github/scripts/latest_release_spec_version.sh)
+          PREV_NIGHTLY_SPEC=$(.github/scripts/latest_release_spec_version.sh --only-nightlies)
 
           BUILT=$(find artifacts -name '*_srtool_output.json' -exec \
             jq -r '.runtimes.compressed.subwasm.core_version.specVersion' {} + | sort -u)
@@ -222,11 +227,11 @@ jobs:
           {
             printf '\nSpec version: %s\n' "$NEXT_SPEC"
             printf '\n# Spec versions\n\n'
-            printf '| Runtime | previous release | this release |\n'
+            printf '| Runtime | previous nightly | this nightly |\n'
             printf '|---|---|---|\n'
             for JSON in $(find artifacts -name '*_srtool_output.json' | sort); do
               NAME=$(basename "$JSON" _srtool_output.json)
-              printf '| %s | %s | %s |\n' "$NAME" "${PREV_SPEC:-n/a}" \
+              printf '| %s | %s | %s |\n' "$NAME" "${PREV_NIGHTLY_SPEC:-n/a}" \
                 "$(jq -r '.runtimes.compressed.subwasm.core_version.specVersion' "$JSON")"
             done
           } >> RELEASE_NOTES.md

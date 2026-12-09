@@ -4,7 +4,8 @@
 # Usage: release_pr_notes.sh <previous-ref> <current-ref>
 #
 # Compares the refs through the GitHub API and prints one line per pull
-# request, taken from the `(#N)` suffix of each squash-merge commit subject.
+# request in merge order, taken from the `(#N)` suffix of each squash-merge
+# commit subject.
 # A line carries the pull request's audit label (`D<n>-`, tracked in issue
 # #54) and compatibility label (`C<n>-`, tracked in issue #56) when present.
 # The output ends with the overall compatibility of the range: the highest
@@ -29,9 +30,10 @@ if [ "$total" -gt 250 ]; then
 fi
 
 # grep exits non-zero when no subject carries a pull request number; treat
-# that as an empty list.
+# that as an empty list. The compare endpoint lists the commits oldest first,
+# so removing duplicate numbers without sorting keeps the merge order.
 numbers=$(jq -r '.commits[].commit.message | split("\n")[0]' <<< "$compare" \
-	| { grep -oE '\(#[0-9]+\)$' || true; } | tr -d '(#)' | sort -un)
+	| { grep -oE '\(#[0-9]+\)$' || true; } | tr -d '(#)' | awk '!seen[$0]++')
 
 if [ -z "$numbers" ]; then
 	echo "No pull requests since \`$PREV\`."
