@@ -39,13 +39,12 @@ const V0_PIPELINE: [&str; 11] = [
 	"StorageWeightReclaim",
 ];
 
-const V1_PIPELINE: [&str; 23] = [
+const V1_PIPELINE: [&str; 22] = [
 	"UnitTransactionExtension",
 	"VerifyMultiSignature",
 	"AsPerson",
 	"AsProofOfInkParticipant",
 	"ScoreAsParticipant",
-	"GameAsInvited",
 	"PeopleLiteAuth",
 	"AsMember",
 	"AsCoinage",

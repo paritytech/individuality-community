@@ -835,6 +835,9 @@ mod benches {
 			suspension_count as usize
 		);
 
+		// Drive the OnRingRootChange impl onto its worst-case branch
+		<T::OnRingRootChange as OnRingRootChange<MembersOf<T>>>::bench_setup_worst_case(identifier);
+
 		#[block]
 		{
 			pallet::Pallet::<T>::remove_suspended_keys(&identifier, RI_ZERO);

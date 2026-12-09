@@ -58,7 +58,6 @@ impl frame_system::Config for Test {
 #[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
 impl pallet_balances::Config for Test {
 	type AccountStore = System;
-	type MaxFreezes = frame_support::traits::VariantCountOf<RuntimeFreezeReason>;
 }
 
 parameter_types! {
@@ -96,6 +95,8 @@ impl indiv_pallet_scarcity::Config for Test {
 	type OnPurseOccupied = crate::MapPurseKey<Test>;
 	type MetadataPolicy = crate::Erc721MetadataPolicy<Test>;
 	type ContractAccounts = crate::ReviveContracts<Test>;
+	#[cfg(feature = "runtime-benchmarks")]
+	type BenchmarkHelper = ();
 }
 
 #[derive_impl(pallet_revive::config_preludes::TestDefaultConfig)]

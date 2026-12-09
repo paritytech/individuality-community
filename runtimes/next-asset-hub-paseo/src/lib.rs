@@ -82,7 +82,7 @@ use governance::{pallet_custom_origins, GeneralAdmin, StakingAdmin, Treasurer, T
 use indiv_precompile_nft_claims::NftClaimsMinter;
 use indiv_precompile_personhood::PersonhoodCheck;
 use indiv_precompile_scarcity::{ScarcityCollection, ScarcityFactory};
-use pallet_assets_precompiles::{InlineIdConfig, ERC20};
+use pallet_assets_precompiles::{Erc20TransferLogsCallback, InlineIdConfig, ERC20};
 use pallet_nomination_pools::PoolId;
 use paseo_runtime_constants::{
 	system_parachain::PEOPLE_ID,
@@ -314,8 +314,6 @@ impl pallet_balances::Config for Runtime {
 	type ReserveIdentifier = [u8; 8];
 	type RuntimeHoldReason = RuntimeHoldReason;
 	type RuntimeFreezeReason = RuntimeFreezeReason;
-	type FreezeIdentifier = RuntimeFreezeReason;
-	type MaxFreezes = frame_support::traits::VariantCountOf<RuntimeFreezeReason>;
 	type DoneSlashHandler = ();
 }
 
@@ -415,6 +413,12 @@ parameter_types! {
 /// We allow root to execute privileged asset operations.
 pub type AssetsForceOrigin = EnsureRoot<AccountId>;
 
+/// Precompile address identifiers (embedded at bytes [16..18] of the H160 address).
+const TRUST_BACKED_ASSETS_PRECOMPILE: u16 = 0x0120;
+#[allow(dead_code)]
+const FOREIGN_ASSETS_PRECOMPILE: u16 = 0x0220;
+const POOL_ASSETS_PRECOMPILE: u16 = 0x0320;
+
 // Called "Trust Backed" assets because these are generally registered by some account, and users of
 // the asset assume it has some claimed backing. The pallet is called `Assets` in
 // `construct_runtime` to avoid breaking changes on storage reads.
@@ -438,7 +442,11 @@ impl pallet_assets::Config<TrustBackedAssetsInstance> for Runtime {
 	type Holder = AssetsHolder;
 	type Extra = ();
 	type WeightInfo = weights::pallet_assets_local::WeightInfo<Runtime>;
-	type CallbackHandle = ();
+	type CallbackHandle = Erc20TransferLogsCallback<
+		Runtime,
+		InlineIdConfig<{ TRUST_BACKED_ASSETS_PRECOMPILE }>,
+		TrustBackedAssetsInstance,
+	>;
 	type AssetIdAllocator = pallet_assets::AutoIncAssetId<Runtime, TrustBackedAssetsInstance>;
 	type AssetAccountDeposit = AssetAccountDeposit;
 	type RemoveItemsLimit = frame_support::traits::ConstU32<1000>;
@@ -1179,6 +1187,18 @@ impl indiv_pallet_scarcity::Config for Runtime {
 	// stakes. Every other key receives one while it holds none, and an address whose code is
 	// gone keeps what it held.
 	type ContractAccounts = indiv_precompile_scarcity::ReviveContracts<Runtime>;
+	#[cfg(feature = "runtime-benchmarks")]
+	type BenchmarkHelper = ScarcityBenchmarkHelper;
+}
+
+#[cfg(feature = "runtime-benchmarks")]
+pub struct ScarcityBenchmarkHelper;
+
+#[cfg(feature = "runtime-benchmarks")]
+impl indiv_pallet_scarcity::BenchmarkHelper for ScarcityBenchmarkHelper {
+	fn set_unix_time(secs: u64) {
+		pallet_timestamp::Now::<Runtime>::put(secs.saturating_mul(1_000));
+	}
 }
 
 /// XCM router instance to BridgeHub with bridging capabilities for `Kusama` global
@@ -1228,7 +1248,11 @@ impl pallet_assets::Config<PoolAssetsInstance> for Runtime {
 	type Freezer = ();
 	type Holder = ();
 	type Extra = ();
-	type CallbackHandle = ();
+	type CallbackHandle = Erc20TransferLogsCallback<
+		Runtime,
+		InlineIdConfig<{ POOL_ASSETS_PRECOMPILE }>,
+		PoolAssetsInstance,
+	>;
 	type AssetIdAllocator = ();
 	type WeightInfo = weights::pallet_assets_pool::WeightInfo<Runtime>;
 	#[cfg(feature = "runtime-benchmarks")]
@@ -1404,6 +1428,8 @@ parameter_types! {
 
 impl pallet_revive::Config for Runtime {
 	type Time = Timestamp;
+	// Zero until every eth-rpc that serves the chain reads receipt data V2.
+	type MaxOutsideFrameLogs = ConstU32<0>;
 	type Balance = Balance;
 	type Currency = Balances;
 	type RuntimeEvent = RuntimeEvent;
@@ -1412,13 +1438,16 @@ impl pallet_revive::Config for Runtime {
 	type DepositPerItem = DepositPerItem;
 	type DepositPerChildTrieItem = DepositPerChildTrieItem;
 	type DepositPerByte = DepositPerByte;
-	// TODO(#840): use `weights::pallet_revive::WeightInfo` here
-	type WeightInfo = pallet_revive::weights::SubstrateWeight<Self>;
+	type WeightInfo = weights::pallet_revive::WeightInfo<Runtime>;
 	type Precompiles = (
-		ERC20<Self, InlineIdConfig<0x120>, TrustBackedAssetsInstance>,
-		// We will add ForeignAssetsInstance at <0x220> once we have Location to Id mapping
-		// ERC20<Self, InlineIdConfig<0x220>, ForeignAssetsInstance>,
-		ERC20<Self, InlineIdConfig<0x320>, PoolAssetsInstance>,
+		ERC20<Self, InlineIdConfig<{ TRUST_BACKED_ASSETS_PRECOMPILE }>, TrustBackedAssetsInstance>,
+		// We will add ForeignAssetsInstance once we wire the Location to Id mapping
+		// ERC20<
+		// 	Self,
+		// 	ForeignIdConfig<{ FOREIGN_ASSETS_PRECOMPILE }, Self, ForeignAssetsInstance>,
+		// 	ForeignAssetsInstance,
+		// >,
+		ERC20<Self, InlineIdConfig<{ POOL_ASSETS_PRECOMPILE }>, PoolAssetsInstance>,
 		XcmPrecompile<Self>,
 		PersonhoodCheck<Self>,
 		ScarcityCollection<Self, 0x0520>,
@@ -3146,104 +3175,19 @@ pub type GenericUncheckedExtrinsic = generic::UncheckedExtrinsic<
 #[allow(missing_docs)]
 pub mod migrations {
 	use super::*;
-	#[cfg(feature = "try-runtime")]
-	use frame_support::ensure;
-	use frame_support::traits::OnRuntimeUpgrade;
-
-	/// Creates the PGAS asset with [`pallet_assets::Pallet::force_create`] from the root origin.
-	///
-	/// Asset creation through `fungibles::Create` must follow `AssetIdAllocator`.
-	/// With `AutoIncAssetId`, this path accepts only `NextAssetId`.
-	/// `force_create` from `ForceOrigin` may pick any unused id instead
-	/// (<https://github.com/paritytech/polkadot-sdk/pull/12378>).
-	///
-	/// `AutoIncAssetId::advance_from` only moves `NextAssetId` past [`PgasAssetId`] when the id is
-	/// at or beyond the sequence, so permissionless asset creation is not affected while
-	/// `NextAssetId` is above it.
-	///
-	/// Idempotent: a no-op if the asset already exists.
-	pub struct ForceCreatePgasAsset;
-	impl OnRuntimeUpgrade for ForceCreatePgasAsset {
-		fn on_runtime_upgrade() -> Weight {
-			const LOG_TARGET: &str = "runtime::asset-hub-paseo::migrations";
-			type AssetsWeightInfo =
-				<Runtime as pallet_assets::Config<TrustBackedAssetsInstance>>::WeightInfo;
-
-			let db_weight = <Runtime as frame_system::Config>::DbWeight::get();
-			let asset_id = PgasAssetId::get();
-
-			if pallet_assets::Asset::<Runtime, TrustBackedAssetsInstance>::contains_key(asset_id) {
-				log::info!(target: LOG_TARGET, "PGAS asset already exists; skipping.");
-				return db_weight.reads(1);
-			}
-
-			// Same asset as `indiv_pallet_pgas::Pallet::do_create_pgas_asset` would create: owned
-			// and administered by `PgasAdmin`, sufficient, with `PgasMinBalance` as the minimum
-			// balance.
-			match Assets::force_create(
-				RuntimeOrigin::root(),
-				asset_id.into(),
-				PgasAdmin::get().into(),
-				true,
-				PgasMinBalance::get(),
-			) {
-				Ok(()) => log::info!(target: LOG_TARGET, "PGAS asset created."),
-				Err(e) => log::error!(target: LOG_TARGET, "failed to create PGAS asset: {e:?}"),
-			}
-
-			// The `contains_key` check above, then `force_create`, whose benchmark covers the
-			// `Asset` insert and `AutoIncAssetId::advance_from`'s `NextAssetId` read and write.
-			db_weight
-				.reads(1)
-				.saturating_add(<AssetsWeightInfo as pallet_assets::WeightInfo>::force_create())
-		}
-
-		#[cfg(feature = "try-runtime")]
-		fn post_upgrade(_state: Vec<u8>) -> Result<(), sp_runtime::TryRuntimeError> {
-			let details =
-				pallet_assets::Asset::<Runtime, TrustBackedAssetsInstance>::get(PgasAssetId::get())
-					.ok_or("PGAS asset must exist after migration")?;
-			ensure!(details.owner == PgasAdmin::get(), "PGAS asset must be owned by `PgasAdmin`");
-			ensure!(details.is_sufficient, "PGAS asset must be sufficient");
-			ensure!(
-				details.min_balance == PgasMinBalance::get(),
-				"PGAS asset must use `PgasMinBalance`"
-			);
-			Ok(())
-		}
-	}
 
 	/// Unreleased migrations. Add new ones here:
-	pub type Unreleased = (
-		pallet_session::migrations::v1::MigrateV0ToV1<
-			Runtime,
-			pallet_session::migrations::v1::InitOffenceSeverity<Runtime>,
-		>,
-		cumulus_pallet_aura_ext::migration::MigrateV0ToV1<Runtime>,
-		cumulus_pallet_xcmp_queue::migration::v7::MigrateV6ToV7<Runtime>,
-		staking::InitiateStakingAsync,
-		pallet_staking_async::migrations::SetWeightedPointsFormulaStartEra<Runtime>,
-		pallet_election_provider_multi_block::signed::migrations::v1::MigrateV0ToV1<Runtime>,
-		ForceCreatePgasAsset,
-		indiv_pallet_scarcity::migration::MigrateV0ToV1<Runtime>,
-		indiv_pallet_scarcity::migration::MigrateV1ToV2<Runtime>,
-		indiv_pallet_dotns_gateway::migration::MigrateV0ToV1<Runtime>,
-		indiv_pallet_nft_claims::migration::MigrateV0ToV1<Runtime>,
-		indiv_pallet_members_subscriber::migration::MigrateV0ToV1<Runtime>,
-	);
+	pub type Unreleased = ();
 
 	/// Migrations/checks that do not need to be versioned and can run on every update.
-	pub type Permanent = pallet_xcm::migration::MigrateToLatestXcmVersion<Runtime>;
+	pub type Permanent =
+		(pallet_xcm::migration::MigrateToLatestXcmVersion<Runtime>, staking::InitiateStakingAsync);
 
 	/// All single block migrations that will run on the next runtime upgrade.
 	pub type SingleBlockMigrations = (Unreleased, Permanent);
 
 	/// MBM migrations to apply on runtime upgrade.
-	pub type MbmMigrations = (
-		indiv_pallet_scarcity::migration::v3::MigrateToLocations<Runtime>,
-		// After the location migration, which reads only the instance of a purse NFT.
-		indiv_pallet_scarcity::migration::v4::MigrateToPledges<Runtime>,
-	);
+	pub type MbmMigrations = (indiv_pallet_scarcity::migration::v4::MigrateToPledges<Runtime>,);
 }
 
 /// Executive: handles dispatch to the various modules.
@@ -3368,16 +3312,13 @@ mod benches {
 		[pallet_conviction_voting, ConvictionVoting]
 		[pallet_referenda, Referenda]
 		[pallet_whitelist, Whitelist]
-		// TODO: uncomment this as soon as https://github.com/polkadot-fellows/runtimes/issues/840 is
-		// resolved
-		//[pallet_revive, Revive]
+		[pallet_revive, Revive]
 		[pallet_bounties, Bounties]
 		[pallet_child_bounties, ChildBounties]
 		[pallet_multi_asset_bounties, MultiAssetBounties]
 		[pallet_asset_rate, AssetRate]
 		[pallet_dap, Dap]
 		[pallet_pgas_allowance, PgasAllowance]
-		[pallet_indices, Indices]
 		[polkadot_runtime_common::claims, Claims]
 
 		// Individuality

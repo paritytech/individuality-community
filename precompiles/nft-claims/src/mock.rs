@@ -111,7 +111,6 @@ where
 #[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
 impl pallet_balances::Config for Test {
 	type AccountStore = System;
-	type MaxFreezes = frame_support::traits::VariantCountOf<RuntimeFreezeReason>;
 }
 
 parameter_types! {
@@ -150,6 +149,8 @@ impl indiv_pallet_scarcity::Config for Test {
 	// These tests store no metadata, so the runtime's ERC-721 policy would never be consulted.
 	type MetadataPolicy = ();
 	type ContractAccounts = ();
+	#[cfg(feature = "runtime-benchmarks")]
+	type BenchmarkHelper = ();
 }
 
 parameter_types! {

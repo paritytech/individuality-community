@@ -78,6 +78,7 @@ mod benches {
 	fn receive_credit_trees(
 		n: Linear<1, { T::MaxTreesPerMessage::get() }>,
 	) -> Result<(), BenchmarkError> {
+		T::BenchmarkHelper::set_unix_time(1_000);
 		NextExpectedSequence::<T>::put(0);
 
 		let batch = batch::<T>(n);
@@ -382,6 +383,7 @@ fn claimable_tree<T: Config>(
 	let proof = binary_merkle_tree::merkle_proof::<BlakeTwo256, _, _>(leaves, leaf_index);
 
 	let timestamp = 1_000;
+	T::BenchmarkHelper::set_unix_time(timestamp.into());
 	CreditTrees::<T>::insert(
 		BLOCK,
 		NftClaimCreditTree { game_index: 1, root: proof.root.into(), leaf_count, timestamp },
