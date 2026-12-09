@@ -76,11 +76,7 @@ fn build_report_with_opinion(
 fn start_game_in_reporting_phase(schedule: &GameSchedule<u32, u128>, accounts: &[AccountId32]) {
 	start_scheduled_game(schedule);
 	for acc in accounts {
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(acc.clone()),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_account(acc.clone()));
 	}
 	advance_to_reporting_phase(schedule);
 }
@@ -225,16 +221,8 @@ fn credit_block_index_keys_the_root_the_credit_lands_in() {
 			..Default::default()
 		};
 		start_scheduled_game(&schedule);
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(BOB),
-			DEFAULT_IDENTIFIER_KEY,
-			None
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
+		assert_ok!(sign_up_with_lite_invite(BOB));
 		advance_to_reporting_phase(&schedule);
 
 		// Pin a deterministic timestamp inside the reporting window, so that the root the
@@ -279,11 +267,7 @@ fn notperson_credit_backfilled_when_attendee_attends() {
 		};
 		start_scheduled_game(&schedule);
 		for acc in [ALICE, BOB, CHARLIE, DAVE] {
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(acc),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(acc));
 		}
 		advance_to_reporting_phase(&schedule);
 
@@ -355,11 +339,7 @@ fn notperson_credit_absent_when_attestee_does_not_attend() {
 		};
 		start_scheduled_game(&schedule);
 		for acc in [ALICE, BOB, CHARLIE] {
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(acc),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(acc));
 		}
 		advance_to_reporting_phase(&schedule);
 
@@ -418,11 +398,7 @@ fn notperson_credit_backfilled_when_attendee_already_attended() {
 		};
 		start_scheduled_game(&schedule);
 		for acc in [ALICE, BOB, CHARLIE, DAVE] {
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(acc),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(acc));
 		}
 		advance_to_reporting_phase(&schedule);
 
@@ -3717,11 +3693,7 @@ mod claim_tenure_credits {
 	}
 
 	fn sign_up(who: &AccountId32) {
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(who.clone()),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_account(who.clone()));
 	}
 
 	/// Signs `who` up for the game, then recognises them as a person.
@@ -3739,7 +3711,7 @@ mod claim_tenure_credits {
 		let id = People::reserve_new_id();
 		let (key, _) = mock_key(id);
 		assert_ok!(People::recognize_personhood(id, Some(key)));
-		set_recognition(who, Recognition::Recognized(id));
+		set_recognition(who, Recognition::Recognized { id, newly_recognized: false });
 		id
 	}
 
@@ -3755,7 +3727,7 @@ mod claim_tenure_credits {
 			.expect("sign-up onboards the account")
 			.recognition
 		{
-			Recognition::Recognized(id) => id,
+			Recognition::Recognized { id, .. } => id,
 			_ => recognise(who),
 		};
 		set_recognition(who, Recognition::Suspended(id));

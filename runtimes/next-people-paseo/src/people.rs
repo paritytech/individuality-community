@@ -39,6 +39,7 @@ use indiv_support::{
 use paseo_runtime_constants::system_parachain::{
 	NextAssetHubParaId, ASSET_HUB_ID, NEXT_ASSET_HUB_ID,
 };
+use polkadot_parachain_primitives::primitives::Sibling;
 use sp_runtime::{
 	traits::{AccountIdConversion, ConstI8, ConstU16},
 	DispatchResult, MultiSignature, MultiSigner, Percent, SaturatedConversion,
@@ -623,9 +624,9 @@ impl indiv_pallet_score::Config for Runtime {
 }
 
 parameter_types! {
+	/// The hold reason of [`V2PlayDeposit`].
 	pub const PlayDepositReason: RuntimeHoldReason =
 		RuntimeHoldReason::Game(indiv_pallet_game::HoldReason::PlayDeposit);
-	pub const PlayDepositDefault: Balance = 2 * UNITS;
 	pub GameAirdropSource: AccountId = PalletId(*b"pop/gads").into_account_truncating();
 	/// The player allowance before `PlayerStatementLimit` became a dynamic parameter.
 	pub PlayerStatementLimitBeforeV2: StatementAllowance = StatementAllowance {
@@ -633,6 +634,16 @@ parameter_types! {
 		max_count: 1_000_000,
 	};
 }
+
+/// The play deposit of storage version 2 of the game, which the game's migration to version 3
+/// releases.
+pub type V2PlayDeposit = HoldConsideration<
+	AccountId,
+	Balances,
+	PlayDepositReason,
+	sp_runtime::traits::Identity,
+	Balance,
+>;
 
 impl indiv_pallet_game::Config for Runtime {
 	const TESTNET: bool = true;
@@ -652,19 +663,8 @@ impl indiv_pallet_game::Config for Runtime {
 	#[cfg(feature = "runtime-benchmarks")]
 	type MaxRounds = ConstU32<10>;
 	type ManagerOrigin = EnsureRoot<Self::AccountId>;
-	type InviteIssuer = EnsureRoot<Self::AccountId>;
 	type EnsureLiteAlias = indiv_pallet_people_lite::EnsureLiteAliasInContext<Runtime>;
 	type NonPlayingKickoutTime = ConstU32<{ 90 * DAYS }>;
-	type NativeFungible = Balances;
-	type PlayDeposit = HoldConsideration<
-		AccountId,
-		Balances,
-		PlayDepositReason,
-		sp_runtime::traits::Identity,
-		Balance,
-	>;
-	type DefaultPlayDeposit = PlayDepositDefault;
-	type TicketSignature = MultiSignature;
 	type MaxGameSchedules = ConstU32<12>;
 	type MaxAttendanceHistoryDepth = ConstU32<12>;
 	type NftClaimCredits = NftCredits;
@@ -1193,25 +1193,18 @@ impl GamePalletBenchmarkHelper {
 impl
 	indiv_pallet_game::BenchmarkHelper<
 		Signature,
-		MultiSignature,
-		AccountId,
 		AccountId,
 		<Runtime as pallet_assets::Config>::AssetId,
 	> for GamePalletBenchmarkHelper
 {
+	type V2PlayDepositFootprint = Balance;
+	type V2PlayDeposit = V2PlayDeposit;
+
 	fn create_account(seed: u64) -> AccountId {
 		Self::create_account_id(seed)
 	}
 
 	fn sign_account(seed: u64, msg: &[u8]) -> Signature {
-		Self::sign(seed, msg)
-	}
-
-	fn create_ticket(seed: u64) -> AccountId {
-		Self::create_account_id(seed)
-	}
-
-	fn sign_ticket(seed: u64, msg: &[u8]) -> MultiSignature {
 		Self::sign(seed, msg)
 	}
 
@@ -1222,12 +1215,6 @@ impl
 	fn set_time(now: core::time::Duration) {
 		// We don't call `set_timestamp` directly because it triggers checks such as aura slot
 		pallet_timestamp::Now::<Runtime>::put(now.as_millis() as u64);
-	}
-
-	fn fund_account(acc: AccountId) {
-		use frame_support::traits::Currency;
-		let balance = 1_000_000_000_000_000u128;
-		let _ = Balances::make_free_balance_be(&acc, balance);
 	}
 
 	fn airdrop_asset_id() -> <Runtime as pallet_assets::Config>::AssetId {
@@ -1339,17 +1326,14 @@ impl indiv_pallet_people_lite::Config for Runtime {
 }
 
 parameter_types! {
-	pub const MinUsernameLength: u32 = 6;
 	pub const PersonAuthDuration: u32 = 2 * 24 * 60 * 60; // 2 days
 	pub const MinPersonAuthUpdateInterval: u32 = 24 * 60 * 60; // 1 day
-	pub const MaxReservationQueueLength: u32 = 10;
 }
 
 impl indiv_pallet_resources::Config for Runtime {
 	type WeightInfo = weights::indiv_pallet_resources::WeightInfo<Runtime>;
 	type Suffix = NetworkSuffix;
 	type MemberService = Members;
-	type MinUsernameLength = MinUsernameLength;
 	type PersonAuthDuration = PersonAuthDuration;
 	type AccountsApiAllowance = AccountsApiAllowance;
 	type StmtStoreSlotsPerPeriod = StmtStoreSlotsPerPeriod;
@@ -1369,8 +1353,6 @@ impl indiv_pallet_resources::Config for Runtime {
 	type OnStmtStoreSlotCleared = ClearStmtStoreHolderUsage;
 	type LitePersonStatementLimit = LitePersonStatementLimit;
 	type PersonStatementLimit = PersonStatementLimit;
-	type MaxReservationQueueLength = MaxReservationQueueLength;
-	type ManagerOrigin = EnsureRoot<AccountId>;
 	type LongTermStoragePeriodDuration = LongTermStoragePeriodDuration;
 	type LongTermStorageGraceWindow = LongTermStorageGraceWindow;
 	type LongTermStorageClaimsPerPeriod = LongTermStorageClaimsPerPeriod;
@@ -1721,14 +1703,20 @@ impl indiv_pallet_coinage::Config for Runtime {
 	type CoinFailureLockPeriod = ConstU64<60>;
 }
 
-/// Origin check that validates the caller is a sibling parachain and extracts its `ParaId`.
+/// Resolves the `ParaId` of a sibling parachain from its native origin or its signed sovereign
+/// account. A `Transact` with `OriginKind::SovereignAccount`, which `MembersSubscriber` sends,
+/// arrives as the signed sovereign account.
 pub struct EnsureSiblingParachain;
 impl frame_support::traits::EnsureOrigin<RuntimeOrigin> for EnsureSiblingParachain {
 	type Success = cumulus_primitives_core::ParaId;
 
 	fn try_origin(o: RuntimeOrigin) -> Result<Self::Success, RuntimeOrigin> {
+		if let Ok(cumulus_pallet_xcm::Origin::SiblingParachain(id)) = o.clone().into() {
+			return Ok(id);
+		}
 		match o.clone().into() {
-			Ok(cumulus_pallet_xcm::Origin::SiblingParachain(id)) => Ok(id),
+			Ok(frame_system::RawOrigin::Signed(who)) =>
+				Sibling::try_from_account(&who).map(Into::into).ok_or(o),
 			_ => Err(o),
 		}
 	}
@@ -1754,7 +1742,7 @@ impl indiv_pallet_members_notifier::Config for Runtime {
 	type MaxCollections = ConstU32<100>;
 	type UpdateTriggerBlocks = ConstU32<1>;
 	type UpdateTriggerThreshold = ConstU32<1>;
-	type RequestReplayRemoteWeight = ConstantWeight;
+	type RequestReplayRemoteWeight = MembersReplayRemoteWeight;
 	type OffchainWorkerInterval = ConstU32<1>;
 	type StuckBatchTimeout = ConstU32<100>;
 	type ReplayCooldownSeconds = ConstU64<60>;
@@ -1763,7 +1751,13 @@ impl indiv_pallet_members_notifier::Config for Runtime {
 }
 
 parameter_types! {
-	pub ConstantWeight: Weight = Weight::from_parts(10_000, 0);
+	/// Marginal cost of one ring root in a `process_ring_updates` batch on the subscriber chain.
+	/// `request_replay` charges it per requested index. It excludes the fixed cost of a batch.
+	///
+	/// Derived from the `process_ring_updates` weight on Asset Hub: the per-update execution term,
+	/// one `RingRoots` read and write, and the per-update proof size. Rounded up. Re-derive it
+	/// whenever the subscriber chain's `indiv_pallet_members_subscriber` weights are regenerated.
+	pub MembersReplayRemoteWeight: Weight = Weight::from_parts(1_350_000_000, 3_500);
 }
 
 /// Pallet index of `MembersSubscriber` in next-asset-hub-paseo's `construct_runtime!`.

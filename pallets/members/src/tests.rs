@@ -664,7 +664,7 @@ mod removal_session_tests {
 	}
 
 	#[test]
-	fn remove_suspended_keys_clears_root_and_increments_revision() {
+	fn remove_suspended_keys_clears_root_and_notifies_next_revision() {
 		TestExt::new().execute_with(|| {
 			create_test_collection(TEST_IDENTIFIER, 5);
 			let members = generate_members(TEST_IDENTIFIER, 1, 10);
@@ -683,6 +683,7 @@ mod removal_session_tests {
 				Root::<Test>::get(TEST_IDENTIFIER, 0).expect("root should exist after build_ring");
 			assert!(!root_before.root.is_empty(), "root should have members after build_ring");
 			let revision_before = root_before.revision;
+			take_ring_root_changes();
 
 			// Find an included member to remove
 			let included_member = members
@@ -716,6 +717,16 @@ mod removal_session_tests {
 				root_after.revision,
 				revision_before + 1,
 				"revision should be incremented after removing suspended keys"
+			);
+
+			// `OnRingRootChange` receives the empty root before the ring is rebuilt.
+			assert_eq!(
+				take_ring_root_changes(),
+				vec![(
+					TEST_IDENTIFIER,
+					0,
+					RingRootOp::Built { revision: root_after.revision, root: root_after.root }
+				)]
 			);
 
 			// Ring should be marked as stale for rebuild
@@ -798,7 +809,8 @@ mod removal_session_tests {
 		TestExt::new().execute_with(|| {
 			// Setup: create a collection, onboard members, and build the ring.
 			let members = setup_collection_with_built_ring(TEST_IDENTIFIER, 10);
-			assert!(Root::<Test>::contains_key(TEST_IDENTIFIER, 0));
+			let root_before = Root::<Test>::get(TEST_IDENTIFIER, 0).expect("ring is built");
+			take_ring_root_changes();
 
 			// StaleRings should be clear after a successful build.
 			assert!(!StaleRings::<Test>::contains_key(TEST_IDENTIFIER, 0));
@@ -833,6 +845,54 @@ mod removal_session_tests {
 				!StaleRings::<Test>::contains_key(TEST_IDENTIFIER, 0),
 				"empty ring should not be marked as stale"
 			);
+
+			// A ring without members is not rebuilt, so only `remove_suspended_keys` reports it to
+			// `OnRingRootChange`.
+			let root_after = Root::<Test>::get(TEST_IDENTIFIER, 0).expect("root is kept");
+			assert!(root_after.root.is_empty());
+			assert_eq!(root_after.revision, root_before.revision + 1);
+			assert_eq!(
+				take_ring_root_changes(),
+				vec![(
+					TEST_IDENTIFIER,
+					0,
+					RingRootOp::Built { revision: root_after.revision, root: root_after.root }
+				)]
+			);
+
+			// The old root stays valid for the retention period.
+			assert_eq!(
+				OldRoots::<Test>::get((TEST_IDENTIFIER, 0, BigEndianU32(root_before.revision)))
+					.map(|old| old.root),
+				Some(root_before.root)
+			);
+		});
+	}
+
+	#[test]
+	fn remove_suspended_keys_without_root_does_not_notify() {
+		TestExt::new().execute_with(|| {
+			create_test_collection(TEST_IDENTIFIER, 5);
+			let members = generate_members(TEST_IDENTIFIER, 1, 10);
+			// Onboarding moves the members into the ring but does not build a root.
+			assert_ok!(MembersPallet::onboard_members(&TEST_IDENTIFIER, false));
+			assert!(!Root::<Test>::contains_key(TEST_IDENTIFIER, 0));
+
+			let (suspended, _) = members[0];
+			assert!(matches!(
+				Members::<Test>::get(TEST_IDENTIFIER, suspended),
+				Some(RingPosition::Included { ring_index: 0, .. })
+			));
+			assert_ok!(<MembersPallet as FlexibleMembers>::start_removal_session(&TEST_IDENTIFIER));
+			assert_ok!(<MembersPallet as FlexibleMembers>::remove_members(
+				&TEST_IDENTIFIER,
+				&[suspended]
+			));
+			assert_ok!(<MembersPallet as FlexibleMembers>::end_removal_session(&TEST_IDENTIFIER));
+			MembersPallet::remove_suspended_keys(&TEST_IDENTIFIER, 0);
+
+			assert!(!Root::<Test>::contains_key(TEST_IDENTIFIER, 0));
+			assert_eq!(take_ring_root_changes(), vec![]);
 		});
 	}
 }

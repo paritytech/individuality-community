@@ -5,7 +5,7 @@ How an end user interacts with components (pallets, calls, etc.) of Individualit
 These are the **open** calls — anyone with a signed account can make them, no
 privileged origin required. They are the counterpart to the privileged calls in
 [operations.md](./operations.md): operators set things up (schedule a game, run
-an airdrop, grant invites), and users take part with the calls below.
+an airdrop), and users take part with the calls below.
 
 This is a non-exhaustive overview. For full signatures and parameters, read the
 pallet docs (see [Reference](#reference)).
@@ -14,17 +14,15 @@ pallet docs (see [Reference](#reference)).
 
 Pallet: `pallets/game`.
 
-- `sign_up_with_invite` / `sign_up_with_account` / `sign_up_with_account_lite_invite` - sign up
-  for the next game as an account-based player for the first time or after being archived by using
-  an invite / paying a deposit / using a lite person alias.
-- `sign_up_with_account` - sign up for the next game as an active account-based player (for a first
-  time signup and for an archived player the deposit will be charged, and the user may prefer using
-  `sign_up_with_invite` and `sign_up_with_account_lite_invite` to avoid paying a deposit).
+- `sign_up_with_account_lite_invite` - sign up for the next game as an account-based player for the
+  first time or after being archived, using a lite person alias.
+- `sign_up_with_account` - sign up for the next game as an active account-based player. A new or
+  archived account must use `sign_up_with_account_lite_invite`.
 - `sign_up_with_alias` - sign up for the next game using full personhood provided from another DIM.
 - `unregister` — leave the next game while it still accepts sign-ups.
 - `report` — report your result during the reporting phase.
 - `claim_airdrop` — claim a prize from a game-linked airdrop.
-- `offboard` — leave and reclaim any deposit once you are done.
+- `offboard` — leave once you are done.
 
 ## Verify someone (attest)
 
@@ -40,15 +38,6 @@ Pallet: `pallets/people-lite`.
 
 - `set_alias_account` — bind an account to your personhood alias.
 - `unset_alias_account` — remove that binding.
-
-## Distribute invites
-
-Pallet: `pallets/game`.
-
-Once an operator grants you invites (`grant_invites`), you hand them out:
-
-- `set_invite_ticket` — issue an invite ticket to someone.
-- `cancel_invite_ticket` — revoke a ticket you issued.
 
 ## Coins
 

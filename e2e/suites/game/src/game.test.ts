@@ -16,7 +16,9 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
-import { chainNow, connect, devSigner, type Submit, type Sudo, submitters } from "./chain.ts";
+import type { PolkadotSigner } from "polkadot-api";
+
+import { addressOf, chainNow, connect, devSigner, type Submit, type Sudo, submitters } from "./chain.ts";
 import {
   CLOCK_TICK,
   FIRST_OFFSET,
@@ -27,7 +29,6 @@ import {
   SPACING,
   scheduleGames,
   setPhases,
-  setPlayDeposit,
   signUp,
 } from "./drive.ts";
 import { RUN_ZOMBIENET_TESTS } from "./env.ts";
@@ -108,13 +109,15 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("game offchain worker drives the game stat
   let monitor: Monitor;
   let sudo: Sudo;
   let submit: Submit;
+  /** The sudo account, which is also the player. */
+  let alice: PolkadotSigner;
   /** `Game::MinStepPhaseDuration`, read from the chain so the suite follows the runtime's own rules. */
   let minStepPhaseDuration: number;
 
   beforeAll(async () => {
     chain = connect();
-    const signer = devSigner("//Alice");
-    ({ sudo, submit } = submitters(chain.api, signer));
+    alice = devSigner("//Alice");
+    ({ sudo, submit } = submitters(chain.api, alice));
 
     // Raising the log level over RPC avoids editing the tracked zombienet network.toml
     try {
@@ -132,7 +135,6 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("game offchain worker drives the game stat
     expect(existing, "a game is already running; wait for it to finish or cancel it").toBe(undefined);
 
     await setPhases(chain.api, sudo, minStepPhaseDuration);
-    await setPlayDeposit(chain.api, sudo);
   }, 120 * SECOND);
 
   afterAll(async () => {
@@ -162,7 +164,7 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("game offchain worker drives the game stat
       const now = await chainNow(chain.api);
       await scheduleGames(chain.api, sudo, playTimes(now, 1));
 
-      await expectFullGame(monitor, before + 1, () => signUp(chain.api, submit));
+      await expectFullGame(monitor, before + 1, () => signUp(chain.api, submit, sudo, addressOf(alice)));
 
       const history = await chain.api.query.Game.GameHistory.getValue(before + 1);
       expect(history, "the finished game is recorded in GameHistory").not.toBe(undefined);
@@ -188,7 +190,9 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("game offchain worker drives the game stat
       await scheduleGames(chain.api, sudo, playTimes(now, 3));
 
       for (let offset = 1; offset <= 3; offset += 1) {
-        await expectFullGame(monitor, before + offset, () => signUp(chain.api, submit));
+        await expectFullGame(monitor, before + offset, () =>
+          signUp(chain.api, submit, sudo, addressOf(alice)),
+        );
       }
 
       const schedules = await chain.api.query.Game.GameSchedules.getValue();
@@ -211,7 +215,9 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("game offchain worker drives the game stat
       await scheduleGames(chain.api, sudo, playTimes(now, 2, phases, CLOCK_TICK));
 
       for (let offset = 1; offset <= 2; offset += 1) {
-        await expectFullGame(monitor, before + offset, () => signUp(chain.api, submit));
+        await expectFullGame(monitor, before + offset, () =>
+          signUp(chain.api, submit, sudo, addressOf(alice)),
+        );
       }
 
       const schedules = await chain.api.query.Game.GameSchedules.getValue();

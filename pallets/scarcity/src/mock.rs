@@ -119,6 +119,8 @@ impl crate::Config for Test {
 	type MetadataPolicy = RejectReservedValue;
 	type ContractAccounts = MockContracts;
 	type DelegateSigners = MockDelegateSigners;
+	#[cfg(feature = "runtime-benchmarks")]
+	type BenchmarkHelper = ();
 }
 
 parameter_types! {

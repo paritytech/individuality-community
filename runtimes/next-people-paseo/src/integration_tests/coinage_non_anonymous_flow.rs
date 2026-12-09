@@ -54,7 +54,7 @@ fn build_unload_fee_from_output_ext(
 
 	// 1. Calculate the inherited implication hash
 	let rest_ext_for_implication = (
-		(tx_ext.0 .0 .9.clone(), tx_ext.0 .0 .10.clone()),
+		(tx_ext.0 .0 .8.clone(), tx_ext.0 .0 .9.clone(), tx_ext.0 .0 .10.clone()),
 		tx_ext.0 .1.clone(),
 		tx_ext.0 .2.clone(),
 		tx_ext.0 .3.clone(),
@@ -140,7 +140,7 @@ fn build_unload_fee_from_output_ext(
 	};
 
 	// 4. Update the extension (Index 0.0.7)
-	tx_ext.0 .0 .8 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(info));
+	tx_ext.0 .0 .7 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(info));
 
 	finalize_uxt(call, tx_ext)
 }

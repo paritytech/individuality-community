@@ -329,9 +329,8 @@ pub mod v3 {
 /// cover. The shortfall is one encoded `Pledge` per instance, at most the number of instances
 /// minted before the upgrade, and it ends when the instance burns.
 ///
-/// The migration runs in `pallet-migrations` and translates one NFT per step. Schedule it after
-/// [`v3::MigrateToLocations`] in the runtime's multi-block migrations, so a chain at version 2
-/// reaches version 4 in one upgrade.
+/// The migration runs in `pallet-migrations` on a chain at version 3 and translates one NFT per
+/// step. On a chain at version 2, schedule it after [`v3::MigrateToLocations`].
 pub mod v4 {
 	use super::*;
 	use crate::WeightInfo;
