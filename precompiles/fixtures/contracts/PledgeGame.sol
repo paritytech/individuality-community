@@ -21,27 +21,35 @@ import "../../scarcity/sol/IScarcityCollection.sol";
 /// @title PledgeGame
 /// @notice A winner-takes-all round staked with pledges. Each player pledges a token to this
 /// contract, anyone reports the pledge with `join`, and the operator settles: the winner's stake
-/// is released and every other stake moves to the winner.
+/// is released and every other stake goes to the winner, who seizes it as delegate or claims it
+/// from this contract.
 /// @dev The tokens never leave their holders' keys before settlement, so the contract keeps no
 /// custody until then. A round that is never settled ends when the pledges expire, and the players
 /// keep their stakes. The operator settles in one of two ways:
-/// - `settle` seizes each other stake into an empty key the winner named, one key per prize,
-///   because a purse key holds one token.
+/// - `settle` names the winner's stake key the delegate of each other stake. The winner then
+///   seizes each prize fee-less into a fresh key, so it names no keys in advance.
 /// - `settleIntoCustody` seizes each other stake into this contract, which holds any number, and
 ///   the winner takes each prize out with `claimPrize`. The winner names no keys in advance.
 /// The contract follows the rules `IScarcityCollection` sets for contracts that take pledges:
-/// - `join` counts a token only when the pledge names this contract and outlives `deadline`.
+/// - `join` counts a token only when the pledge names this contract and outlives `deadline` by
+///   more than `CLAIM_WINDOW`.
+/// - `join` counts a token only while it has a feeless move left, which the winner's seize spends.
 /// - `join` credits `ownerOf`, never `msg.sender`, so a front-run `join` credits the holder.
-/// - Settlement runs while every pledge still has effect, or it reverts as a whole.
+/// - Settlement runs while every pledge still has effect, or it reverts as a whole. After `settle`,
+///   the winner seizes before the pledges expire, or the losers keep their stakes. A round settled
+///   by `deadline` leaves the winner `CLAIM_WINDOW` to seize.
 /// A fixture: it accepts one collection, fixed at deployment, and keeps no other record.
 /// @custom:security-contact admin@parity.io
 contract PledgeGame {
     /// @notice The most stakes one round holds, which bounds `settle`.
     uint256 public constant MAX_STAKES = 8;
+    /// @notice The seconds the winner has to seize the prizes of a round settled at `deadline`.
+    uint64 public constant CLAIM_WINDOW = 5 minutes;
 
     /// @notice The collection whose tokens this round takes.
     IScarcityCollection public immutable collection;
-    /// @notice The Unix second by which the round settles. A stake's pledge must outlive it.
+    /// @notice The Unix second by which the round settles. A stake's pledge must outlive it by
+    /// more than `CLAIM_WINDOW`.
     uint64 public immutable deadline;
     /// @notice The account that settles the round.
     address public immutable operator;
@@ -57,8 +65,10 @@ contract PledgeGame {
 
     /// @notice The token's pledge does not name this contract.
     error NotPledgedHere();
-    /// @notice The token's pledge ends before the round can settle.
+    /// @notice The token's pledge ends before the round can settle and the winner can seize.
     error PledgeTooShort();
+    /// @notice The token has no feeless move left for the winner's seize.
+    error NoFeelessMove();
     /// @notice The token already counts as a stake.
     error AlreadyJoined();
     /// @notice The round holds `MAX_STAKES` stakes.
@@ -69,8 +79,6 @@ contract PledgeGame {
     error NotOperator();
     /// @notice The winning token is not a stake of this round.
     error UnknownStake();
-    /// @notice `settle` needs one prize key per stake other than the winner's.
-    error WrongPrizeKeyCount();
     /// @notice Only the winner of a round settled into custody may claim a prize.
     error NotWinner();
 
@@ -84,7 +92,8 @@ contract PledgeGame {
 
     /// @notice Count a token pledged to this contract as a stake of its holder.
     /// @dev Anyone may call, because the pledge is the holder's consent and the credit goes to
-    /// `ownerOf`.
+    /// `ownerOf`. The holder cannot move a pledged token, so a feeless move that is left now is
+    /// still left when the winner seizes.
     /// @param tokenId The pledged token.
     function join(uint256 tokenId) external {
         if (settled) revert Settled();
@@ -92,29 +101,32 @@ contract PledgeGame {
         if (stakes.length == MAX_STAKES) revert Full();
         (address pledgee, uint64 until) = collection.pledgeOf(tokenId);
         if (pledgee != address(this)) revert NotPledgedHere();
-        if (until <= deadline) revert PledgeTooShort();
+        if (until <= deadline + CLAIM_WINDOW) revert PledgeTooShort();
+        (,,,, uint16 feelessMovesLeft) = collection.instanceInfo(tokenId);
+        if (feelessMovesLeft == 0) revert NoFeelessMove();
         stakerOf[tokenId] = collection.ownerOf(tokenId);
         stakes.push(tokenId);
     }
 
-    /// @notice Release the winner's stake and move every other stake to the winner's prize keys.
-    /// @dev Each loser's stake moves through `seize`, the pledgee's move.
+    /// @notice Release the winner's stake and name the winner's stake key the delegate of every
+    /// other stake.
+    /// @dev The winner's key holds its own stake, so it cannot receive a prize. As delegate it
+    /// seizes each prize into a fresh key with the native fee-less call, while the pledges last.
+    /// Reverts for a winner that is a contract, which cannot sign that call; `settleIntoCustody`
+    /// serves such a winner.
     /// @param winningToken The stake whose holder wins.
-    /// @param prizeKeys Empty keys of the winner, one per other stake, in join order.
-    function settle(uint256 winningToken, address[] calldata prizeKeys) external {
+    function settle(uint256 winningToken) external {
         if (msg.sender != operator) revert NotOperator();
         if (settled) revert Settled();
-        if (stakerOf[winningToken] == address(0)) revert UnknownStake();
-        if (prizeKeys.length != stakes.length - 1) revert WrongPrizeKeyCount();
+        address staker = stakerOf[winningToken];
+        if (staker == address(0)) revert UnknownStake();
         settled = true;
-        uint256 next;
         for (uint256 i; i < stakes.length; ++i) {
             uint256 token = stakes[i];
             if (token == winningToken) {
                 collection.release(token);
             } else {
-                collection.seize(token, prizeKeys[next]);
-                ++next;
+                collection.setDelegate(token, staker);
             }
         }
     }

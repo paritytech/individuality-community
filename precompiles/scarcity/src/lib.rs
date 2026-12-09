@@ -85,6 +85,15 @@
 //! `Transfer`, and an expiry emits nothing, so a consumer reads `locked()` or `pledgeOf()` rather
 //! than following the lock events.
 //!
+//! The pledgee can name a delegate with `setDelegate`. The delegate seizes the token natively and
+//! fee-less, with its own key, into an empty key or a contract it picks. That seize emits no log
+//! either, and no function reports the delegate: the pallet's `PledgeDelegated` event does. The
+//! precompile identifies the delegate by its address, like the pledgee. `setDelegate` stores the
+//! account the address resolves to, and [`ReviveDelegates`] lets the key that has the address sign
+//! the seize. A holder address read from `ownerOf` therefore names the holder's purse key, also
+//! after a reap removed the registration of that key. `setDelegate` refuses a contract, because
+//! no contract signs the native seize.
+//!
 //! `name()`, `symbol()`, `tokenURI()`, ERC-7572 `contractURI()` and ERC-2981 `royaltyInfo()`
 //! read reserved metadata keys rather than dedicated pallet fields, so a collection opts into
 //! each by writing the key. A key that is unset, or set to something the method cannot use,
@@ -231,7 +240,7 @@ use core::{marker::PhantomData, num::NonZero};
 
 use frame_support::traits::Get;
 use indiv_pallet_scarcity::{
-	CollectionId, CollectionMetadata, Collections, ContractAccounts, ContractNfts,
+	CollectionId, CollectionMetadata, Collections, ContractAccounts, ContractNfts, DelegateSigners,
 	Error as ScarcityError, InstanceId, InstanceMetadata, ItemMetadata, MetadataKeyOf,
 	MetadataValueOf, NftOf, NftsByOwner, Transferability,
 };
@@ -357,6 +366,9 @@ pub const ERR_CONTRACT_HOLDING: &str =
 /// Revert reason when the holder moves a token that carries a pledge with effect.
 pub const ERR_PLEDGED: &str =
 	"token is pledged: only the pledgee can move it until the pledge ends";
+/// Revert reason when a pledgee names a contract as its delegate.
+pub const ERR_CONTRACT_DELEGATE: &str =
+	"delegate is a contract: the delegate signs the native seize, which a contract cannot";
 
 /// Registers a purse key's address when an instance arrives at it, for `indiv-pallet-scarcity`'s
 /// [`OnPurseOccupied`](indiv_pallet_scarcity::OnPurseOccupied) hook.
@@ -375,10 +387,11 @@ pub const ERR_PLEDGED: &str =
 /// Growth is one entry per occupation that reaches a fresh key, over mints and both moves. A mint
 /// is gated by the instance deposit, which is refunded on burn, so mint-and-burn cycles
 /// accumulate entries against one recycled deposit; the claims path is bounded by its tree
-/// leaves, each claimable once. The holder move is gated by neither, because it is fee-less, so a
-/// token walking through fresh keys writes an unpaid entry at every hop. That is the price of the
-/// alternative: an unregistered holder reads as holding nothing under `balanceOf`, and its
-/// address resolves to a different account, so any call taking a holder address is misdirected.
+/// leaves, each claimable once. The holder's transfer and the delegate's seize are gated by
+/// neither, because they are fee-less, so a token walking through fresh keys writes an unpaid
+/// entry at every hop. That is the price of the alternative: an unregistered holder reads as
+/// holding nothing under `balanceOf`, and its address resolves to a different account, so any
+/// call taking a holder address is misdirected.
 ///
 /// A runtime opts out by wiring `()`; this deliberately does not consult `AutoMap`, which
 /// governs account-driven registration rather than this.
@@ -426,6 +439,23 @@ where
 			Err(error) if error == pallet_revive::Error::<T>::DuplicateContract.into() => {},
 			Err(error) => panic!("cannot make {address:?} a benchmark contract: {error:?}"),
 		}
+	}
+}
+
+/// Answers `indiv-pallet-scarcity`'s `DelegateSigners` from `pallet-revive`: a signer acts as the
+/// delegate when both accounts have the same address.
+///
+/// `setDelegate` stores the account that the delegate address resolves to. For the address of a
+/// native key without a registration, that is the fallback account, which the key cannot sign
+/// for. The account of the key has the same address, so the key acts as the delegate.
+pub struct ReviveDelegates<T>(PhantomData<T>);
+
+impl<T> DelegateSigners<T::AccountId> for ReviveDelegates<T>
+where
+	T: pallet_revive::Config,
+{
+	fn is_signer(delegate: &T::AccountId, signer: &T::AccountId) -> bool {
+		same_address::<T>(delegate, signer)
 	}
 }
 
@@ -496,6 +526,12 @@ fn revert_scarcity<T: indiv_pallet_scarcity::Config>(e: DispatchError) -> Error 
 
 fn account_of<T: pallet_revive::Config>(address: &Address) -> T::AccountId {
 	<T as pallet_revive::Config>::AddressMapper::to_account_id(&H160(address.into_array()))
+}
+
+/// Whether `a` and `b` have the same address, as an unmapped key and the fallback account of its
+/// address do.
+fn same_address<T: pallet_revive::Config>(a: &T::AccountId, b: &T::AccountId) -> bool {
+	a == b || address_of::<T>(a) == address_of::<T>(b)
 }
 
 const LOG_TARGET: &str = "runtime::scarcity-precompile";

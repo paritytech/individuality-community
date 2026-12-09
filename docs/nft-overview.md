@@ -392,7 +392,7 @@ A game needs to hold or take players' NFTs. A purse key holds only one, so contr
 
 - The **holder** calls `pledge(tokenId, pledgee, until)`, natively and fee-less or through the precompile. It gives the pledgee, for example a game contract, the right to seize the NFT until `until`, at most 30 days ahead.
 - The NFT stays at the holder's key. Until `until` the holder cannot move or burn it, and cannot revoke the pledge.
-- The pledgee can `seize` the NFT into an empty key or `release` it. It can also name a delegate (`setDelegate`) that seizes fee-less with its own key, for example the winner of a match.
+- The pledgee can `seize` the NFT into an empty key or a contract, or `release` it. It can also name a delegate (`setDelegate`) that seizes fee-less with its own key, for example the winner of a match.
 - The pledge lapses by itself at `until`. Any move clears it, including the collection owner's force-transfer and force-burn, which ignore pledges.
 - A pledge is not an approval: the pledgee cannot call `transferFrom`. Contracts read it with `pledgeOf`.
 - Use: a player stakes an item without handing it over. The game seizes it, for example if the player loses, and otherwise releases it.

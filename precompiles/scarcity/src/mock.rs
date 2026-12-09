@@ -95,6 +95,7 @@ impl indiv_pallet_scarcity::Config for Test {
 	type OnPurseOccupied = crate::MapPurseKey<Test>;
 	type MetadataPolicy = crate::Erc721MetadataPolicy<Test>;
 	type ContractAccounts = crate::ReviveContracts<Test>;
+	type DelegateSigners = crate::ReviveDelegates<Test>;
 	#[cfg(feature = "runtime-benchmarks")]
 	type BenchmarkHelper = ();
 }

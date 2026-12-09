@@ -107,6 +107,8 @@ where
 			IScarcityCollectionCalls::pledge(call) => Self::pledge(collection, call, env),
 			IScarcityCollectionCalls::seize(call) => Self::seize(collection, call, env),
 			IScarcityCollectionCalls::release(call) => Self::release(collection, call, env),
+			IScarcityCollectionCalls::setDelegate(call) =>
+				Self::set_delegate(collection, call, env),
 			// Approvals: unsupported by the purse model, see the crate documentation.
 			IScarcityCollectionCalls::approve(_) |
 			IScarcityCollectionCalls::setApprovalForAll(_) => {
@@ -221,6 +223,7 @@ pub(crate) fn is_mutating(input: &IScarcityCollectionCalls) -> bool {
 		IScarcityCollectionCalls::pledge(_) |
 		IScarcityCollectionCalls::seize(_) |
 		IScarcityCollectionCalls::release(_) |
+		IScarcityCollectionCalls::setDelegate(_) |
 		IScarcityCollectionCalls::approve(_) |
 		IScarcityCollectionCalls::setApprovalForAll(_) |
 		IScarcityCollectionCalls::defineItem(_) |
@@ -774,6 +777,32 @@ where
 		Ok(Vec::new())
 	}
 
+	/// Name the account that may seize a pledged token fee-less, on its pledgee's authority.
+	///
+	/// Refuses a contract, because the delegate signs the native seize and no contract signs.
+	fn set_delegate(
+		collection: CollectionId,
+		call: &IScarcityCollection::setDelegateCall,
+		env: &mut impl Ext<T = T>,
+	) -> Result<Vec<u8>, Error> {
+		// Collection-membership validation reads, the delegate's reverse address mapping, its
+		// contract entry and the clock.
+		charge_reads(env, 5)?;
+		let (_, nft) = live_instance::<T>(collection, &call.tokenId)?;
+		let pledgee = Self::ensure_pledgee(&nft, env)?;
+		let delegate = (call.delegate != Address::ZERO).then(|| account_of::<T>(&call.delegate));
+		if delegate
+			.as_ref()
+			.is_some_and(<T as indiv_pallet_scarcity::Config>::ContractAccounts::is_contract)
+		{
+			return Err(revert(ERR_CONTRACT_DELEGATE));
+		}
+		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::set_delegate())?;
+		Scarcity::<T>::do_set_delegate(&pledgee, nft.instance, delegate)
+			.map_err(revert_scarcity::<T>)?;
+		Ok(Vec::new())
+	}
+
 	/// The pledgee account of the pledge with effect on `nft`, if the caller holds it.
 	///
 	/// Refuses a caller that holds no such pledge with [`ERR_NOT_PLEDGEE`], ahead of the pallet's
@@ -791,10 +820,7 @@ where
 	/// stored one. Both accounts have the same address, so the owner still acts as the pledgee.
 	fn pledgee_account(nft: &NftOf<T>, caller: &T::AccountId) -> Option<T::AccountId> {
 		Scarcity::<T>::live_pledge(nft, now::<T>())
-			.filter(|pledge| {
-				pledge.pledgee == *caller ||
-					address_of::<T>(&pledge.pledgee) == address_of::<T>(caller)
-			})
+			.filter(|pledge| same_address::<T>(&pledge.pledgee, caller))
 			.map(|pledge| pledge.pledgee.clone())
 	}
 
