@@ -100,7 +100,6 @@ jobs:
       runtime_asset_hub: artifact:e2e-runtime-wasm
       runtime_people: artifact:e2e-runtime-wasm
       runs_on: parity-large
-      product_sdk: "@parity/product-sdk-individuality@0.13.0-push.574.113 @parity/product-sdk@0.49.0-push.574.113"
       # Only the two chains named above are upgraded. Every other chain stays at
       # whatever the fork took from the live network, which is what this build
       # would meet in a real deployment. To move more, set any of these:
