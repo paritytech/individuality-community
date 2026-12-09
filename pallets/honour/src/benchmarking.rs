@@ -18,6 +18,7 @@ use crate::{
 	migration::{
 		v1::{v0, MigratePointsToActive},
 		v2::CountActivePoints,
+		v3::{v2::Tally, RemoveTally},
 	},
 	*,
 };
@@ -319,6 +320,27 @@ mod benches {
 
 		assert_eq!(cursor, Some(second));
 		assert_eq!(Counts::<T>::get(SUBJECT), Some(VoteCounts { up: 2, down: 0 }));
+	}
+
+	#[benchmark]
+	fn migrate_v3_step() {
+		for i in 0..2u8 {
+			Tally::<T>::insert([i; 32], 0);
+		}
+		StorageVersion::new(2).put::<Pallet<T>>();
+		let mut subjects = Tally::<T>::iter_keys();
+		let first = subjects.next().expect("two subjects are seeded");
+		let second = subjects.next().expect("two subjects are seeded");
+		let mut meter = WeightMeter::with_limit(T::WeightInfo::migrate_v3_step());
+		let cursor;
+
+		#[block]
+		{
+			cursor = RemoveTally::<T>::step(Some(first), &mut meter).unwrap();
+		}
+
+		assert_eq!(cursor, Some(second));
+		assert!(!Tally::<T>::contains_key(second));
 	}
 
 	// Implements a test for each benchmark. Execute with:

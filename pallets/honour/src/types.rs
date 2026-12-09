@@ -150,6 +150,14 @@ impl VoteCounts {
 	pub fn is_empty(&self) -> bool {
 		self.up == 0 && self.down == 0
 	}
+
+	/// The honour score of a subject with these votes: `up - down - 1`.
+	///
+	/// The score saturates at the bounds of [`Honour`].
+	pub fn score(&self) -> Honour {
+		let score = i64::from(self.up) - i64::from(self.down) + i64::from(SUBJECT_DEFAULT_SCORE);
+		Honour::try_from(score).unwrap_or(if score < 0 { Honour::MIN } else { Honour::MAX })
+	}
 }
 
 /// Whether a vote is added to or removed from the [`VoteCounts`] of its subject.

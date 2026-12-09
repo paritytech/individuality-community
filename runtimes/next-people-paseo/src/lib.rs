@@ -827,6 +827,9 @@ impl pallet_migrations::Config for Runtime {
 		// Single use! - remove once the upgrade carrying it is live. It requires
 		// `MigratePointsToActive` to run first.
 		indiv_pallet_honour::migration::v2::CountActivePoints<Runtime>,
+		// Single use! - remove once the upgrade carrying it is live. It requires
+		// `CountActivePoints` to run first.
+		indiv_pallet_honour::migration::v3::RemoveTally<Runtime>,
 	);
 	// Benchmarks need mocked migrations to guarantee that they succeed.
 	#[cfg(feature = "runtime-benchmarks")]
