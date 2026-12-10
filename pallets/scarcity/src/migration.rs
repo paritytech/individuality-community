@@ -234,7 +234,9 @@ pub mod v3 {
 	/// The cursor is the last instance that a step translated.
 	///
 	/// Until the migration completes, an entry that it has not reached does not decode. Executive
-	/// admits no extrinsic while a multi-block migration runs, so only a runtime API reads it.
+	/// admits no extrinsic while a multi-block migration runs, but the message queue still
+	/// services XCM in `on_initialize`. The migration reads an entry that XCM writes ahead of the
+	/// cursor as a wrong holder and removes it.
 	pub struct MigrateToLocations<T>(PhantomData<T>);
 
 	impl<T: Config> MigrateToLocations<T> {
@@ -321,22 +323,25 @@ pub mod v3 {
 /// Adds an empty pledge to every stored NFT, in [`NftsByOwner`] and in [`ContractNfts`].
 ///
 /// `pledge` is a trailing field, so an NFT written before it existed no longer decodes under the
-/// current type. A purse key then reads as empty and a contract loses the instance from its
-/// balance, which takes every move, burn and authorization of the instance with it.
+/// current type. A purse key then reads as holding nothing but still refuses a new instance. A
+/// contract still counts the instance but cannot reach it. Every move, burn or pledge of
+/// the instance fails until the migration translates it.
 ///
 /// The migration leaves instance deposits unchanged. A deposit taken before version 4 is sized
 /// without the pledge, so a pledge on such an instance stores bytes that its deposit does not
 /// cover. The shortfall is one encoded `Pledge` per instance, at most the number of instances
 /// minted before the upgrade, and it ends when the instance burns.
 ///
-/// The migration runs in `pallet-migrations` on a chain at version 3 and translates one NFT per
-/// step. On a chain at version 2, schedule it after [`v3::MigrateToLocations`].
+/// The migration runs in `pallet-migrations` on a chain at version 3 and visits one NFT per step.
+/// On a chain at version 2, schedule it after [`v3::MigrateToLocations`].
 pub mod v4 {
 	use super::*;
-	use crate::WeightInfo;
+	use crate::{NftOf, WeightInfo};
+	use codec::DecodeAll;
+	use core::fmt::Debug;
 	use frame_support::{
 		migrations::{MigrationId, SteppedMigration, SteppedMigrationError},
-		storage_alias,
+		storage::unhashed,
 		weights::WeightMeter,
 	};
 
@@ -369,32 +374,10 @@ pub mod v4 {
 		}
 	}
 
-	/// Storage as it was before version 4.
-	pub mod old {
-		use super::*;
-
-		/// [`NftsByOwner`](crate::NftsByOwner) with the NFT before pledges.
-		#[storage_alias]
-		pub type NftsByOwner<T: Config> =
-			StorageMap<Pallet<T>, Blake2_128Concat, <T as frame_system::Config>::AccountId, OldNft>;
-
-		/// [`ContractNfts`](crate::ContractNfts) with the NFT before pledges.
-		#[storage_alias]
-		pub type ContractNfts<T: Config> = StorageNMap<
-			Pallet<T>,
-			(
-				NMapKey<Blake2_128Concat, <T as frame_system::Config>::AccountId>,
-				NMapKey<Twox64Concat, CollectionId>,
-				NMapKey<Twox64Concat, InstanceId>,
-			),
-			OldNft,
-		>;
-	}
-
-	/// The key of the last NFT that a step translated.
+	/// The key of the last NFT that a step visited.
 	#[derive(Encode, Decode, MaxEncodedLen, Clone, PartialEq, Eq, Debug)]
 	pub enum Cursor<AccountId> {
-		/// A purse key in [`NftsByOwner`]. The migration translates every purse key first.
+		/// A purse key in [`NftsByOwner`]. The migration visits every purse key first.
 		Purse(AccountId),
 		/// A key in [`ContractNfts`].
 		Contract(AccountId, CollectionId, InstanceId),
@@ -402,16 +385,18 @@ pub mod v4 {
 
 	/// The multi-block migration from version 3 to version 4.
 	///
-	/// The migration translates [`NftsByOwner`] first and then [`ContractNfts`]. An NFT already
-	/// in the current shape decodes as [`OldNft`] with its pledge ignored, so the version gate is
-	/// what keeps a second run from clearing a pledge.
+	/// The migration visits [`NftsByOwner`] first and then [`ContractNfts`]. It leaves an NFT
+	/// already in the current shape as it is, so it keeps a pledge made while it runs.
 	///
-	/// Until the migration completes, an NFT that it has not reached does not decode. Executive
-	/// admits no extrinsic while a multi-block migration runs, so only a runtime API reads it.
+	/// Executive admits no extrinsic while a multi-block migration runs. The message queue still
+	/// services XCM in `on_initialize`, and XCM can call the pallet. Until the migration
+	/// reaches it, an NFT stored before version 4 does not decode. XCM cannot move, burn or pledge
+	/// such an NFT, and its purse key stays occupied.
 	pub struct MigrateToPledges<T>(PhantomData<T>);
 
 	impl<T: Config> MigrateToPledges<T> {
-		/// Translate the first NFT after `cursor` and return its key.
+		/// Visit the first NFT after `cursor`, translate it if it has the old shape, and return its
+		/// key.
 		///
 		/// Returns `None` and sets the storage version to 4 when no NFT is left.
 		pub(crate) fn translate_next(
@@ -422,13 +407,12 @@ pub mod v4 {
 					Some((holder, collection, instance)),
 				purse_cursor => {
 					let mut purses = match purse_cursor {
-						Some(Cursor::Purse(last)) => old::NftsByOwner::<T>::iter_from(
-							old::NftsByOwner::<T>::hashed_key_for(last),
-						),
-						_ => old::NftsByOwner::<T>::iter(),
+						Some(Cursor::Purse(last)) =>
+							NftsByOwner::<T>::iter_keys_from(NftsByOwner::<T>::hashed_key_for(last)),
+						_ => NftsByOwner::<T>::iter_keys(),
 					};
-					if let Some((holder, nft)) = purses.next() {
-						NftsByOwner::<T>::insert(&holder, nft.into_nft::<T::AccountId>());
+					if let Some(holder) = purses.next() {
+						Self::translate(&NftsByOwner::<T>::hashed_key_for(&holder), &holder);
 						return Some(Cursor::Purse(holder));
 					}
 					None
@@ -436,19 +420,36 @@ pub mod v4 {
 			};
 			let mut contracts = match contract_cursor {
 				Some(last) =>
-					old::ContractNfts::<T>::iter_from(old::ContractNfts::<T>::hashed_key_for(last)),
-				None => old::ContractNfts::<T>::iter(),
+					ContractNfts::<T>::iter_keys_from(ContractNfts::<T>::hashed_key_for(last)),
+				None => ContractNfts::<T>::iter_keys(),
 			};
-			let Some(((holder, collection, instance), nft)) = contracts.next() else {
+			let Some((holder, collection, instance)) = contracts.next() else {
 				StorageVersion::new(Self::id().version_to as u16).put::<Pallet<T>>();
-				log::info!(target: LOG_TARGET, "translated every NFT to carry a pledge");
+				log::info!(target: LOG_TARGET, "visited every NFT");
 				return None;
 			};
-			ContractNfts::<T>::insert(
-				(&holder, collection, instance),
-				nft.into_nft::<T::AccountId>(),
-			);
+			let key = (&holder, collection, instance);
+			Self::translate(&ContractNfts::<T>::hashed_key_for(key), &key);
 			Some(Cursor::Contract(holder, collection, instance))
+		}
+
+		/// Rewrite the NFT at `storage_key` in the current shape, unless it already has that shape.
+		///
+		/// An old NFT is one byte shorter than the shortest current one, so no NFT decodes in
+		/// both shapes. The logs identify the NFT by `key`.
+		fn translate(storage_key: &[u8], key: &impl Debug) {
+			let Some(raw) = unhashed::get_raw(storage_key) else {
+				log::error!(target: LOG_TARGET, "no NFT at {key:?}, which the migration iterated");
+				return;
+			};
+			if NftOf::<T>::decode_all(&mut &raw[..]).is_ok() {
+				return;
+			}
+			match OldNft::decode_all(&mut &raw[..]) {
+				Ok(old) => unhashed::put(storage_key, &old.into_nft::<T::AccountId>()),
+				Err(_) =>
+					log::error!(target: LOG_TARGET, "the NFT at {key:?} decodes in neither shape"),
+			}
 		}
 	}
 

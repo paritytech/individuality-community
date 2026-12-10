@@ -20,9 +20,12 @@
 extern crate alloc;
 
 use alloc::{vec, vec::Vec};
+use codec::Encode;
 use frame_benchmarking::v2::*;
 use frame_support::{
 	dispatch::{DispatchInfo, GetDispatchInfo, PostDispatchInfo},
+	ensure,
+	storage::unhashed,
 	traits::{Consideration, Get, StorageVersion, UnixTime},
 };
 use frame_system::RawOrigin;
@@ -565,6 +568,13 @@ mod benchmarks {
 		Pallet::<T>::do_mint(owner.clone(), collection, item, purse.clone(), Vec::new())?;
 		T::ContractAccounts::set_contract(&contract);
 		let instance = Pallet::<T>::do_mint(owner, collection, item, contract.clone(), Vec::new())?;
+		let nft = assert_held::<T>(&contract, instance);
+		ensure!(nft.pledge.is_none(), BenchmarkError::Stop("the NFT is pledged"));
+		let mut old = nft.encode();
+		// The trailing byte is the `None` pledge, which an NFT stored before version 4 lacks.
+		old.pop();
+		let key = ContractNfts::<T>::hashed_key_for((&contract, collection, instance));
+		unhashed::put_raw(&key, &old);
 		StorageVersion::new(3).put::<Pallet<T>>();
 
 		#[block]

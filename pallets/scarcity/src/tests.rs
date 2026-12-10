@@ -4671,10 +4671,10 @@ mod migration {
 		});
 	}
 
-	/// A meter with room for one step translates one NFT: the purse keys first, then the
+	/// A meter with room for one step visits one NFT: the purse keys first, then the
 	/// contract NFTs. The version stays at 3 until the step that finds no NFT left.
 	#[test]
-	fn the_pledge_migration_translates_one_nft_per_step_weight() {
+	fn the_pledge_migration_visits_one_nft_per_step_weight() {
 		new_test_ext().execute_with(|| {
 			setup_item();
 			mint(0, RECIPIENT);
@@ -4727,9 +4727,6 @@ mod migration {
 	}
 
 	/// A chain built from this code is already at version 4, so the gate holds shut.
-	///
-	/// Without it a second run would decode a pledged NFT as its own seven-field prefix and drop
-	/// the pledge, which frees a staked token from the contract it was pledged to.
 	#[test]
 	fn a_fresh_chain_skips_the_pledge_migration() {
 		new_test_ext().execute_with(|| {
@@ -4738,38 +4735,37 @@ mod migration {
 				4,
 				"genesis stamps the in-code version"
 			);
-			setup_item();
-			mint(0, RECIPIENT);
-			put_pledge(RECIPIENT, OTHER, 200);
 			let mut meter = WeightMeter::new();
 
 			assert_eq!(MigrateToPledges::<Test>::step(None, &mut meter), Ok(None));
 
-			assert_eq!(meter.consumed(), Weight::zero());
-			assert_eq!(
-				NftsByOwner::<Test>::get(RECIPIENT).expect("the NFT exists").pledge,
-				Some(Pledge { pledgee: OTHER, until: 200 }),
-				"the gate must leave a pledge alone"
-			);
+			assert_eq!(meter.consumed(), Weight::zero(), "the gate must skip every step");
 		});
 	}
 
-	/// The version gate is what makes the migration single-shot.
+	/// A pledge written while the migration runs survives when the migration reaches its NFT.
+	///
+	/// XCM can mint, move and pledge during a multi-block migration, so an NFT ahead of the
+	/// cursor can already have the current shape.
 	#[test]
-	fn a_second_unguarded_pledge_migration_would_drop_the_pledge() {
+	fn the_pledge_migration_keeps_a_pledge_ahead_of_its_cursor() {
 		new_test_ext().execute_with(|| {
 			setup_item();
 			mint(0, RECIPIENT);
+			mint(0, OTHER);
+			strip_the_pledge_of_a_real_nft(OTHER);
+			let instance = strip_the_pledge_of_a_real_contract_nft();
 			put_pledge(RECIPIENT, OTHER, 200);
+			let pledged = NftsByOwner::<Test>::get(RECIPIENT).expect("the NFT exists");
+			StorageVersion::new(3).put::<Scarcity>();
 
-			MigrateToPledges::<Test>::translate_next(None);
+			migrate_pledges();
 
-			assert_eq!(
-				NftsByOwner::<Test>::get(RECIPIENT).expect("the NFT exists").pledge,
-				None,
-				"an unguarded rerun drops the pledge, which is why `MigrateToPledges` gates on the \
-				 storage version"
-			);
+			assert_eq!(NftsByOwner::<Test>::get(RECIPIENT), Some(pledged), "left as it was");
+			assert_eq!(NftsByOwner::<Test>::get(OTHER).expect("translated").pledge, None);
+			assert!(ContractNfts::<Test>::get((CONTRACT, 0, instance)).is_some());
+			assert_eq!(Scarcity::on_chain_storage_version(), 4);
+			assert_ok!(Scarcity::do_try_state());
 		});
 	}
 
