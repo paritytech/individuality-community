@@ -624,7 +624,8 @@ where
 		}
 		let caller = caller_account::<T>(env)?;
 		if caller != holder {
-			let reason = if Self::pledgee_account(&nft, &caller).is_some() {
+			let reason = if Self::pledgee_account(&nft, &caller, address_of::<T>(&holder)).is_some()
+			{
 				ERR_PLEDGEE_TRANSFER
 			} else {
 				ERR_NOT_HOLDER
@@ -732,8 +733,8 @@ where
 		// the clock.
 		charge_reads(env, 4)?;
 		let (holder, nft) = live_instance::<T>(collection, &call.tokenId)?;
-		let pledgee = Self::ensure_pledgee(&nft, env)?;
 		let holder_address = address_of::<T>(&holder);
+		let pledgee = Self::ensure_pledgee(&nft, holder_address, env)?;
 		// See `force_transfer` on why the address is compared as well as the account.
 		if call.to == holder_address && account_of::<T>(&call.to) != holder {
 			return Err(revert(ERR_SELF_TRANSFER));
@@ -766,8 +767,8 @@ where
 	) -> Result<Vec<u8>, Error> {
 		// Collection-membership validation reads and the clock.
 		charge_reads(env, 3)?;
-		let (_, nft) = live_instance::<T>(collection, &call.tokenId)?;
-		let pledgee = Self::ensure_pledgee(&nft, env)?;
+		let (holder, nft) = live_instance::<T>(collection, &call.tokenId)?;
+		let pledgee = Self::ensure_pledgee(&nft, address_of::<T>(&holder), env)?;
 		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::release())?;
 		Scarcity::<T>::do_release(&pledgee, nft.instance).map_err(revert_scarcity::<T>)?;
 		deposit_event(env, IScarcityCollection::Unlocked { tokenId: call.tokenId })?;
@@ -777,23 +778,32 @@ where
 	/// The pledgee account of the pledge with effect on `nft`, if the caller holds it.
 	///
 	/// Refuses a caller that holds no such pledge with [`ERR_NOT_PLEDGEE`], ahead of the pallet's
-	/// charge. See [`Self::pledgee_account`] on why the caller can differ from the account.
-	fn ensure_pledgee(nft: &NftOf<T>, env: &mut impl Ext<T = T>) -> Result<T::AccountId, Error> {
+	/// charge. See [`Self::pledgee_account`] on who holds the pledge.
+	fn ensure_pledgee(
+		nft: &NftOf<T>,
+		holder_address: Address,
+		env: &mut impl Ext<T = T>,
+	) -> Result<T::AccountId, Error> {
 		let caller = caller_account::<T>(env)?;
-		Self::pledgee_account(nft, &caller).ok_or_else(|| revert(ERR_NOT_PLEDGEE))
+		Self::pledgee_account(nft, &caller, holder_address).ok_or_else(|| revert(ERR_NOT_PLEDGEE))
 	}
 
-	/// The account the pledge with effect on `nft` names, if it has the address of `caller`.
+	/// The account the pledge with effect on `nft` names, if `caller` holds that pledge.
 	///
-	/// The match is on the address, not the account. `pledge` stores the account its pledgee
-	/// address resolves to. For an unmapped address that is the fallback account. After the owner
-	/// maps its account, the address resolves to the original account, which differs from the
-	/// stored one. Both accounts have the same address, so the owner still acts as the pledgee.
-	fn pledgee_account(nft: &NftOf<T>, caller: &T::AccountId) -> Option<T::AccountId> {
+	/// The match is on the address, not the account, and a caller with `holder_address` never
+	/// matches. The crate documentation explains both rules.
+	fn pledgee_account(
+		nft: &NftOf<T>,
+		caller: &T::AccountId,
+		holder_address: Address,
+	) -> Option<T::AccountId> {
+		let caller_address = address_of::<T>(caller);
+		if caller_address == holder_address {
+			return None;
+		}
 		Scarcity::<T>::live_pledge(nft, now::<T>())
 			.filter(|pledge| {
-				pledge.pledgee == *caller ||
-					address_of::<T>(&pledge.pledgee) == address_of::<T>(caller)
+				pledge.pledgee == *caller || address_of::<T>(&pledge.pledgee) == caller_address
 			})
 			.map(|pledge| pledge.pledgee.clone())
 	}

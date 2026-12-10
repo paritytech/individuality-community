@@ -4175,6 +4175,74 @@ fn a_pledgee_that_maps_its_account_after_the_pledge_keeps_it() {
 	}
 }
 
+/// A holder cannot pledge to its own address through the precompile. A native pledge to the
+/// fallback account of that address passes the pallet's check, and the holder still cannot seize
+/// or release it through the precompile.
+#[test]
+fn a_holder_cannot_act_as_the_pledgee_of_its_own_address() {
+	for end in [PledgeEnd::Seize, PledgeEnd::Release] {
+		new_test_ext().execute_with(|| {
+			let world = PledgeWorld::new();
+			let holder = id_to_account(7);
+			map_account(&holder);
+			let item = setup_item(&world.alice, world.collection);
+			let instance = indiv_pallet_scarcity::Pallet::<Test>::do_mint(
+				world.alice.clone(),
+				world.collection,
+				item,
+				holder.clone(),
+				alloc::vec![],
+			)
+			.unwrap();
+			let fallback = <Test as pallet_revive::Config>::AddressMapper::to_fallback_account_id(
+				&H160(address_of::<Test>(&holder).into_array()),
+			);
+			assert_ne!(fallback, holder);
+			let token = U256::from(instance);
+			call_reverted_with(
+				&holder,
+				world.target,
+				IScarcityCollection::pledgeCall {
+					tokenId: token,
+					pledgee: address_of::<Test>(&holder),
+					until: PLEDGE_UNTIL,
+				}
+				.abi_encode(),
+				"token cannot be pledged to its holder",
+			);
+			let nft = NftsByOwner::<Test>::take(&holder).unwrap();
+			let origin = RuntimeOrigin::from(indiv_pallet_scarcity::Origin::<Test>::Nft {
+				owner: holder.clone(),
+				nft,
+			});
+			assert_ok!(Scarcity::pledge(origin, fallback, PLEDGE_UNTIL));
+			let data = call_ok(
+				&world.alice,
+				world.target,
+				IScarcityCollection::pledgeOfCall { tokenId: token }.abi_encode(),
+			);
+			let pledge = IScarcityCollection::pledgeOfCall::abi_decode_returns(&data).unwrap();
+			assert_eq!(
+				(pledge.pledgee, pledge.until),
+				(address_of::<Test>(&holder), PLEDGE_UNTIL),
+				"pledgeOf reports the holder's own address"
+			);
+			let (to_address, _) = purse(0xCC);
+			let input = match end {
+				PledgeEnd::Seize =>
+					IScarcityCollection::seizeCall { tokenId: token, to: to_address.0.into() }
+						.abi_encode(),
+				PledgeEnd::Release =>
+					IScarcityCollection::releaseCall { tokenId: token }.abi_encode(),
+			};
+
+			call_reverted_with(&holder, world.target, input, ERR_NOT_PLEDGEE);
+
+			assert!(NftsByOwner::<Test>::get(&holder).unwrap().pledge.is_some());
+		});
+	}
+}
+
 /// `forceTransfer` announces `Unlocked` when it clears a pledge with effect, and only then.
 #[test]
 fn force_transfer_unlocks_a_token_whose_pledge_has_effect() {
