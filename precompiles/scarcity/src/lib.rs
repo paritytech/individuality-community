@@ -65,20 +65,24 @@
 //! soulbound token never announces again.
 //!
 //! A holder can pledge a token to another account until a time it picks: natively and fee-less,
-//! or through `pledge` here, paid. Until then `locked()` answers true, the holder paths revert,
-//! and only the pledgee acts: `seize` moves the token to an empty key or a contract it names, and
-//! `release` gives the pledge up. A contract pledgee takes the token into its own custody with
-//! `seize(tokenId, address(this))`. A token that a contract holds cannot be pledged, because the
-//! contract can enforce the same terms in its own code. The pledgee moves the token through
-//! `seize` alone: `transferFrom` and `safeTransferFrom` refuse it, as ERC-5192 requires of the
-//! EIP-721 transfer functions while `locked()` answers true. A pledge is not an approval: the
-//! holder cannot revoke it and it binds the holder, so `getApproved` stays the zero address and
-//! `approve` keeps reverting, and `pledgeOf` is the read that reports it.
+//! or through `pledge` here, paid. Until then `locked()` answers true and the holder paths revert.
+//! The pledgee ends the pledge: `seize` moves the token to an empty purse key or a contract it
+//! names, and `release` gives the pledge up. `forceTransfer` and `forceBurn` also end it. A
+//! contract pledgee takes the token into its own custody with `seize(tokenId, address(this))`. A
+//! token in a contract's custody cannot be pledged, because the contract can enforce the same terms
+//! in its own code. The pledgee moves the token through `seize` alone: `transferFrom` and
+//! `safeTransferFrom` refuse it, as ERC-5192 requires of the EIP-721 transfer functions while
+//! `locked()` answers true. A pledge is not an approval: the holder cannot revoke it and it binds
+//! the holder, so `getApproved` stays the zero address and `approve` keeps reverting, and
+//! `pledgeOf` is the read that reports it.
 //!
 //! The precompile identifies the pledgee by its address. `pledge` stores the account the pledgee
 //! address resolves to, which is the fallback account while the address is unmapped. An owner
 //! that maps its account afterwards resolves to its original account, and still seizes and
-//! releases because both accounts have the same address.
+//! releases because both accounts have the same address. A native pledge can name the fallback
+//! account of the holder's own address, which the pallet does not see as the holder. The address
+//! match would then let the holder act as the pledgee, so a caller with the holder's address is
+//! never the pledgee.
 //!
 //! `pledge` emits `Locked`. `seize`, `release` and a `forceTransfer` that clears a pledge with
 //! effect emit `Unlocked`. A native pledge emits no log, as a native transfer emits no
@@ -156,12 +160,12 @@
 //! A purse key receives a token only while it holds none. A contract holds any number. A runtime
 //! names its contracts through `indiv-pallet-scarcity`'s `ContractAccounts`, and
 //! [`ReviveContracts`] answers from `pallet-revive`: an account is a contract while code is
-//! deployed at its address. A token that arrives at a contract is stored in the pallet's
-//! `ContractNfts`, keyed by the contract, the collection and the instance. `ownerOf` names the
-//! contract, and `balanceOf` counts every token of the collection the contract holds. The contract
-//! moves a token out with `transferFrom`, as every holder does. `safeTransferFrom` into a contract
-//! reverts, because the receiver callback is unavailable, so a sender uses `transferFrom` or the
-//! native transfer.
+//! deployed at its address. A token that arrives at a deployed contract is in its custody: the
+//! pallet stores it in `ContractNfts`, keyed by the contract, the collection and the instance.
+//! `ownerOf` names the contract, and `balanceOf` counts every token of the collection the contract
+//! holds. The contract moves a token out with `transferFrom`, as every holder does.
+//! `safeTransferFrom` into a contract reverts, because the receiver callback is unavailable, so a
+//! sender uses `transferFrom` or the native transfer.
 //!
 //! Anyone can send a token to a contract, and an unwanted token blocks nothing. The collection
 //! owner keeps `forceTransfer` and `forceBurn` over tokens that a contract holds.
@@ -169,7 +173,9 @@
 //! `pallet-revive` records a contract only when its constructor returns, so [`ReviveContracts`]
 //! treats an address under construction as a purse key. A constructor receives at most one token
 //! at its own address, and a token sent to the precomputed address in advance makes that receipt
-//! revert. A contract that needs tokens receives them after deployment.
+//! revert. A token that arrives before the constructor returns stays in a purse key outside the
+//! contract's custody, so the contract can pledge it. A contract that needs tokens receives them
+//! after deployment.
 //!
 //! A contract cannot learn who sent a token. No push calls the contract, and after the push
 //! `ownerOf` names the contract. A contract that credits senders records each claimant before the
@@ -353,7 +359,7 @@ pub const ERR_PLEDGEE_TRANSFER: &str =
 	"caller holds the pledge on this token: a pledgee moves it through seize";
 /// Revert reason when a contract pledges a token it holds in the pallet's `ContractNfts`.
 pub const ERR_CONTRACT_HOLDING: &str =
-	"a contract cannot pledge a token it holds: it enforces the terms in its own code";
+	"a contract cannot pledge a token in its custody: it enforces the terms in its own code";
 /// Revert reason when the holder moves a token that carries a pledge with effect.
 pub const ERR_PLEDGED: &str =
 	"token is pledged: only the pledgee can move it until the pledge ends";

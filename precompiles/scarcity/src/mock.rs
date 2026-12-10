@@ -25,7 +25,9 @@ use indiv_precompile_support::test_helpers::{
 };
 use sp_runtime::{traits::Identity, AccountId32, BuildStorage};
 
-pub use indiv_precompile_support::test_helpers::{id_to_account, MockNow, MockUnixTime};
+pub use indiv_precompile_support::test_helpers::{
+	id_to_account, MockNow, MockReviveTime, MockUnixTime,
+};
 
 type Block = frame_system::mocking::MockBlock<Test>;
 
@@ -109,6 +111,7 @@ impl pallet_revive::Config for Test {
 		(ScarcityCollection<Self, COLLECTION_PREFIX>, ScarcityFactory<Self, FACTORY_INDEX>);
 	type UploadOrigin = frame_system::EnsureSigned<AccountId32>;
 	type InstantiateOrigin = frame_system::EnsureSigned<AccountId32>;
+	type Time = MockReviveTime;
 }
 
 /// The per-collection precompile address of `collection` under [`COLLECTION_PREFIX`].

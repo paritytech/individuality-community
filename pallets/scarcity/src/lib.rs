@@ -78,7 +78,7 @@
 //! A holder can [`pledge`](Pallet::pledge) an instance to another account until a time it picks,
 //! at most [`Config::MaxPledgeDuration`] ahead. The instance stays at the holder's key. Until that
 //! time the holder cannot move or burn it, and only the pledgee can end the pledge: it seizes the
-//! instance into an empty key with [`Pallet::do_seize`] or gives it up with
+//! instance into an empty purse key or a contract with [`Pallet::do_seize`], or it gives it up with
 //! [`Pallet::do_release`]. The holder has no revoke. A fee-less pledge spends a feeless move, and a
 //! seize refills the budget like any paid move. The collection owner's force powers ignore
 //! pledges, and every move clears one.
@@ -752,7 +752,7 @@ pub mod pallet {
 			holder: T::AccountId,
 			pledgee: T::AccountId,
 		},
-		/// A pledgee moved a pledged instance from its holder to another purse key.
+		/// A pledgee moved a pledged instance from its holder to an empty purse key or a contract.
 		Seized {
 			instance: InstanceId,
 			collection: CollectionId,
@@ -1048,8 +1048,8 @@ pub mod pallet {
 
 		/// Mint an instance of an immutable item definition into an empty purse key or a contract.
 		///
-		/// Any empty key or contract is a valid destination, without its consent. See the module
-		/// documentation on purse-key occupancy.
+		/// Any empty purse key or contract is a valid destination, without its consent. See the
+		/// module documentation on purse-key occupancy.
 		///
 		/// `metadata` contains instance-specific overrides. Item metadata remains the shared
 		/// default for every instance minted from the definition.

@@ -32,11 +32,13 @@ pragma solidity ^0.8.30;
 /// reverts.
 ///
 /// A holder moves a token on its own authority: the caller must be the current holder.
-/// A purse key receives a token only while it holds none. A deployed contract holds any number and
-/// moves each with @custom:function transferFrom. An address whose code is gone keeps what it
-/// holds, so it can hold more than one token. `ISystem.terminate` removes a contract's code only
-/// in the transaction that created it, and a redeploy at the address takes over everything it
-/// holds. Anyone can send a token to a contract, and the contract
+/// A purse key receives a token only while it holds none. A token that arrives at a deployed
+/// contract is in its custody, and the contract holds any number. The contract moves each one
+/// with @custom:function transferFrom. A token that arrives at a contract's address before its
+/// constructor returns stays in a purse key outside that custody. An address whose code is gone
+/// keeps what it holds, so it can hold more than one token. `ISystem.terminate` removes a
+/// contract's code only in the transaction that created it, and a redeploy at the address takes
+/// over everything it holds. Anyone can send a token to a contract, and the contract
 /// cannot learn the sender. A native push emits no `Transfer` log and makes no receiver call, so a
 /// contract checks that @custom:function ownerOf returns `address(this)` and does not wait for an
 /// event. A contract that credits senders records each claimant before the push, when
@@ -49,17 +51,28 @@ pragma solidity ^0.8.30;
 ///
 /// A holder can instead pledge a token to another account until a time it picks, with
 /// @custom:function pledge or the fee-less native call. Until then the holder cannot move or burn
-/// it, and only the pledgee can end the pledge: @custom:function seize moves the token to a key or
-/// contract the pledgee names, and @custom:function release gives it up. The holder cannot revoke a
-/// pledge. A token that a contract holds cannot be pledged.
+/// the token and cannot revoke the pledge. The pledgee ends the pledge: @custom:function seize moves the token to an empty
+/// purse key or a contract the pledgee names, and @custom:function release gives it up. The
+/// collection owner's @custom:function forceTransfer and @custom:function forceBurn also end it.
+/// A token in a contract's custody cannot be pledged.
 /// A pledge is not an approval: @custom:function getApproved does not report it and the pledgee
 /// cannot call @custom:function transferFrom; read it with @custom:function pledgeOf.
 ///
 /// A contract that takes pledges must check each one before it counts it: that
 /// @custom:function pledgeOf names the contract, that `until` covers the whole flow including
 /// any claim window, and that the token is a stake it accepts. It credits
-/// @custom:function ownerOf, never `msg.sender`, because anyone can report a pledge. It seizes
-/// before `until`, into its own custody or into a key it names.
+/// @custom:function ownerOf, never `msg.sender`, because anyone can report a pledge.
+///
+/// After `until` the holder can move the token, and @custom:function forceTransfer clears a pledge
+/// at any time. In both cases the holder at that time can pledge the token to the same contract
+/// again. So the contract seizes or releases a token only before the time it checked `until`
+/// against, and only while @custom:function ownerOf returns the holder it credited.
+/// @custom:function ownerOf, @custom:function seize and @custom:function release revert for a
+/// burned token. @custom:function seize and @custom:function release also revert for a token with
+/// no pledge with effect for the caller. A call that acts on several tokens reverts as a whole
+/// when one of these calls reverts, unless it catches the revert. The contract seizes into its own
+/// custody, because anyone can send a token to an empty purse key first and make a seize into that
+/// key revert.
 /// @custom:reverts "unknown collection"
 /// @custom:reverts "this precompile does not accept value"
 /// @custom:reverts "illegal to call this pre-compile via delegate call"
@@ -348,9 +361,11 @@ interface IScarcityCollection {
     /// @notice The pledge on `tokenId` that has effect now, or the zero address and 0 when none
     /// has.
     /// @dev This precompile's own function, not part of any ERC standard. An expired pledge reads
-    /// as none, because it no longer binds the holder.
+    /// as none, because it no longer binds the holder. A native pledge can name an account with the
+    /// holder's own address. Nobody can seize or release such a pledge, and only
+    /// @custom:function forceTransfer and @custom:function forceBurn end it before `until`.
     /// @param tokenId The instance to query.
-    /// @return pledgee The only account that can seize or release the instance now.
+    /// @return pledgee The pledgee's address.
     /// @return until The Unix second at which the pledge stops having effect.
     /// @custom:reverts "unknown token"
     function pledgeOf(uint256 tokenId) external view returns (address pledgee, uint64 until);
@@ -360,7 +375,7 @@ interface IScarcityCollection {
     /// current holder and pays for the call; the fee-less path is the native pledge the purse key
     /// signs. Until `until` the holder cannot move or burn the token and cannot revoke the pledge.
     /// `until` must lie in the future and within the runtime's maximum pledge duration. A contract
-    /// cannot pledge a token it holds. The pledgee acts by its address, so an account that is
+    /// cannot pledge a token in its custody. The pledgee acts by its address, so an account that is
     /// unmapped at the pledge and mapped later still holds it.
     /// @param tokenId The instance to pledge.
     /// @param pledgee The account that may seize or release the instance.
@@ -372,7 +387,7 @@ interface IScarcityCollection {
     /// @custom:reverts "token is soulbound to its purse key"
     /// @custom:reverts "pledge must end in the future and within the maximum duration"
     /// @custom:reverts "token already carries a pledge"
-    /// @custom:reverts "a contract cannot pledge a token it holds: it enforces the terms in its own code"
+    /// @custom:reverts "a contract cannot pledge a token in its custody: it enforces the terms in its own code"
     /// @custom:reverts "instance state nonce exhausted"
     /// @custom:emits Locked
     function pledge(uint256 tokenId, address pledgee, uint64 until) external;
