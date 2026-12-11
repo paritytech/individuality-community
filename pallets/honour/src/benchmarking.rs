@@ -17,8 +17,7 @@
 use crate::{
 	migration::{
 		v1::{v0, MigratePointsToActive},
-		v2::CountActivePoints,
-		v3::{v2::Tally, RemoveTally},
+		v2::{v1::Tally, CountActivePoints, Progress},
 	},
 	*,
 };
@@ -304,8 +303,8 @@ mod benches {
 				},
 			);
 		}
-		// The subject holds a vote, so the step reads and writes its entry of `Counts`.
-		Counts::<T>::insert(SUBJECT, VoteCounts { up: 1, down: 0 });
+		// The subject has no counts yet, so the step removes its tally and inserts its counts.
+		Tally::<T>::insert(SUBJECT, 1);
 		StorageVersion::new(1).put::<Pallet<T>>();
 		let mut point_aliases = Points::<T>::iter_keys();
 		let first = point_aliases.next().expect("two points are seeded");
@@ -315,32 +314,13 @@ mod benches {
 
 		#[block]
 		{
-			cursor = CountActivePoints::<T>::step(Some(first), &mut meter).unwrap();
+			cursor =
+				CountActivePoints::<T>::step(Some(Progress::Counted(first)), &mut meter).unwrap();
 		}
 
-		assert_eq!(cursor, Some(second));
-		assert_eq!(Counts::<T>::get(SUBJECT), Some(VoteCounts { up: 2, down: 0 }));
-	}
-
-	#[benchmark]
-	fn migrate_v3_step() {
-		for i in 0..2u8 {
-			Tally::<T>::insert([i; 32], 0);
-		}
-		StorageVersion::new(2).put::<Pallet<T>>();
-		let mut subjects = Tally::<T>::iter_keys();
-		let first = subjects.next().expect("two subjects are seeded");
-		let second = subjects.next().expect("two subjects are seeded");
-		let mut meter = WeightMeter::with_limit(T::WeightInfo::migrate_v3_step());
-		let cursor;
-
-		#[block]
-		{
-			cursor = RemoveTally::<T>::step(Some(first), &mut meter).unwrap();
-		}
-
-		assert_eq!(cursor, Some(second));
-		assert!(!Tally::<T>::contains_key(second));
+		assert_eq!(cursor, Some(Progress::Counted(second)));
+		assert!(!Tally::<T>::contains_key(SUBJECT));
+		assert_eq!(Counts::<T>::get(SUBJECT), Some(VoteCounts { up: 1, down: 0 }));
 	}
 
 	// Implements a test for each benchmark. Execute with:

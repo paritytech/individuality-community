@@ -60,7 +60,6 @@ pub trait WeightInfo {
 	fn extension_validate_clear() -> Weight;
 	fn migrate_v1_step() -> Weight;
 	fn migrate_v2_step() -> Weight;
-	fn migrate_v3_step() -> Weight;
 }
 
 /// Weights for `indiv_pallet_honour` using the Substrate node and recommended hardware.
@@ -153,6 +152,11 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `Honour::Points` (`max_values`: None, `max_size`: Some(122), added: 2597, mode: `MaxEncodedLen`)
 	/// Storage: `Honour::Counts` (r:1 w:1)
 	/// Proof: `Honour::Counts` (`max_values`: None, `max_size`: Some(56), added: 2531, mode: `MaxEncodedLen`)
+	/// Storage: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:0 w:1)
+	/// Proof: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:0 w:1)
+	///
+	/// Hand-written estimate: the benchmarked weight plus the removal of `Honour::Tally`. The
+	/// benchmark bot must regenerate this file.
 	fn migrate_v2_step() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `321`
@@ -160,20 +164,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Minimum execution time: 15_414_000 picoseconds.
 		Weight::from_parts(16_431_000, 6184)
 			.saturating_add(T::DbWeight::get().reads(4_u64))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
-	}
-	/// Storage: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a665574e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
-	/// Proof: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a665574e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
-	/// Storage: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:1 w:1)
-	/// Proof: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:1 w:1)
-	fn migrate_v3_step() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `142`
-		//  Estimated: `3607`
-		// Minimum execution time: 9_527_000 picoseconds.
-		Weight::from_parts(10_216_000, 3607)
-			.saturating_add(T::DbWeight::get().reads(2_u64))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+			.saturating_add(T::DbWeight::get().writes(2_u64))
 	}
 }
 
@@ -266,6 +257,11 @@ impl WeightInfo for () {
 	/// Proof: `Honour::Points` (`max_values`: None, `max_size`: Some(122), added: 2597, mode: `MaxEncodedLen`)
 	/// Storage: `Honour::Counts` (r:1 w:1)
 	/// Proof: `Honour::Counts` (`max_values`: None, `max_size`: Some(56), added: 2531, mode: `MaxEncodedLen`)
+	/// Storage: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:0 w:1)
+	/// Proof: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:0 w:1)
+	///
+	/// Hand-written estimate: the benchmarked weight plus the removal of `Honour::Tally`. The
+	/// benchmark bot must regenerate this file.
 	fn migrate_v2_step() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `321`
@@ -273,19 +269,6 @@ impl WeightInfo for () {
 		// Minimum execution time: 15_414_000 picoseconds.
 		Weight::from_parts(16_431_000, 6184)
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
-	}
-	/// Storage: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a665574e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
-	/// Proof: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a665574e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
-	/// Storage: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:1 w:1)
-	/// Proof: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:1 w:1)
-	fn migrate_v3_step() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `142`
-		//  Estimated: `3607`
-		// Minimum execution time: 9_527_000 picoseconds.
-		Weight::from_parts(10_216_000, 3607)
-			.saturating_add(RocksDbWeight::get().reads(2_u64))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+			.saturating_add(RocksDbWeight::get().writes(2_u64))
 	}
 }

@@ -1032,8 +1032,7 @@ mod migration {
 	use super::*;
 	use crate::migration::{
 		v1::{v0, MigratePointsToActive},
-		v2::CountActivePoints,
-		v3::{v2::Tally, RemoveTally},
+		v2::{v1::Tally, CountActivePoints},
 	};
 	use frame_support::{
 		migrations::{SteppedMigration, SteppedMigrationError},
@@ -1150,8 +1149,8 @@ mod migration {
 			let mut meter = WeightMeter::new();
 			assert_eq!(MigratePointsToActive::<Test>::step(None, &mut meter), Ok(None));
 			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
-			assert_eq!(RemoveTally::<Test>::step(None, &mut meter), Ok(None));
 			assert_eq!(Counts::<Test>::get(vote.subject), Some(VoteCounts { up: 1, down: 0 }));
+			assert!(!Tally::<Test>::contains_key(vote.subject));
 			assert_eq!(read_score(1), 0);
 
 			set_time(PointFreezeDuration::get() - 1);
@@ -1357,8 +1356,7 @@ mod counts {
 	use super::*;
 	use crate::migration::{
 		v1::{v0, MigratePointsToActive},
-		v2::{counts_from_points, CountActivePoints, CountsBySubject},
-		v3::{v2::Tally, RemoveTally},
+		v2::{counts_from_points, v1::Tally, CountActivePoints, CountsBySubject, Progress},
 	};
 	use frame_support::{
 		migrations::{SteppedMigration, SteppedMigrationError},
@@ -1595,18 +1593,27 @@ mod counts {
 		}
 	}
 
-	/// Seed active points with up votes on subjects 1, 1 and 2 and a down vote on subject 3, and
-	/// a cleared point.
+	/// The number of tallies that [`set_up_v1`] seeds.
+	const TALLIES: usize = 3;
+
+	/// Seed active points with up votes on subjects 1, 1 and 2, a down vote on subject 3, an up
+	/// and a down vote on subject 4 and a cleared point. Seed the tallies that the points imply.
+	/// Subject 4 has the default score, so it has no tally.
 	fn set_up_v1() {
 		let points = [
 			active_point(1, UP),
 			active_point(1, UP),
 			active_point(2, UP),
 			active_point(3, DOWN),
+			active_point(4, UP),
+			active_point(4, DOWN),
 			PointInfo::Cleared { cleared_at: 100 },
 		];
 		for (i, point) in (0u8..).zip(points) {
 			Points::<Test>::insert([100 + i; 32], point);
+		}
+		for (subject_n, tally) in [(1, 1), (2, 0), (3, -2)] {
+			Tally::<Test>::insert(subject(subject_n), tally);
 		}
 		StorageVersion::new(1).put::<HonourPallet<Test>>();
 	}
@@ -1615,8 +1622,12 @@ mod counts {
 		Counts::<Test>::iter_values().map(|counts| counts.up + counts.down).sum()
 	}
 
+	fn tallies() -> usize {
+		Tally::<Test>::iter_keys().count()
+	}
+
 	#[test]
-	fn backfill_counts_every_active_point() {
+	fn backfill_counts_every_active_point_and_removes_every_tally() {
 		new_test_ext().execute_with(|| {
 			set_up_v1();
 			let mut meter = WeightMeter::new();
@@ -1630,7 +1641,13 @@ mod counts {
 					(subject(1), VoteCounts { up: 2, down: 0 }),
 					(subject(2), VoteCounts { up: 1, down: 0 }),
 					(subject(3), VoteCounts { up: 0, down: 1 }),
+					(subject(4), VoteCounts { up: 1, down: 1 }),
 				])
+			);
+			assert_eq!(tallies(), 0);
+			assert_eq!(
+				[read_score(1), read_score(2), read_score(3), read_score(4)],
+				[1, 0, -2, SUBJECT_DEFAULT_SCORE]
 			);
 		});
 	}
@@ -1644,14 +1661,18 @@ mod counts {
 			let mut cursor = None;
 			for _ in 0..points {
 				let counted = counted_votes();
+				let remaining = tallies();
 				let mut meter = WeightMeter::with_limit(step_weight());
 				cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
-				assert!(cursor.is_some());
-				// Each step reads one point, which holds one vote or none.
+				assert!(matches!(cursor, Some(Progress::Counted(_))));
+				// Each step reads one point, which holds one vote or none. It removes one tally or
+				// none.
 				assert!(counted_votes() - counted <= 1);
+				assert!(remaining - tallies() <= 1);
 			}
 			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 1);
-			assert_eq!(counted_votes(), 4);
+			assert_eq!(counted_votes(), 6);
+			assert_eq!(tallies(), 0);
 
 			let mut meter = WeightMeter::with_limit(step_weight());
 			assert_eq!(CountActivePoints::<Test>::step(cursor, &mut meter), Ok(None));
@@ -1660,6 +1681,85 @@ mod counts {
 				Counts::<Test>::iter().collect::<CountsBySubject>(),
 				counts_from_points::<Test>()
 			);
+		});
+	}
+
+	/// Subjects 5 and 6 have a tally but no active point. Each step after the last point removes
+	/// one of the tallies.
+	#[test]
+	fn backfill_removes_one_remaining_tally_per_step() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			for subject_n in [5, 6] {
+				Tally::<Test>::insert(subject(subject_n), 3);
+			}
+			let mut cursor = None;
+			for _ in 0..Points::<Test>::iter_keys().count() {
+				let mut meter = WeightMeter::with_limit(step_weight());
+				cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
+			}
+			assert_eq!(tallies(), 2);
+
+			for remaining in [1, 0] {
+				let mut meter = WeightMeter::with_limit(step_weight());
+				cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
+				assert!(matches!(cursor, Some(Progress::RemovingTallies(Some(_)))));
+				assert_eq!(tallies(), remaining);
+				assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 1);
+			}
+
+			let mut meter = WeightMeter::with_limit(step_weight());
+			assert_eq!(CountActivePoints::<Test>::step(cursor, &mut meter), Ok(None));
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
+			assert_eq!(
+				Counts::<Test>::iter().collect::<CountsBySubject>(),
+				counts_from_points::<Test>()
+			);
+		});
+	}
+
+	/// The backfill removes a tally on a chain without points before it completes.
+	#[test]
+	fn backfill_removes_a_tally_on_a_chain_without_points() {
+		new_test_ext().execute_with(|| {
+			Tally::<Test>::insert(subject(5), 3);
+			StorageVersion::new(1).put::<HonourPallet<Test>>();
+
+			let mut meter = WeightMeter::with_limit(step_weight());
+			let cursor = CountActivePoints::<Test>::step(None, &mut meter).unwrap();
+			assert_eq!(cursor, Some(Progress::RemovingTallies(Some(subject(5)))));
+			assert_eq!(tallies(), 0);
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 1);
+
+			let mut meter = WeightMeter::with_limit(step_weight());
+			assert_eq!(CountActivePoints::<Test>::step(cursor, &mut meter), Ok(None));
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
+			assert_eq!(Counts::<Test>::iter().count(), 0);
+		});
+	}
+
+	/// The removal resumes after the subject of the last removed tally. A tally before it stays.
+	#[test]
+	fn backfill_resumes_the_tally_removal_after_the_cursor() {
+		new_test_ext().execute_with(|| {
+			for subject_n in [5, 6] {
+				Tally::<Test>::insert(subject(subject_n), 3);
+			}
+			StorageVersion::new(1).put::<HonourPallet<Test>>();
+			let mut subjects = Tally::<Test>::iter_keys();
+			let first = subjects.next().expect("two tallies are seeded");
+			let second = subjects.next().expect("two tallies are seeded");
+
+			let mut meter = WeightMeter::with_limit(step_weight());
+			let cursor = CountActivePoints::<Test>::step(
+				Some(Progress::RemovingTallies(Some(first))),
+				&mut meter,
+			)
+			.unwrap();
+
+			assert_eq!(cursor, Some(Progress::RemovingTallies(Some(second))));
+			assert!(Tally::<Test>::contains_key(first));
+			assert!(!Tally::<Test>::contains_key(second));
 		});
 	}
 
@@ -1676,6 +1776,7 @@ mod counts {
 				Err(SteppedMigrationError::InsufficientWeight { required })
 			);
 			assert_eq!(counted_votes(), 0);
+			assert_eq!(tallies(), TALLIES);
 		});
 	}
 
@@ -1693,15 +1794,30 @@ mod counts {
 	}
 
 	/// A count that is full stays full. The backfill logs an error and counts the other points.
+	/// Subject 1 has counts before its first point, so the count keeps its tally. The step after
+	/// the last point removes the tally.
 	#[test]
 	fn backfill_keeps_a_full_count_and_counts_the_other_points() {
 		new_test_ext().execute_with(|| {
 			set_up_v1();
 			Counts::<Test>::insert(subject(1), VoteCounts { up: u32::MAX, down: 0 });
-			let mut meter = WeightMeter::new();
 
-			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
+			let mut cursor = None;
+			for _ in 0..Points::<Test>::iter_keys().count() {
+				let mut meter = WeightMeter::with_limit(step_weight());
+				cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
+				assert!(matches!(cursor, Some(Progress::Counted(_))));
+				assert!(Tally::<Test>::contains_key(subject(1)));
+			}
+			assert_eq!(tallies(), 1);
 
+			let mut meter = WeightMeter::with_limit(step_weight());
+			cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
+			assert_eq!(cursor, Some(Progress::RemovingTallies(Some(subject(1)))));
+			assert_eq!(tallies(), 0);
+
+			let mut meter = WeightMeter::with_limit(step_weight());
+			assert_eq!(CountActivePoints::<Test>::step(cursor, &mut meter), Ok(None));
 			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
 			assert_eq!(
 				Counts::<Test>::iter().collect::<CountsBySubject>(),
@@ -1709,6 +1825,7 @@ mod counts {
 					(subject(1), VoteCounts { up: u32::MAX, down: 0 }),
 					(subject(2), VoteCounts { up: 1, down: 0 }),
 					(subject(3), VoteCounts { up: 0, down: 1 }),
+					(subject(4), VoteCounts { up: 1, down: 1 }),
 				])
 			);
 		});
@@ -1728,13 +1845,14 @@ mod counts {
 
 				assert_eq!(meter.consumed(), Weight::zero());
 				assert_eq!(counted_votes(), 0);
+				assert_eq!(tallies(), TALLIES);
 				assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), version);
 			});
 		}
 	}
 
-	/// The three migrations in the order of the runtime, on votes of version 0. Then a voter
-	/// changes the direction of a migrated vote and clears it.
+	/// The two migrations in the order of the runtime, on votes of version 0. Then a voter changes
+	/// the direction of a migrated vote and clears it.
 	#[test]
 	fn migrated_votes_are_counted_and_stay_consistent() {
 		new_test_ext().execute_with(|| {
@@ -1774,9 +1892,8 @@ mod counts {
 			let mut meter = WeightMeter::new();
 			assert_eq!(MigratePointsToActive::<Test>::step(None, &mut meter), Ok(None));
 			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
-			assert_eq!(RemoveTally::<Test>::step(None, &mut meter), Ok(None));
 
-			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 3);
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
 			assert_eq!(Tally::<Test>::iter().count(), 0);
 			assert_eq!(counts(1), votes(1, 0));
 			assert_eq!(counts(2), votes(2, 0));
@@ -1798,10 +1915,9 @@ mod counts {
 		});
 	}
 
-	/// Run the backfill on seeded state of version 1 and return the pre-upgrade state.
+	/// Run the backfill and return the pre-upgrade state.
 	#[cfg(feature = "try-runtime")]
 	fn backfill_with_pre_upgrade_state() -> Vec<u8> {
-		set_up_v1();
 		let state = CountActivePoints::<Test>::pre_upgrade().unwrap();
 		let mut meter = WeightMeter::new();
 		assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
@@ -1812,6 +1928,7 @@ mod counts {
 	#[cfg(feature = "try-runtime")]
 	fn try_runtime_checks_accept_a_complete_backfill() {
 		new_test_ext().execute_with(|| {
+			set_up_v1();
 			let state = backfill_with_pre_upgrade_state();
 
 			assert_ok!(CountActivePoints::<Test>::post_upgrade(state));
@@ -1822,6 +1939,7 @@ mod counts {
 	#[cfg(feature = "try-runtime")]
 	fn try_runtime_checks_reject_wrong_counts() {
 		new_test_ext().execute_with(|| {
+			set_up_v1();
 			let state = backfill_with_pre_upgrade_state();
 			Counts::<Test>::insert(subject(2), VoteCounts { up: 1, down: 1 });
 
@@ -1834,8 +1952,88 @@ mod counts {
 
 	#[test]
 	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_kept_tally() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			let state = backfill_with_pre_upgrade_state();
+			Tally::<Test>::insert(subject(1), 1);
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("the migration must remove every tally".into())
+			);
+		});
+	}
+
+	/// The tally of subject 2 differs from the score of its points.
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_tally_that_differs_from_the_counts() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			Tally::<Test>::insert(subject(2), 5);
+			let state = backfill_with_pre_upgrade_state();
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("the score from the counts must match the tally".into())
+			);
+		});
+	}
+
+	/// Subject 5 has no points, so its tally must be the default score.
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_tally_of_a_subject_without_counts() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			Tally::<Test>::insert(subject(5), 3);
+			let state = backfill_with_pre_upgrade_state();
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("the score from the counts must match the tally".into())
+			);
+		});
+	}
+
+	/// The pallet removes a tally that returns to the default score, so subject 4 has none.
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_tally_with_the_default_score() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			Tally::<Test>::insert(subject(4), SUBJECT_DEFAULT_SCORE);
+			let state = backfill_with_pre_upgrade_state();
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("a tally must differ from the default score".into())
+			);
+		});
+	}
+
+	/// Subject 2 has no tally, so the score of its points must be the default score.
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_counts_of_a_subject_without_a_tally() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			Tally::<Test>::remove(subject(2));
+			let state = backfill_with_pre_upgrade_state();
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("a subject without a tally must have the default score".into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
 	fn try_runtime_checks_reject_an_old_storage_version() {
 		new_test_ext().execute_with(|| {
+			set_up_v1();
 			let state = backfill_with_pre_upgrade_state();
 			StorageVersion::new(1).put::<HonourPallet<Test>>();
 
@@ -1870,246 +2068,6 @@ mod counts {
 			Counts::<Test>::insert(subject(1), VoteCounts { up: 9, down: 9 });
 
 			assert_ok!(CountActivePoints::<Test>::post_upgrade(state));
-		});
-	}
-}
-
-/// [`RemoveTally`](crate::migration::v3::RemoveTally) removes the tallies of version 2.
-mod tally_removal {
-	use super::*;
-	use crate::migration::{
-		v2::CountsBySubject,
-		v3::{v2::Tally, RemoveTally},
-	};
-	use frame_support::{
-		migrations::{SteppedMigration, SteppedMigrationError},
-		traits::{GetStorageVersion, StorageVersion},
-		weights::WeightMeter,
-	};
-
-	/// The number of tallies that [`set_up_v2`] seeds.
-	const TALLIES: usize = 3;
-
-	fn step_weight() -> Weight {
-		<() as WeightInfo>::migrate_v3_step()
-	}
-
-	/// Seed the counts of four subjects and their tallies at storage version 2. Subject 4 has the
-	/// default score, so it has no tally.
-	fn set_up_v2() {
-		for (subject_n, up, down) in [(1, 1, 0), (2, 2, 0), (3, 0, 1), (4, 1, 1)] {
-			Counts::<Test>::insert(subject(subject_n), VoteCounts { up, down });
-		}
-		for (subject_n, tally) in [(1, 0), (2, 1), (3, -2)] {
-			Tally::<Test>::insert(subject(subject_n), tally);
-		}
-		StorageVersion::new(2).put::<HonourPallet<Test>>();
-	}
-
-	#[test]
-	fn removal_removes_every_tally_and_keeps_the_counts() {
-		new_test_ext().execute_with(|| {
-			set_up_v2();
-			let counts = Counts::<Test>::iter().collect::<CountsBySubject>();
-			let mut meter = WeightMeter::new();
-
-			assert_eq!(RemoveTally::<Test>::step(None, &mut meter), Ok(None));
-
-			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 3);
-			assert_eq!(Tally::<Test>::iter().count(), 0);
-			assert_eq!(Counts::<Test>::iter().collect::<CountsBySubject>(), counts);
-		});
-	}
-
-	#[test]
-	fn removal_step_weight_covers_one_tally() {
-		new_test_ext().execute_with(|| {
-			set_up_v2();
-			let mut cursor = None;
-			for removed in 1..=TALLIES {
-				let mut meter = WeightMeter::with_limit(step_weight());
-				cursor = RemoveTally::<Test>::step(cursor, &mut meter).unwrap();
-				assert!(cursor.is_some());
-				assert_eq!(Tally::<Test>::iter().count(), TALLIES - removed);
-			}
-			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
-
-			let mut meter = WeightMeter::with_limit(step_weight());
-			assert_eq!(RemoveTally::<Test>::step(cursor, &mut meter), Ok(None));
-			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 3);
-		});
-	}
-
-	#[test]
-	fn removal_step_requires_the_weight_of_one_tally() {
-		new_test_ext().execute_with(|| {
-			set_up_v2();
-			let required = step_weight();
-			let mut meter =
-				WeightMeter::with_limit(required.saturating_sub(Weight::from_parts(1, 0)));
-
-			assert_eq!(
-				RemoveTally::<Test>::step(None, &mut meter),
-				Err(SteppedMigrationError::InsufficientWeight { required })
-			);
-			assert_eq!(Tally::<Test>::iter().count(), TALLIES);
-		});
-	}
-
-	#[test]
-	fn removal_completes_on_empty_map() {
-		new_test_ext().execute_with(|| {
-			StorageVersion::new(2).put::<HonourPallet<Test>>();
-			let mut meter = WeightMeter::with_limit(step_weight());
-
-			assert_eq!(RemoveTally::<Test>::step(None, &mut meter), Ok(None));
-
-			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 3);
-		});
-	}
-
-	/// Versions 0 and 1 mean that the counts are not complete, and the removal logs an error.
-	/// Version 3 means that the removal ran already.
-	#[test]
-	fn removal_skips_a_chain_not_at_version_2() {
-		for version in [0, 1, 3] {
-			new_test_ext().execute_with(|| {
-				set_up_v2();
-				StorageVersion::new(version).put::<HonourPallet<Test>>();
-				let mut meter = WeightMeter::with_limit(step_weight());
-
-				assert_eq!(RemoveTally::<Test>::step(None, &mut meter), Ok(None));
-
-				assert_eq!(meter.consumed(), Weight::zero());
-				assert_eq!(Tally::<Test>::iter().count(), TALLIES);
-				assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), version);
-			});
-		}
-	}
-
-	/// Run the removal and return the pre-upgrade state.
-	#[cfg(feature = "try-runtime")]
-	fn remove_with_pre_upgrade_state() -> Vec<u8> {
-		let state = RemoveTally::<Test>::pre_upgrade().unwrap();
-		let mut meter = WeightMeter::new();
-		assert_eq!(RemoveTally::<Test>::step(None, &mut meter), Ok(None));
-		state
-	}
-
-	#[test]
-	#[cfg(feature = "try-runtime")]
-	fn try_runtime_checks_accept_a_complete_removal() {
-		new_test_ext().execute_with(|| {
-			set_up_v2();
-			let state = remove_with_pre_upgrade_state();
-
-			assert_ok!(RemoveTally::<Test>::post_upgrade(state));
-		});
-	}
-
-	#[test]
-	#[cfg(feature = "try-runtime")]
-	fn try_runtime_checks_reject_a_kept_tally() {
-		new_test_ext().execute_with(|| {
-			set_up_v2();
-			let state = remove_with_pre_upgrade_state();
-			Tally::<Test>::insert(subject(1), 0);
-
-			assert_eq!(
-				RemoveTally::<Test>::post_upgrade(state),
-				Err("the migration must remove every tally".into())
-			);
-		});
-	}
-
-	/// The tally of subject 2 differs from the score of its counts.
-	#[test]
-	#[cfg(feature = "try-runtime")]
-	fn try_runtime_checks_reject_a_tally_that_differs_from_the_counts() {
-		new_test_ext().execute_with(|| {
-			set_up_v2();
-			Tally::<Test>::insert(subject(2), 5);
-			let state = remove_with_pre_upgrade_state();
-
-			assert_eq!(
-				RemoveTally::<Test>::post_upgrade(state),
-				Err("the score from the counts must match the tally".into())
-			);
-		});
-	}
-
-	/// Subject 4 has no tally, so the score of its counts must be the default score.
-	#[test]
-	#[cfg(feature = "try-runtime")]
-	fn try_runtime_checks_reject_counts_of_a_subject_without_a_tally() {
-		new_test_ext().execute_with(|| {
-			set_up_v2();
-			Counts::<Test>::insert(subject(4), VoteCounts { up: 2, down: 0 });
-			let state = remove_with_pre_upgrade_state();
-
-			assert_eq!(
-				RemoveTally::<Test>::post_upgrade(state),
-				Err("the score from the counts must match the tally".into())
-			);
-		});
-	}
-
-	/// Subject 5 has no counts, so its tally must be the default score.
-	#[test]
-	#[cfg(feature = "try-runtime")]
-	fn try_runtime_checks_reject_a_tally_of_a_subject_without_counts() {
-		new_test_ext().execute_with(|| {
-			set_up_v2();
-			Tally::<Test>::insert(subject(5), 3);
-			let state = remove_with_pre_upgrade_state();
-
-			assert_eq!(
-				RemoveTally::<Test>::post_upgrade(state),
-				Err("the score from the counts must match the tally".into())
-			);
-		});
-	}
-
-	#[test]
-	#[cfg(feature = "try-runtime")]
-	fn try_runtime_checks_reject_an_old_storage_version() {
-		new_test_ext().execute_with(|| {
-			set_up_v2();
-			let state = remove_with_pre_upgrade_state();
-			StorageVersion::new(2).put::<HonourPallet<Test>>();
-
-			assert_eq!(
-				RemoveTally::<Test>::post_upgrade(state),
-				Err("the storage version must be 3 after the migration".into())
-			);
-		});
-	}
-
-	#[test]
-	#[cfg(feature = "try-runtime")]
-	fn try_runtime_checks_reject_a_chain_before_version_2() {
-		for version in [0, 1] {
-			new_test_ext().execute_with(|| {
-				set_up_v2();
-				StorageVersion::new(version).put::<HonourPallet<Test>>();
-
-				assert_eq!(
-					RemoveTally::<Test>::pre_upgrade(),
-					Err("`CountActivePoints` must run first".into())
-				);
-			});
-		}
-	}
-
-	#[test]
-	#[cfg(feature = "try-runtime")]
-	fn try_runtime_checks_skip_a_chain_at_version_3() {
-		new_test_ext().execute_with(|| {
-			set_up_v2();
-			StorageVersion::new(3).put::<HonourPallet<Test>>();
-			let state = RemoveTally::<Test>::pre_upgrade().unwrap();
-
-			assert_ok!(RemoveTally::<Test>::post_upgrade(state));
 		});
 	}
 }

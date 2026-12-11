@@ -17,9 +17,8 @@
 //! Storage migrations for the honour pallet.
 //!
 //! [`v1::MigratePointsToActive`] stores every point in the layout of version 1. Then
-//! [`v2::CountActivePoints`] counts the votes that the points hold, and [`v3::RemoveTally`]
-//! removes the scores that version 2 stores. All three are multi-block migrations and run in that
-//! order.
+//! [`v2::CountActivePoints`] counts the votes that the points hold and removes the scores that
+//! version 1 stores. Both are multi-block migrations and run in that order.
 //!
 //! `try-runtime on-runtime-upgrade` reports a storage version mismatch and undecodable entries
 //! for the upgrade that carries a multi-block migration. Both are expected: the pallet checks run
@@ -167,9 +166,25 @@ pub mod v1 {
 
 pub mod v2 {
 	use super::*;
-	use crate::types::CountChange;
+	use crate::{
+		types::{CountChange, Honour},
+		Counts,
+	};
 
-	/// Counts every [`PointInfo::Active`] point into [`Counts`](crate::Counts) over several blocks.
+	#[cfg(feature = "try-runtime")]
+	use crate::{inspect::Score, types::SUBJECT_DEFAULT_SCORE};
+
+	/// The storage as version 1 sees it.
+	pub mod v1 {
+		use super::*;
+
+		/// The honour score of each subject. A missing entry means a score of -1.
+		#[storage_alias]
+		pub type Tally<T: Config> = StorageMap<Pallet<T>, Blake2_128Concat, SubjectId, Honour>;
+	}
+
+	/// Counts every [`PointInfo::Active`] point into [`Counts`] and removes every entry of
+	/// [`v1::Tally`] over several blocks.
 	///
 	/// The migration runs only at storage version 1 and sets the version to 2 when it completes. It
 	/// must run after [`v1::MigratePointsToActive`]: at version 0 it logs an error and does
@@ -178,8 +193,18 @@ pub mod v2 {
 	/// [`v1::MigratePointsToActive`]: super::v1::MigratePointsToActive
 	pub struct CountActivePoints<T>(PhantomData<T>);
 
+	/// The progress of [`CountActivePoints`].
+	#[derive(Clone, Copy, Debug, Decode, Encode, Eq, MaxEncodedLen, PartialEq)]
+	pub enum Progress {
+		/// The migration counted the points up to and including the point with this alias.
+		Counted(PointAlias),
+		/// The migration counted every point and removes the tallies that remain. It resumes after
+		/// the subject of the last removed tally.
+		RemovingTallies(Option<SubjectId>),
+	}
+
 	impl<T: Config> SteppedMigration for CountActivePoints<T> {
-		type Cursor = PointAlias;
+		type Cursor = Progress;
 		type Identifier = MigrationId<19>;
 
 		fn id() -> Self::Identifier {
@@ -201,31 +226,58 @@ pub mod v2 {
 			if version != 1 {
 				return Ok(None);
 			}
+			// An iteration that removes a remaining tally reads and writes less than an iteration
+			// that counts a point, so the weight of one point covers both.
 			let required = T::WeightInfo::migrate_v2_step();
 			if meter.remaining().any_lt(required) {
 				return Err(SteppedMigrationError::InsufficientWeight { required });
 			}
 			while meter.try_consume(required).is_ok() {
 				// The iteration excludes the cursor, so a step never counts a point twice.
-				let mut points = match cursor {
-					Some(last) => Points::<T>::iter_from(Points::<T>::hashed_key_for(last)),
-					None => Points::<T>::iter(),
+				let next_point = match cursor {
+					Some(Progress::Counted(last)) =>
+						Points::<T>::iter_from(Points::<T>::hashed_key_for(last)).next(),
+					Some(Progress::RemovingTallies(_)) => None,
+					None => Points::<T>::iter().next(),
 				};
-				let Some((point_alias, point)) = points.next() else {
-					log::info!(target: LOG_TARGET, "counted all active points");
+				if let Some((point_alias, point)) = next_point {
+					if let PointInfo::Active { subject, direction, .. } = point {
+						// The step removes the tally of a subject that has no counts yet.
+						if !Counts::<T>::contains_key(subject) {
+							v1::Tally::<T>::remove(subject);
+						}
+						// The step logs the error and continues. A failed migration freezes the
+						// chain.
+						if let Err(error) =
+							Pallet::<T>::count(&subject, direction, CountChange::Add)
+						{
+							log::error!(
+								target: LOG_TARGET,
+								"cannot count the point {point_alias:?}: {error:?}",
+							);
+						}
+					}
+					cursor = Some(Progress::Counted(point_alias));
+					continue;
+				}
+				// A tally that remains disagrees with the points or with the counts. The iteration
+				// starts after the last removed tally, so a step never reads a removed entry again.
+				let mut subjects = match cursor {
+					Some(Progress::RemovingTallies(Some(last))) =>
+						v1::Tally::<T>::iter_keys_from(v1::Tally::<T>::hashed_key_for(last)),
+					_ => v1::Tally::<T>::iter_keys(),
+				};
+				let Some(subject) = subjects.next() else {
+					log::info!(target: LOG_TARGET, "counted every point and removed every tally");
 					StorageVersion::new(2).put::<Pallet<T>>();
 					return Ok(None);
 				};
-				if let PointInfo::Active { subject, direction, .. } = point {
-					// The step logs the error and continues. A failed migration freezes the chain.
-					if let Err(error) = Pallet::<T>::count(&subject, direction, CountChange::Add) {
-						log::error!(
-							target: LOG_TARGET,
-							"cannot count the point {point_alias:?}: {error:?}",
-						);
-					}
-				}
-				cursor = Some(point_alias);
+				log::error!(
+					target: LOG_TARGET,
+					"the tally of subject {subject:?} remains after the count of every point",
+				);
+				v1::Tally::<T>::remove(subject);
+				cursor = Some(Progress::RemovingTallies(Some(subject)));
 			}
 			Ok(cursor)
 		}
@@ -234,21 +286,46 @@ pub mod v2 {
 		fn pre_upgrade() -> Result<alloc::vec::Vec<u8>, sp_runtime::TryRuntimeError> {
 			let version = Pallet::<T>::on_chain_storage_version();
 			ensure!(version != 0, "`MigratePointsToActive` must run first");
-			Ok((version == 1).encode())
+			if version != 1 {
+				return Ok(None::<PreUpgradeState>.encode());
+			}
+			Ok(Some(v1::Tally::<T>::iter().collect::<PreUpgradeState>()).encode())
 		}
 
 		#[cfg(feature = "try-runtime")]
 		fn post_upgrade(state: alloc::vec::Vec<u8>) -> Result<(), sp_runtime::TryRuntimeError> {
-			let from_version_1 = bool::decode_all(&mut &state[..])
+			let state = Option::<PreUpgradeState>::decode_all(&mut &state[..])
 				.map_err(|_| "the pre-upgrade state must decode")?;
-			if !from_version_1 {
+			let Some(tallies) = state else {
 				log::info!(target: LOG_TARGET, "the storage version was not 1; nothing to check");
 				return Ok(());
-			}
+			};
+
 			ensure!(
-				crate::Counts::<T>::iter().collect::<CountsBySubject>() ==
-					counts_from_points::<T>(),
+				Counts::<T>::iter().collect::<CountsBySubject>() == counts_from_points::<T>(),
 				"the counts must match the active points"
+			);
+			ensure!(
+				v1::Tally::<T>::iter_keys().next().is_none(),
+				"the migration must remove every tally"
+			);
+			for (subject, tally) in &tallies {
+				ensure!(
+					*tally != SUBJECT_DEFAULT_SCORE,
+					"a tally must differ from the default score"
+				);
+				ensure!(
+					<Pallet<T> as Score>::read(subject) == *tally,
+					"the score from the counts must match the tally"
+				);
+			}
+			// Every subject with a tally has a score other than the default. The number of such
+			// scores equals the number of tallies, so no subject without a tally has one.
+			ensure!(
+				Counts::<T>::iter_values()
+					.filter(|counts| counts.score() != SUBJECT_DEFAULT_SCORE)
+					.count() == tallies.len(),
+				"a subject without a tally must have the default score"
 			);
 			ensure!(
 				Pallet::<T>::on_chain_storage_version() == 2,
@@ -257,6 +334,11 @@ pub mod v2 {
 			Ok(())
 		}
 	}
+
+	/// The tallies that [`CountActivePoints::pre_upgrade`] hands to
+	/// [`CountActivePoints::post_upgrade`].
+	#[cfg(feature = "try-runtime")]
+	type PreUpgradeState = alloc::vec::Vec<(SubjectId, Honour)>;
 
 	/// The counts of each subject, ordered by subject.
 	#[cfg(any(test, feature = "try-runtime"))]
@@ -274,140 +356,5 @@ pub mod v2 {
 			}
 		}
 		counts
-	}
-}
-
-pub mod v3 {
-	use super::*;
-	use crate::types::Honour;
-
-	#[cfg(feature = "try-runtime")]
-	use crate::{inspect::Score, types::SUBJECT_DEFAULT_SCORE};
-
-	/// The storage as version 2 sees it.
-	pub mod v2 {
-		use super::*;
-
-		/// The honour score of each subject. A missing entry means a score of -1.
-		#[storage_alias]
-		pub type Tally<T: Config> = StorageMap<Pallet<T>, Blake2_128Concat, SubjectId, Honour>;
-	}
-
-	/// Removes every entry of [`v2::Tally`] over several blocks.
-	///
-	/// [`Counts`](crate::Counts) holds the votes that the score derives from. The migration runs
-	/// only at storage version 2 and sets the version to 3 when it completes. It must run after
-	/// [`CountActivePoints`]: at version 0 or 1 it logs an error and does nothing.
-	///
-	/// [`CountActivePoints`]: super::v2::CountActivePoints
-	pub struct RemoveTally<T>(PhantomData<T>);
-
-	impl<T: Config> SteppedMigration for RemoveTally<T> {
-		type Cursor = SubjectId;
-		type Identifier = MigrationId<19>;
-
-		fn id() -> Self::Identifier {
-			MigrationId { pallet_id: *b"indiv-pallet-honour", version_from: 2, version_to: 3 }
-		}
-
-		fn step(
-			mut cursor: Option<Self::Cursor>,
-			meter: &mut WeightMeter,
-		) -> Result<Option<Self::Cursor>, SteppedMigrationError> {
-			let version = Pallet::<T>::on_chain_storage_version();
-			if version < 2 {
-				log::error!(
-					target: LOG_TARGET,
-					"the storage version is {version:?}; `CountActivePoints` must run first",
-				);
-				return Ok(None);
-			}
-			if version != 2 {
-				return Ok(None);
-			}
-			let required = T::WeightInfo::migrate_v3_step();
-			if meter.remaining().any_lt(required) {
-				return Err(SteppedMigrationError::InsufficientWeight { required });
-			}
-			while meter.try_consume(required).is_ok() {
-				// The iteration starts after the last removed subject, so a step never reads a
-				// removed entry again.
-				let mut subjects = match cursor {
-					Some(last) =>
-						v2::Tally::<T>::iter_keys_from(v2::Tally::<T>::hashed_key_for(last)),
-					None => v2::Tally::<T>::iter_keys(),
-				};
-				let Some(subject) = subjects.next() else {
-					log::info!(target: LOG_TARGET, "removed the tally of every subject");
-					StorageVersion::new(3).put::<Pallet<T>>();
-					return Ok(None);
-				};
-				v2::Tally::<T>::remove(subject);
-				cursor = Some(subject);
-			}
-			Ok(cursor)
-		}
-
-		#[cfg(feature = "try-runtime")]
-		fn pre_upgrade() -> Result<alloc::vec::Vec<u8>, sp_runtime::TryRuntimeError> {
-			let version = Pallet::<T>::on_chain_storage_version();
-			ensure!(version >= 2, "`CountActivePoints` must run first");
-			if version != 2 {
-				return Ok(None::<TalliesBySubject>.encode());
-			}
-			Ok(Some(v2::Tally::<T>::iter().collect::<TalliesBySubject>()).encode())
-		}
-
-		#[cfg(feature = "try-runtime")]
-		fn post_upgrade(state: alloc::vec::Vec<u8>) -> Result<(), sp_runtime::TryRuntimeError> {
-			let state = Option::<TalliesBySubject>::decode_all(&mut &state[..])
-				.map_err(|_| "the pre-upgrade state must decode")?;
-			let Some(tallies) = state else {
-				log::info!(target: LOG_TARGET, "the storage version was not 2; nothing to check");
-				return Ok(());
-			};
-
-			ensure!(
-				v2::Tally::<T>::iter_keys().next().is_none(),
-				"the migration must remove every tally"
-			);
-			let mismatches = find_score_mismatches::<T>(&tallies);
-			for subject in &mismatches {
-				log::error!(
-					target: LOG_TARGET,
-					"the score of subject {subject:?} from its counts differs from its tally",
-				);
-			}
-			ensure!(mismatches.is_empty(), "the score from the counts must match the tally");
-			ensure!(
-				Pallet::<T>::on_chain_storage_version() == 3,
-				"the storage version must be 3 after the migration"
-			);
-			Ok(())
-		}
-	}
-
-	/// The tally of each subject, ordered by subject.
-	#[cfg(feature = "try-runtime")]
-	pub(crate) type TalliesBySubject = alloc::collections::BTreeMap<SubjectId, Honour>;
-
-	/// Find the subjects whose score from [`Counts`](crate::Counts) differs from their tally.
-	///
-	/// A subject without a tally has the score [`SUBJECT_DEFAULT_SCORE`].
-	#[cfg(feature = "try-runtime")]
-	pub(crate) fn find_score_mismatches<T: Config>(
-		tallies: &TalliesBySubject,
-	) -> alloc::vec::Vec<SubjectId> {
-		tallies
-			.keys()
-			.copied()
-			.chain(crate::Counts::<T>::iter_keys())
-			.collect::<alloc::collections::BTreeSet<_>>()
-			.into_iter()
-			.filter(|subject| {
-				let tally = tallies.get(subject).copied().unwrap_or(SUBJECT_DEFAULT_SCORE);
-				<Pallet<T> as Score>::read(subject) != tally
-			})
-			.collect()
 	}
 }

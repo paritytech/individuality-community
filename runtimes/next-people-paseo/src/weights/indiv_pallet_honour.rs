@@ -145,6 +145,11 @@ impl<T: frame_system::Config> indiv_pallet_honour::WeightInfo for WeightInfo<T> 
 	/// Proof: `Honour::Points` (`max_values`: None, `max_size`: Some(122), added: 2597, mode: `MaxEncodedLen`)
 	/// Storage: `Honour::Counts` (r:1 w:1)
 	/// Proof: `Honour::Counts` (`max_values`: None, `max_size`: Some(56), added: 2531, mode: `MaxEncodedLen`)
+	/// Storage: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:0 w:1)
+	/// Proof: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:0 w:1)
+	///
+	/// Hand-written estimate: the benchmarked weight plus the removal of `Honour::Tally`. The
+	/// benchmark bot must regenerate this file.
 	fn migrate_v2_step() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `321`
@@ -153,20 +158,6 @@ impl<T: frame_system::Config> indiv_pallet_honour::WeightInfo for WeightInfo<T> 
 		Weight::from_parts(16_447_000, 0)
 			.saturating_add(Weight::from_parts(0, 6184))
 			.saturating_add(T::DbWeight::get().reads(4))
-			.saturating_add(T::DbWeight::get().writes(1))
-	}
-	/// Storage: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a665574e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
-	/// Proof: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a665574e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
-	/// Storage: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:1 w:1)
-	/// Proof: UNKNOWN KEY `0x316d8a98c655205accc0e15aa7a66557d5ad2e089bda4cafcd39ee94651bcb94` (r:1 w:1)
-	fn migrate_v3_step() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `142`
-		//  Estimated: `3607`
-		// Minimum execution time: 9_380_000 picoseconds.
-		Weight::from_parts(10_210_000, 0)
-			.saturating_add(Weight::from_parts(0, 3607))
-			.saturating_add(T::DbWeight::get().reads(2))
-			.saturating_add(T::DbWeight::get().writes(1))
+			.saturating_add(T::DbWeight::get().writes(2))
 	}
 }
