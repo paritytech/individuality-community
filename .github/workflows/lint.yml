@@ -14,11 +14,6 @@ concurrency:
 jobs:
   lint:
     runs-on: parity-ubuntu
-    # Must exceed a cold-cache build: the Clippy step runs two full `--all-targets` passes, which
-    # takes ~20 minutes with nothing in the cache. Rust caches are evicted routinely, since a full
-    # set is ~4 GB per branch against GitHub's 10 GB per-repository budget. A timeout that a cold
-    # build cannot fit under is self-perpetuating: the job is cancelled, so `rust-cache` skips its
-    # save step, so the next run is cold as well.
     timeout-minutes: 40
     steps:
       - name: Install updates and protobuf-compiler
@@ -61,6 +56,10 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: "individuality-cache-clippy"
+          # Save only on main. Pull requests would otherwise save caches that only they
+          # can restore, and once all caches in the repository exceed GitHub's 10 GB limit,
+          # main's cache, which every pull request restores, could be evicted.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
         env:
