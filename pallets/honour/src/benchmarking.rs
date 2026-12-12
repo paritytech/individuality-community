@@ -17,7 +17,7 @@
 use crate::{
 	migration::{
 		v1::{v0, MigratePointsToActive},
-		v2::{v1::Tally, CountActivePoints, Progress},
+		v2::{v1::Tally, CountActivePoints},
 	},
 	*,
 };
@@ -314,11 +314,10 @@ mod benches {
 
 		#[block]
 		{
-			cursor =
-				CountActivePoints::<T>::step(Some(Progress::Counted(first)), &mut meter).unwrap();
+			cursor = CountActivePoints::<T>::step(Some(first), &mut meter).unwrap();
 		}
 
-		assert_eq!(cursor, Some(Progress::Counted(second)));
+		assert_eq!(cursor, Some(second));
 		assert!(!Tally::<T>::contains_key(SUBJECT));
 		assert_eq!(Counts::<T>::get(SUBJECT), Some(VoteCounts { up: 1, down: 0 }));
 	}

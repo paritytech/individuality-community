@@ -1356,7 +1356,7 @@ mod counts {
 	use super::*;
 	use crate::migration::{
 		v1::{v0, MigratePointsToActive},
-		v2::{counts_from_points, v1::Tally, CountActivePoints, CountsBySubject, Progress},
+		v2::{counts_from_points, v1::Tally, CountActivePoints, CountsBySubject},
 	};
 	use frame_support::{
 		migrations::{SteppedMigration, SteppedMigrationError},
@@ -1627,7 +1627,7 @@ mod counts {
 	}
 
 	#[test]
-	fn backfill_counts_every_active_point_and_removes_every_tally() {
+	fn backfill_counts_every_active_point_and_removes_their_tallies() {
 		new_test_ext().execute_with(|| {
 			set_up_v1();
 			let mut meter = WeightMeter::new();
@@ -1664,7 +1664,7 @@ mod counts {
 				let remaining = tallies();
 				let mut meter = WeightMeter::with_limit(step_weight());
 				cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
-				assert!(matches!(cursor, Some(Progress::Counted(_))));
+				assert!(cursor.is_some());
 				// Each step reads one point, which holds one vote or none. It removes one tally or
 				// none.
 				assert!(counted_votes() - counted <= 1);
@@ -1681,85 +1681,6 @@ mod counts {
 				Counts::<Test>::iter().collect::<CountsBySubject>(),
 				counts_from_points::<Test>()
 			);
-		});
-	}
-
-	/// Subjects 5 and 6 have a tally but no active point. Each step after the last point removes
-	/// one of the tallies.
-	#[test]
-	fn backfill_removes_one_remaining_tally_per_step() {
-		new_test_ext().execute_with(|| {
-			set_up_v1();
-			for subject_n in [5, 6] {
-				Tally::<Test>::insert(subject(subject_n), 3);
-			}
-			let mut cursor = None;
-			for _ in 0..Points::<Test>::iter_keys().count() {
-				let mut meter = WeightMeter::with_limit(step_weight());
-				cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
-			}
-			assert_eq!(tallies(), 2);
-
-			for remaining in [1, 0] {
-				let mut meter = WeightMeter::with_limit(step_weight());
-				cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
-				assert!(matches!(cursor, Some(Progress::RemovingTallies(Some(_)))));
-				assert_eq!(tallies(), remaining);
-				assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 1);
-			}
-
-			let mut meter = WeightMeter::with_limit(step_weight());
-			assert_eq!(CountActivePoints::<Test>::step(cursor, &mut meter), Ok(None));
-			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
-			assert_eq!(
-				Counts::<Test>::iter().collect::<CountsBySubject>(),
-				counts_from_points::<Test>()
-			);
-		});
-	}
-
-	/// The backfill removes a tally on a chain without points before it completes.
-	#[test]
-	fn backfill_removes_a_tally_on_a_chain_without_points() {
-		new_test_ext().execute_with(|| {
-			Tally::<Test>::insert(subject(5), 3);
-			StorageVersion::new(1).put::<HonourPallet<Test>>();
-
-			let mut meter = WeightMeter::with_limit(step_weight());
-			let cursor = CountActivePoints::<Test>::step(None, &mut meter).unwrap();
-			assert_eq!(cursor, Some(Progress::RemovingTallies(Some(subject(5)))));
-			assert_eq!(tallies(), 0);
-			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 1);
-
-			let mut meter = WeightMeter::with_limit(step_weight());
-			assert_eq!(CountActivePoints::<Test>::step(cursor, &mut meter), Ok(None));
-			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
-			assert_eq!(Counts::<Test>::iter().count(), 0);
-		});
-	}
-
-	/// The removal resumes after the subject of the last removed tally. A tally before it stays.
-	#[test]
-	fn backfill_resumes_the_tally_removal_after_the_cursor() {
-		new_test_ext().execute_with(|| {
-			for subject_n in [5, 6] {
-				Tally::<Test>::insert(subject(subject_n), 3);
-			}
-			StorageVersion::new(1).put::<HonourPallet<Test>>();
-			let mut subjects = Tally::<Test>::iter_keys();
-			let first = subjects.next().expect("two tallies are seeded");
-			let second = subjects.next().expect("two tallies are seeded");
-
-			let mut meter = WeightMeter::with_limit(step_weight());
-			let cursor = CountActivePoints::<Test>::step(
-				Some(Progress::RemovingTallies(Some(first))),
-				&mut meter,
-			)
-			.unwrap();
-
-			assert_eq!(cursor, Some(Progress::RemovingTallies(Some(second))));
-			assert!(Tally::<Test>::contains_key(first));
-			assert!(!Tally::<Test>::contains_key(second));
 		});
 	}
 
@@ -1793,31 +1714,32 @@ mod counts {
 		});
 	}
 
+	/// The backfill keeps the tally of a subject without an active point and completes.
+	#[test]
+	fn backfill_keeps_a_tally_without_points_and_completes() {
+		new_test_ext().execute_with(|| {
+			Tally::<Test>::insert(subject(5), 3);
+			StorageVersion::new(1).put::<HonourPallet<Test>>();
+			let mut meter = WeightMeter::with_limit(step_weight());
+
+			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
+
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
+			assert_eq!(Tally::<Test>::iter_keys().collect::<Vec<_>>(), vec![subject(5)]);
+		});
+	}
+
 	/// A count that is full stays full. The backfill logs an error and counts the other points.
-	/// Subject 1 has counts before its first point, so the count keeps its tally. The step after
-	/// the last point removes the tally.
+	/// Subject 1 has counts before its first point, so the backfill keeps its tally.
 	#[test]
 	fn backfill_keeps_a_full_count_and_counts_the_other_points() {
 		new_test_ext().execute_with(|| {
 			set_up_v1();
 			Counts::<Test>::insert(subject(1), VoteCounts { up: u32::MAX, down: 0 });
+			let mut meter = WeightMeter::new();
 
-			let mut cursor = None;
-			for _ in 0..Points::<Test>::iter_keys().count() {
-				let mut meter = WeightMeter::with_limit(step_weight());
-				cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
-				assert!(matches!(cursor, Some(Progress::Counted(_))));
-				assert!(Tally::<Test>::contains_key(subject(1)));
-			}
-			assert_eq!(tallies(), 1);
+			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
 
-			let mut meter = WeightMeter::with_limit(step_weight());
-			cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
-			assert_eq!(cursor, Some(Progress::RemovingTallies(Some(subject(1)))));
-			assert_eq!(tallies(), 0);
-
-			let mut meter = WeightMeter::with_limit(step_weight());
-			assert_eq!(CountActivePoints::<Test>::step(cursor, &mut meter), Ok(None));
 			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
 			assert_eq!(
 				Counts::<Test>::iter().collect::<CountsBySubject>(),
@@ -1828,6 +1750,7 @@ mod counts {
 					(subject(4), VoteCounts { up: 1, down: 1 }),
 				])
 			);
+			assert_eq!(Tally::<Test>::iter_keys().collect::<Vec<_>>(), vec![subject(1)]);
 		});
 	}
 
@@ -1981,10 +1904,10 @@ mod counts {
 		});
 	}
 
-	/// Subject 5 has no points, so its tally must be the default score.
+	/// Subject 5 has no points, so the backfill keeps its tally.
 	#[test]
 	#[cfg(feature = "try-runtime")]
-	fn try_runtime_checks_reject_a_tally_of_a_subject_without_counts() {
+	fn try_runtime_checks_reject_a_tally_of_a_subject_without_points() {
 		new_test_ext().execute_with(|| {
 			set_up_v1();
 			Tally::<Test>::insert(subject(5), 3);
@@ -1992,7 +1915,7 @@ mod counts {
 
 			assert_eq!(
 				CountActivePoints::<Test>::post_upgrade(state),
-				Err("the score from the counts must match the tally".into())
+				Err("the migration must remove every tally".into())
 			);
 		});
 	}

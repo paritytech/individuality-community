@@ -17,8 +17,9 @@
 //! Storage migrations for the honour pallet.
 //!
 //! [`v1::MigratePointsToActive`] stores every point in the layout of version 1. Then
-//! [`v2::CountActivePoints`] counts the votes that the points hold and removes the scores that
-//! version 1 stores. Both are multi-block migrations and run in that order.
+//! [`v2::CountActivePoints`] counts the votes that the points hold and removes the score that
+//! version 1 stores for each subject that it counts. Both are multi-block migrations and run in
+//! that order.
 //!
 //! `try-runtime on-runtime-upgrade` reports a storage version mismatch and undecodable entries
 //! for the upgrade that carries a multi-block migration. Both are expected: the pallet checks run
@@ -183,28 +184,19 @@ pub mod v2 {
 		pub type Tally<T: Config> = StorageMap<Pallet<T>, Blake2_128Concat, SubjectId, Honour>;
 	}
 
-	/// Counts every [`PointInfo::Active`] point into [`Counts`] and removes every entry of
-	/// [`v1::Tally`] over several blocks.
+	/// Counts every [`PointInfo::Active`] point into [`Counts`] over several blocks and removes the
+	/// [`v1::Tally`] entry of each subject that it counts.
 	///
 	/// The migration runs only at storage version 1 and sets the version to 2 when it completes. It
 	/// must run after [`v1::MigratePointsToActive`]: at version 0 it logs an error and does
-	/// nothing.
+	/// nothing. The migration keeps the tally of a subject without an active point or with counts
+	/// before its first point. The try-runtime check reports such a tally.
 	///
 	/// [`v1::MigratePointsToActive`]: super::v1::MigratePointsToActive
 	pub struct CountActivePoints<T>(PhantomData<T>);
 
-	/// The progress of [`CountActivePoints`].
-	#[derive(Clone, Copy, Debug, Decode, Encode, Eq, MaxEncodedLen, PartialEq)]
-	pub enum Progress {
-		/// The migration counted the points up to and including the point with this alias.
-		Counted(PointAlias),
-		/// The migration counted every point and removes the tallies that remain. It resumes after
-		/// the subject of the last removed tally.
-		RemovingTallies(Option<SubjectId>),
-	}
-
 	impl<T: Config> SteppedMigration for CountActivePoints<T> {
-		type Cursor = Progress;
+		type Cursor = PointAlias;
 		type Identifier = MigrationId<19>;
 
 		fn id() -> Self::Identifier {
@@ -226,58 +218,35 @@ pub mod v2 {
 			if version != 1 {
 				return Ok(None);
 			}
-			// An iteration that removes a remaining tally reads and writes less than an iteration
-			// that counts a point, so the weight of one point covers both.
 			let required = T::WeightInfo::migrate_v2_step();
 			if meter.remaining().any_lt(required) {
 				return Err(SteppedMigrationError::InsufficientWeight { required });
 			}
 			while meter.try_consume(required).is_ok() {
 				// The iteration excludes the cursor, so a step never counts a point twice.
-				let next_point = match cursor {
-					Some(Progress::Counted(last)) =>
-						Points::<T>::iter_from(Points::<T>::hashed_key_for(last)).next(),
-					Some(Progress::RemovingTallies(_)) => None,
-					None => Points::<T>::iter().next(),
+				let mut points = match cursor {
+					Some(last) => Points::<T>::iter_from(Points::<T>::hashed_key_for(last)),
+					None => Points::<T>::iter(),
 				};
-				if let Some((point_alias, point)) = next_point {
-					if let PointInfo::Active { subject, direction, .. } = point {
-						// The step removes the tally of a subject that has no counts yet.
-						if !Counts::<T>::contains_key(subject) {
-							v1::Tally::<T>::remove(subject);
-						}
-						// The step logs the error and continues. A failed migration freezes the
-						// chain.
-						if let Err(error) =
-							Pallet::<T>::count(&subject, direction, CountChange::Add)
-						{
-							log::error!(
-								target: LOG_TARGET,
-								"cannot count the point {point_alias:?}: {error:?}",
-							);
-						}
-					}
-					cursor = Some(Progress::Counted(point_alias));
-					continue;
-				}
-				// A tally that remains disagrees with the points or with the counts. The iteration
-				// starts after the last removed tally, so a step never reads a removed entry again.
-				let mut subjects = match cursor {
-					Some(Progress::RemovingTallies(Some(last))) =>
-						v1::Tally::<T>::iter_keys_from(v1::Tally::<T>::hashed_key_for(last)),
-					_ => v1::Tally::<T>::iter_keys(),
-				};
-				let Some(subject) = subjects.next() else {
-					log::info!(target: LOG_TARGET, "counted every point and removed every tally");
+				let Some((point_alias, point)) = points.next() else {
+					log::info!(target: LOG_TARGET, "counted all active points");
 					StorageVersion::new(2).put::<Pallet<T>>();
 					return Ok(None);
 				};
-				log::error!(
-					target: LOG_TARGET,
-					"the tally of subject {subject:?} remains after the count of every point",
-				);
-				v1::Tally::<T>::remove(subject);
-				cursor = Some(Progress::RemovingTallies(Some(subject)));
+				if let PointInfo::Active { subject, direction, .. } = point {
+					// The step removes the tally of a subject that has no counts yet.
+					if !Counts::<T>::contains_key(subject) {
+						v1::Tally::<T>::remove(subject);
+					}
+					// The step logs the error and continues. A failed migration freezes the chain.
+					if let Err(error) = Pallet::<T>::count(&subject, direction, CountChange::Add) {
+						log::error!(
+							target: LOG_TARGET,
+							"cannot count the point {point_alias:?}: {error:?}",
+						);
+					}
+				}
+				cursor = Some(point_alias);
 			}
 			Ok(cursor)
 		}
