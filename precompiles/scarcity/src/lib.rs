@@ -61,8 +61,33 @@
 //! ignore the flag, so a misdirected mint still has a remedy and a locked token can still be
 //! destroyed. Soulbound binds the holder, not the issuer; EIP-5192 reads `locked` as
 //! non-transferable outright, and this is the documented deviation from it. A mint announces the
-//! status it settled on, `Locked` or `Unlocked`, which is the only point either can be emitted
-//! because the flag is fixed when the item is defined.
+//! status it settled on, `Locked` or `Unlocked`. The flag is fixed when the item is defined, so a
+//! soulbound token never announces again.
+//!
+//! A holder can pledge a token to another account until a time it picks: natively and fee-less,
+//! or through `pledge` here, paid. Until then `locked()` answers true and the holder paths revert.
+//! The pledgee ends the pledge: `seize` moves the token to an empty purse key or a contract it
+//! names, and `release` gives the pledge up. `forceTransfer` and `forceBurn` also end it. A
+//! contract pledgee takes the token into its own custody with `seize(tokenId, address(this))`. A
+//! token in a contract's custody cannot be pledged, because the contract can enforce the same terms
+//! in its own code. The pledgee moves the token through `seize` alone: `transferFrom` and
+//! `safeTransferFrom` refuse it, as ERC-5192 requires of the EIP-721 transfer functions while
+//! `locked()` answers true. A pledge is not an approval: the holder cannot revoke it and it binds
+//! the holder, so `getApproved` stays the zero address and `approve` keeps reverting, and
+//! `pledgeOf` is the read that reports it.
+//!
+//! The precompile identifies the pledgee by its address. `pledge` stores the account the pledgee
+//! address resolves to, which is the fallback account while the address is unmapped. An owner
+//! that maps its account afterwards resolves to its original account, and still seizes and
+//! releases because both accounts have the same address. A native pledge can name the fallback
+//! account of the holder's own address, which the pallet does not see as the holder. The address
+//! match would then let the holder act as the pledgee, so a caller with the holder's address is
+//! never the pledgee.
+//!
+//! `pledge` emits `Locked`. `seize`, `release` and a `forceTransfer` that clears a pledge with
+//! effect emit `Unlocked`. A native pledge emits no log, as a native transfer emits no
+//! `Transfer`, and an expiry emits nothing, so a consumer reads `locked()` or `pledgeOf()` rather
+//! than following the lock events.
 //!
 //! `name()`, `symbol()`, `tokenURI()`, ERC-7572 `contractURI()` and ERC-2981 `royaltyInfo()`
 //! read reserved metadata keys rather than dedicated pallet fields, so a collection opts into
@@ -135,12 +160,12 @@
 //! A purse key receives a token only while it holds none. A contract holds any number. A runtime
 //! names its contracts through `indiv-pallet-scarcity`'s `ContractAccounts`, and
 //! [`ReviveContracts`] answers from `pallet-revive`: an account is a contract while code is
-//! deployed at its address. A token that arrives at a contract is stored in the pallet's
-//! `ContractNfts`, keyed by the contract, the collection and the instance. `ownerOf` names the
-//! contract, and `balanceOf` counts every token of the collection the contract holds. The contract
-//! moves a token out with `transferFrom`, as every holder does. `safeTransferFrom` into a contract
-//! reverts, because the receiver callback is unavailable, so a sender uses `transferFrom` or the
-//! native transfer.
+//! deployed at its address. A token that arrives at a deployed contract is in its custody: the
+//! pallet stores it in `ContractNfts`, keyed by the contract, the collection and the instance.
+//! `ownerOf` names the contract, and `balanceOf` counts every token of the collection the contract
+//! holds. The contract moves a token out with `transferFrom`, as every holder does.
+//! `safeTransferFrom` into a contract reverts, because the receiver callback is unavailable, so a
+//! sender uses `transferFrom` or the native transfer.
 //!
 //! Anyone can send a token to a contract, and an unwanted token blocks nothing. The collection
 //! owner keeps `forceTransfer` and `forceBurn` over tokens that a contract holds.
@@ -148,7 +173,9 @@
 //! `pallet-revive` records a contract only when its constructor returns, so [`ReviveContracts`]
 //! treats an address under construction as a purse key. A constructor receives at most one token
 //! at its own address, and a token sent to the precomputed address in advance makes that receipt
-//! revert. A contract that needs tokens receives them after deployment.
+//! revert. A token that arrives before the constructor returns stays in a purse key outside the
+//! contract's custody, so the contract can pledge it. A contract that needs tokens receives them
+//! after deployment.
 //!
 //! A contract cannot learn who sent a token. No push calls the contract, and after the push
 //! `ownerOf` names the contract. A contract that credits senders records each claimant before the
@@ -162,6 +189,10 @@
 //!   contract checks that `ownerOf(tokenId)` names it and that the nonce is one above the record. A
 //!   token that moved again, for example in a sale, gets no credit.
 //! - A failed fee-less dispatch also raises the nonce, so the claimant then records again.
+//! - The contract refuses a record while `locked()` answers true. The claimant cannot push such a
+//!   token, and the pledgee of a pledged token can seize it into the contract, which the nonce
+//!   check cannot tell from a push. A pledge raises the nonce, so a record made before the pledge
+//!   never matches a later seize.
 //!
 //! The `StakeVault` fixture in `indiv-precompile-fixtures` follows these rules.
 //!
@@ -208,7 +239,7 @@ use frame_support::traits::Get;
 use indiv_pallet_scarcity::{
 	CollectionId, CollectionMetadata, Collections, ContractAccounts, ContractNfts,
 	Error as ScarcityError, InstanceId, InstanceMetadata, ItemMetadata, MetadataKeyOf,
-	MetadataValueOf, Nft, NftsByOwner, Transferability,
+	MetadataValueOf, NftOf, NftsByOwner, Transferability,
 };
 use pallet_revive::{
 	precompiles::{
@@ -319,6 +350,19 @@ pub const ERR_UNKNOWN_ITEM: &str = "unknown item";
 pub const ERR_ROYALTY_OVERFLOW: &str = "royalty exceeds the representable range";
 /// Revert reason when a reserved metadata value is not valid UTF-8.
 pub const ERR_RESERVED_NOT_UTF8: &str = "reserved metadata value is not valid UTF-8";
+/// Revert reason when a pledge names the zero address as its pledgee.
+pub const ERR_ZERO_PLEDGEE: &str = "pledgee is the zero address";
+/// Revert reason when the caller holds no pledge with effect on the token.
+pub const ERR_NOT_PLEDGEE: &str = "caller holds no pledge on this token";
+/// Revert reason when the pledgee moves a token through an ERC-721 transfer function.
+pub const ERR_PLEDGEE_TRANSFER: &str =
+	"caller holds the pledge on this token: a pledgee moves it through seize";
+/// Revert reason when a contract pledges a token it holds in the pallet's `ContractNfts`.
+pub const ERR_CONTRACT_HOLDING: &str =
+	"a contract cannot pledge a token in its custody: it enforces the terms in its own code";
+/// Revert reason when the holder moves a token that carries a pledge with effect.
+pub const ERR_PLEDGED: &str =
+	"token is pledged: only the pledgee can move it until the pledge ends";
 
 /// Registers a purse key's address when an instance arrives at it, for `indiv-pallet-scarcity`'s
 /// [`OnPurseOccupied`](indiv_pallet_scarcity::OnPurseOccupied) hook.
@@ -406,7 +450,7 @@ fn collection_id_of(address: &[u8; 20]) -> CollectionId {
 ///
 /// Anything else propagates as a plain error, which traps the frame rather than reverting.
 fn revert_scarcity<T: indiv_pallet_scarcity::Config>(e: DispatchError) -> Error {
-	let cases: [(ScarcityError<T>, &str); 22] = [
+	let cases: [(ScarcityError<T>, &str); 28] = [
 		(ScarcityError::NoPermission, "caller is not the collection owner"),
 		(ScarcityError::UnknownCollection, ERR_UNKNOWN_COLLECTION),
 		(ScarcityError::UnknownItem, ERR_UNKNOWN_ITEM),
@@ -429,6 +473,15 @@ fn revert_scarcity<T: indiv_pallet_scarcity::Config>(e: DispatchError) -> Error 
 		(ScarcityError::CollectionItemsNotEmpty, "item definitions must be deleted first"),
 		(ScarcityError::CollectionMetadataNotEmpty, "collection metadata must be removed first"),
 		(ScarcityError::DeletionInvariant, "stored counters or deposits do not permit deletion"),
+		(ScarcityError::Pledged, ERR_PLEDGED),
+		(ScarcityError::NotPledgee, ERR_NOT_PLEDGEE),
+		(ScarcityError::AlreadyPledged, "token already carries a pledge"),
+		(
+			ScarcityError::PledgeExpiry,
+			"pledge must end in the future and within the maximum duration",
+		),
+		(ScarcityError::PledgeToSelf, "token cannot be pledged to its holder"),
+		(ScarcityError::ContractHolding, ERR_CONTRACT_HOLDING),
 	];
 	for (error, reason) in cases {
 		if e == DispatchError::from(error) {
@@ -466,7 +519,7 @@ const REF_TIME_PER_METADATA_BYTE: u64 = 1_000;
 fn live_instance<T: indiv_pallet_scarcity::Config + pallet_revive::Config>(
 	collection: CollectionId,
 	token: &U256,
-) -> Result<(T::AccountId, Nft), Error> {
+) -> Result<(T::AccountId, NftOf<T>), Error> {
 	let id: InstanceId = u64::try_from(*token).map_err(|_| revert(ERR_UNKNOWN_TOKEN))?;
 	match indiv_pallet_scarcity::Pallet::<T>::holding_of(id) {
 		Some((holder, nft, _)) if nft.collection == collection => Ok((holder, nft)),

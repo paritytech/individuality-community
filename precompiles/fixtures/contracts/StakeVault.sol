@@ -29,6 +29,9 @@ import "../../scarcity/sol/IScarcityCollection.sol";
 /// `reserve` records the token's `stateNonce`, which each move raises by one. `confirm` credits a
 /// token only if the push is its one move since `reserve`, so a token sold in between stays
 /// uncredited. A failed fee-less dispatch also raises the nonce, so the player then reserves again.
+/// `reserve` refuses a locked token. The player cannot push it, and the pledgee of a pledged token
+/// can seize it into the vault, which `confirm` cannot tell from a push by the player. A pledge
+/// raises the nonce, so a reservation made before the pledge never matches a later seize.
 /// A token that `confirm` cannot credit stays until the collection owner calls `forceTransfer`.
 ///
 /// Each check costs the same whatever the vault holds, so the vault never reads `balanceOf` or
@@ -61,6 +64,8 @@ contract StakeVault {
 
     /// @notice The caller does not hold the token.
     error NotHolder();
+    /// @notice The token is locked, so the player cannot push it.
+    error TokenLocked();
     /// @notice The token has no reservation, or moved more than once since `reserve`.
     error NotReserved();
     /// @notice The vault does not hold the token.
@@ -81,6 +86,7 @@ contract StakeVault {
     /// @param tokenId The token the caller holds and stakes next.
     function reserve(uint256 tokenId) external {
         require(collection.ownerOf(tokenId) == msg.sender, NotHolder());
+        require(!collection.locked(tokenId), TokenLocked());
         (,,, uint64 stateNonce,) = collection.instanceInfo(tokenId);
         entries[tokenId] = Entry(msg.sender, stateNonce, Status.Reserved);
     }

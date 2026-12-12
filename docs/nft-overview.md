@@ -385,6 +385,7 @@ A game needs to hold or take players' NFTs. A purse key holds only one, so contr
 **Contracts hold many NFTs.**
 
 - A contract can receive, hold and send out any number of NFTs. Claims can mint straight into a contract.
+- An NFT that arrives at a deployed contract is in its custody. An NFT that arrives before the constructor returns stays in a purse key.
 - Use: a game contract holds the items players stake in a match.
 - An arriving NFT does not record its sender, so the contract has to record who staked.
 
@@ -392,7 +393,7 @@ A game needs to hold or take players' NFTs. A purse key holds only one, so contr
 
 - The **holder** calls `pledge(tokenId, pledgee, until)`, natively and fee-less or through the precompile. It gives the pledgee, for example a game contract, the right to seize the NFT until `until`, at most 30 days ahead.
 - The NFT stays at the holder's key. Until `until` the holder cannot move or burn it, and cannot revoke the pledge.
-- The pledgee can `seize` the NFT into an empty key or `release` it. It can also name a delegate (`setDelegate`) that seizes fee-less with its own key, for example the winner of a match.
+- The pledgee can `seize` the NFT into an empty purse key or a contract, or `release` it. A contract pledgee seizes into its own custody, because anyone can send a token to an empty purse key first.
 - The pledge lapses by itself at `until`. Any move clears it, including the collection owner's force-transfer and force-burn, which ignore pledges.
 - A pledge is not an approval: the pledgee cannot call `transferFrom`. Contracts read it with `pledgeOf`.
 - Use: a player stakes an item without handing it over. The game seizes it, for example if the player loses, and otherwise releases it.
@@ -516,7 +517,7 @@ A trustless marketplace on Asset Hub is a smart contract on `pallet-revive`, so 
 | Pay the creator a royalty | ERC-2981 `royaltyInfo` |
 | Hold the item while it is listed | The seller transfers it into the marketplace contract |
 | Settle the sale | The marketplace calls `transferFrom` to the buyer |
-| Alternative to escrow | A pledge: the item stays with the seller, and the marketplace can `seize` it on sale |
+| Alternative to escrow | A pledge: the item stays with the seller, and the marketplace can `seize` it into its custody on sale |
 
 A marketplace that settles off-chain, or a native pallet, would not need the precompiles. The marketplace is a separate app and its design is open.
 
