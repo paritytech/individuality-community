@@ -15,7 +15,10 @@
 // limitations under the License.
 
 use crate::{
-	migration::v1::{v0, MigratePointsToActive},
+	migration::{
+		v1::{v0, MigratePointsToActive},
+		v2::{v1::Tally, CountActivePoints},
+	},
 	*,
 };
 use codec::Encode;
@@ -283,6 +286,40 @@ mod benches {
 				last_used_at: BENCH_TIME,
 			})
 		);
+	}
+
+	#[benchmark]
+	fn migrate_v2_step() {
+		const SUBJECT: SubjectId = [1; 32];
+
+		for i in 0..2u8 {
+			Points::<T>::insert(
+				[i; 32],
+				PointInfo::Active {
+					subject: SUBJECT,
+					subject_alias: [2; 32],
+					direction: Direction::Honourable,
+					last_used_at: BENCH_TIME,
+				},
+			);
+		}
+		// The subject has no counts yet, so the step removes its tally and inserts its counts.
+		Tally::<T>::insert(SUBJECT, 1);
+		StorageVersion::new(1).put::<Pallet<T>>();
+		let mut point_aliases = Points::<T>::iter_keys();
+		let first = point_aliases.next().expect("two points are seeded");
+		let second = point_aliases.next().expect("two points are seeded");
+		let mut meter = WeightMeter::with_limit(T::WeightInfo::migrate_v2_step());
+		let cursor;
+
+		#[block]
+		{
+			cursor = CountActivePoints::<T>::step(Some(first), &mut meter).unwrap();
+		}
+
+		assert_eq!(cursor, Some(second));
+		assert!(!Tally::<T>::contains_key(SUBJECT));
+		assert_eq!(Counts::<T>::get(SUBJECT), Some(VoteCounts { up: 1, down: 0 }));
 	}
 
 	// Implements a test for each benchmark. Execute with:

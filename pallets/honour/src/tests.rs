@@ -523,37 +523,19 @@ fn aliases_are_per_voter() {
 	});
 }
 
-/// `Tally` entries are reaped when a subject's score returns to the default, so that subjects
-/// with no net effect do not occupy storage.
+/// The score is `up - down - 1` and saturates at the bounds of [`Honour`].
 #[test]
-fn tally_is_reaped_when_returning_to_default() {
-	new_test_ext().execute_with(|| {
-		const VOTER: u8 = 0;
+fn score_saturates_at_the_bounds_of_honour() {
+	let max = u32::try_from(crate::Honour::MAX).unwrap();
 
-		assert!(!Tally::<Test>::contains_key(subject(1)));
-
-		// Honourable vote: subject(1) goes from default (-1) to 0; entry is stored.
-		let (origin, vote) = make_vote(VOTER, 0, subject(1), Direction::Honourable);
-		assert_ok!(HonourPallet::<Test>::bestow(origin, vote, 0));
-		assert_eq!(Tally::<Test>::get(subject(1)), Some(0));
-
-		// Redirect to subject(2): subject(1) returns to -1 and its entry is removed.
-		let (origin, vote) = make_vote(VOTER, 0, subject(2), Direction::Honourable);
-		assert_ok!(HonourPallet::<Test>::bestow(origin, vote, 0));
-		assert!(!Tally::<Test>::contains_key(subject(1)));
-		assert_eq!(read_score(1), SUBJECT_DEFAULT_SCORE);
-		assert_eq!(Tally::<Test>::get(subject(2)), Some(0));
-
-		// Same on the Dishonourable side: subject(3) stored at -2, reaped when redirected away.
-		let (origin, vote) = make_vote(VOTER, 1, subject(3), Direction::Dishonourable);
-		assert_ok!(HonourPallet::<Test>::bestow(origin, vote, 0));
-		assert_eq!(Tally::<Test>::get(subject(3)), Some(-2));
-
-		let (origin, vote) = make_vote(VOTER, 1, subject(4), Direction::Dishonourable);
-		assert_ok!(HonourPallet::<Test>::bestow(origin, vote, 0));
-		assert!(!Tally::<Test>::contains_key(subject(3)));
-		assert_eq!(read_score(3), SUBJECT_DEFAULT_SCORE);
-	});
+	assert_eq!(VoteCounts::default().score(), SUBJECT_DEFAULT_SCORE);
+	assert_eq!(VoteCounts { up: 3, down: 1 }.score(), 1);
+	assert_eq!(VoteCounts { up: max + 1, down: 0 }.score(), crate::Honour::MAX);
+	assert_eq!(VoteCounts { up: max + 2, down: 0 }.score(), crate::Honour::MAX);
+	assert_eq!(VoteCounts { up: u32::MAX, down: 0 }.score(), crate::Honour::MAX);
+	assert_eq!(VoteCounts { up: 0, down: max }.score(), crate::Honour::MIN);
+	assert_eq!(VoteCounts { up: 0, down: max + 1 }.score(), crate::Honour::MIN);
+	assert_eq!(VoteCounts { up: 0, down: u32::MAX }.score(), crate::Honour::MIN);
 }
 
 const FROZEN: TransactionValidityError =
@@ -724,7 +706,7 @@ fn clear_works() {
 		assert_ok!(HonourPallet::<Test>::clear(origin.into(), POINT, 0));
 
 		assert_eq!(read_score(1), SUBJECT_DEFAULT_SCORE);
-		assert!(!Tally::<Test>::contains_key(subject(1)));
+		assert!(!Counts::<Test>::contains_key(subject(1)));
 		assert_eq!(Votes::<Test>::iter().count(), 0);
 		assert_eq!(Points::<Test>::get(point_alias), Some(PointInfo::Cleared { cleared_at: 9 }));
 
@@ -783,7 +765,7 @@ fn bestow_with_cleared_point_casts_new_vote() {
 		assert_ok!(HonourPallet::<Test>::bestow(origin, vote, 0));
 
 		assert_eq!(read_score(1), SUBJECT_DEFAULT_SCORE);
-		assert!(!Tally::<Test>::contains_key(subject(1)));
+		assert!(!Counts::<Test>::contains_key(subject(1)));
 		assert_eq!(read_score(2), -2);
 		assert_eq!(Votes::<Test>::iter().count(), 1);
 		assert_eq!(
@@ -1048,7 +1030,10 @@ fn tx_extension_charges_weight_of_call() {
 
 mod migration {
 	use super::*;
-	use crate::migration::v1::{v0, MigratePointsToActive};
+	use crate::migration::{
+		v1::{v0, MigratePointsToActive},
+		v2::{v1::Tally, CountActivePoints},
+	};
 	use frame_support::{
 		migrations::{SteppedMigration, SteppedMigrationError},
 		traits::{GetStorageVersion, StorageVersion},
@@ -1136,7 +1121,7 @@ mod migration {
 		});
 	}
 
-	/// A vote of version 0 keeps its freeze and its voter can clear it after the migration.
+	/// A vote of version 0 keeps its freeze and its voter can clear it after the migrations.
 	#[test]
 	fn voter_can_clear_a_migrated_point() {
 		new_test_ext().execute_with(|| {
@@ -1163,6 +1148,10 @@ mod migration {
 
 			let mut meter = WeightMeter::new();
 			assert_eq!(MigratePointsToActive::<Test>::step(None, &mut meter), Ok(None));
+			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
+			assert_eq!(Counts::<Test>::get(vote.subject), Some(VoteCounts { up: 1, down: 0 }));
+			assert!(!Tally::<Test>::contains_key(vote.subject));
+			assert_eq!(read_score(1), 0);
 
 			set_time(PointFreezeDuration::get() - 1);
 			assert_err!(try_clear(VOTER, POINT), FROZEN);
@@ -1171,6 +1160,7 @@ mod migration {
 			assert_ok!(try_clear(VOTER, POINT));
 			assert_eq!(read_score(1), SUBJECT_DEFAULT_SCORE);
 			assert_eq!(Votes::<Test>::iter().count(), 0);
+			assert_eq!(Counts::<Test>::get(vote.subject), None);
 		});
 	}
 
@@ -1357,6 +1347,650 @@ mod migration {
 			let state = MigratePointsToActive::<Test>::pre_upgrade().unwrap();
 
 			assert_ok!(MigratePointsToActive::<Test>::post_upgrade(state));
+		});
+	}
+}
+
+/// [`Counts`] follows every vote and clear.
+mod counts {
+	use super::*;
+	use crate::migration::{
+		v1::{v0, MigratePointsToActive},
+		v2::{counts_from_points, v1::Tally, CountActivePoints, CountsBySubject},
+	};
+	use frame_support::{
+		migrations::{SteppedMigration, SteppedMigrationError},
+		traits::{GetStorageVersion, StorageVersion},
+		weights::WeightMeter,
+	};
+	use sp_runtime::DispatchResult;
+
+	const UP: Direction = Direction::Honourable;
+	const DOWN: Direction = Direction::Dishonourable;
+
+	/// Assert that [`Counts`] holds the votes of the active points.
+	fn assert_consistent() {
+		assert_eq!(
+			Counts::<Test>::iter().collect::<CountsBySubject>(),
+			counts_from_points::<Test>()
+		);
+	}
+
+	fn counts(subject_n: u8) -> Option<VoteCounts> {
+		Counts::<Test>::get(subject(subject_n))
+	}
+
+	fn votes(up: u32, down: u32) -> Option<VoteCounts> {
+		Some(VoteCounts { up, down })
+	}
+
+	fn bestow(voter: u8, point: PointId, subject_n: u8, direction: Direction) -> DispatchResult {
+		let (origin, vote) = make_vote(voter, point, subject(subject_n), direction);
+		HonourPallet::<Test>::bestow(origin, vote, 0)
+	}
+
+	fn clear(voter: u8, point: PointId) -> DispatchResult {
+		let origin = crate::Origin::PointHolder { point_alias: get_point_alias(voter, point) };
+		HonourPallet::<Test>::clear(origin.into(), point, 0)
+	}
+
+	#[test]
+	fn a_vote_with_an_unused_point_adds_to_its_side() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(bestow(0, 0, 1, UP));
+			assert_eq!(counts(1), votes(1, 0));
+			assert_consistent();
+
+			assert_ok!(bestow(1, 0, 1, DOWN));
+			assert_eq!(counts(1), votes(1, 1));
+			assert_eq!(read_score(1), SUBJECT_DEFAULT_SCORE);
+			assert_consistent();
+
+			assert_ok!(bestow(0, 1, 2, DOWN));
+			assert_eq!(counts(1), votes(1, 1));
+			assert_eq!(counts(2), votes(0, 1));
+			assert_consistent();
+		});
+	}
+
+	#[test]
+	fn a_move_removes_the_old_vote_and_adds_the_new_vote() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(bestow(0, 0, 1, UP));
+			assert_ok!(bestow(1, 0, 1, UP));
+			assert_eq!(counts(1), votes(2, 0));
+
+			assert_ok!(bestow(0, 0, 2, DOWN));
+			assert_eq!(counts(1), votes(1, 0));
+			assert_eq!(counts(2), votes(0, 1));
+			assert_consistent();
+
+			// The pallet removes the entry of a subject that holds no votes.
+			assert_ok!(bestow(1, 0, 2, UP));
+			assert_eq!(counts(1), None);
+			assert_eq!(counts(2), votes(1, 1));
+			assert_consistent();
+		});
+	}
+
+	#[test]
+	fn a_change_of_direction_moves_the_vote_to_the_other_side() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(bestow(0, 0, 1, UP));
+			assert_ok!(bestow(1, 0, 1, UP));
+			assert_eq!(counts(1), votes(2, 0));
+
+			assert_ok!(bestow(0, 0, 1, DOWN));
+			assert_eq!(counts(1), votes(1, 1));
+			assert_eq!(read_score(1), -1);
+			assert_consistent();
+
+			assert_ok!(bestow(0, 0, 1, UP));
+			assert_eq!(counts(1), votes(2, 0));
+			assert_eq!(read_score(1), 1);
+			assert_consistent();
+		});
+	}
+
+	/// The dispatch accepts a vote in the direction that the point holds. The counts stay.
+	#[test]
+	fn a_vote_in_the_same_direction_keeps_the_counts() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(bestow(0, 0, 1, DOWN));
+			assert_ok!(bestow(0, 0, 1, DOWN));
+
+			assert_eq!(counts(1), votes(0, 1));
+			assert_consistent();
+		});
+	}
+
+	#[test]
+	fn a_clear_removes_the_vote() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(bestow(0, 0, 1, UP));
+			assert_ok!(bestow(1, 0, 1, DOWN));
+
+			assert_ok!(clear(0, 0));
+			assert_eq!(counts(1), votes(0, 1));
+			assert_consistent();
+
+			assert_ok!(clear(1, 0));
+			assert_eq!(counts(1), None);
+			assert_eq!(read_score(1), SUBJECT_DEFAULT_SCORE);
+			assert_consistent();
+		});
+	}
+
+	/// A vote with a cleared point does not remove a vote from the subject of the cleared vote.
+	#[test]
+	fn a_vote_with_a_cleared_point_only_adds_the_new_vote() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(bestow(0, 0, 1, UP));
+			assert_ok!(bestow(1, 0, 1, UP));
+			assert_ok!(clear(0, 0));
+
+			assert_ok!(bestow(0, 0, 2, DOWN));
+			assert_eq!(counts(1), votes(1, 0));
+			assert_eq!(counts(2), votes(0, 1));
+			assert_consistent();
+		});
+	}
+
+	#[test]
+	fn a_rejected_vote_keeps_the_counts() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(bestow(0, 0, 1, UP));
+			assert_ok!(bestow(0, 1, 2, UP));
+
+			// Point 1 moves to subject 1, which point 0 holds already.
+			assert_noop!(bestow(0, 1, 1, DOWN), Error::<Test>::SubjectAlreadyVoted);
+			assert_eq!(counts(1), votes(1, 0));
+			assert_eq!(counts(2), votes(1, 0));
+			assert_consistent();
+		});
+	}
+
+	#[test]
+	fn an_overflow_rejects_the_vote() {
+		new_test_ext().execute_with(|| {
+			Counts::<Test>::insert(subject(1), VoteCounts { up: u32::MAX, down: 0 });
+
+			assert_noop!(bestow(0, 0, 1, UP), Error::<Test>::Arithmetic);
+			assert_ok!(bestow(0, 0, 1, DOWN));
+			assert_eq!(counts(1), votes(u32::MAX, 1));
+		});
+	}
+
+	/// The counts disagree with the points. The voter can still clear the vote, and the other side
+	/// and the score keep their values.
+	#[test]
+	fn a_remove_from_an_empty_side_keeps_it_at_zero() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			let point_alias = get_point_alias(0, 0);
+			Points::<Test>::insert(
+				point_alias,
+				PointInfo::Active {
+					subject: subject(1),
+					subject_alias: [7; 32],
+					direction: UP,
+					last_used_at: 0,
+				},
+			);
+			Votes::<Test>::insert([7; 32], ());
+			Counts::<Test>::insert(subject(1), VoteCounts { up: 0, down: 1 });
+
+			assert_ok!(clear(0, 0));
+			assert_eq!(counts(1), votes(0, 1));
+			assert_eq!(
+				Points::<Test>::get(point_alias),
+				Some(PointInfo::Cleared { cleared_at: 0 })
+			);
+			System::assert_has_event(
+				Event::<Test>::HonourChanged { subject: subject(1), old_value: -2, new_value: -2 }
+					.into(),
+			);
+		});
+	}
+
+	/// Two voters vote up. One of them changes the direction and then clears the vote, each after
+	/// the freeze.
+	#[test]
+	fn counts_follow_votes_through_the_extension() {
+		new_test_ext().execute_with(|| {
+			set_time(0);
+			assert_ok!(try_bestow(0, 0, 1, UP));
+			assert_ok!(try_bestow(1, 0, 1, UP));
+			assert_eq!(counts(1), votes(2, 0));
+			assert_eq!(read_score(1), 1);
+			assert_consistent();
+
+			set_time(PointFreezeDuration::get());
+			assert_ok!(try_bestow(0, 0, 1, DOWN));
+			assert_eq!(counts(1), votes(1, 1));
+			assert_eq!(read_score(1), -1);
+			assert_consistent();
+
+			set_time(2 * PointFreezeDuration::get());
+			assert_ok!(try_clear(0, 0));
+			assert_eq!(counts(1), votes(1, 0));
+			assert_eq!(read_score(1), 0);
+			assert_consistent();
+		});
+	}
+
+	fn step_weight() -> Weight {
+		<() as WeightInfo>::migrate_v2_step()
+	}
+
+	/// An active point with a subject alias that no voter can prove.
+	fn active_point(subject_n: u8, direction: Direction) -> PointInfo {
+		PointInfo::Active {
+			subject: subject(subject_n),
+			subject_alias: [subject_n; 32],
+			direction,
+			last_used_at: 100,
+		}
+	}
+
+	/// The number of tallies that [`set_up_v1`] seeds.
+	const TALLIES: usize = 3;
+
+	/// Seed active points with up votes on subjects 1, 1 and 2, a down vote on subject 3, an up
+	/// and a down vote on subject 4 and a cleared point. Seed the tallies that the points imply.
+	/// Subject 4 has the default score, so it has no tally.
+	fn set_up_v1() {
+		let points = [
+			active_point(1, UP),
+			active_point(1, UP),
+			active_point(2, UP),
+			active_point(3, DOWN),
+			active_point(4, UP),
+			active_point(4, DOWN),
+			PointInfo::Cleared { cleared_at: 100 },
+		];
+		for (i, point) in (0u8..).zip(points) {
+			Points::<Test>::insert([100 + i; 32], point);
+		}
+		for (subject_n, tally) in [(1, 1), (2, 0), (3, -2)] {
+			Tally::<Test>::insert(subject(subject_n), tally);
+		}
+		StorageVersion::new(1).put::<HonourPallet<Test>>();
+	}
+
+	fn counted_votes() -> u32 {
+		Counts::<Test>::iter_values().map(|counts| counts.up + counts.down).sum()
+	}
+
+	fn tallies() -> usize {
+		Tally::<Test>::iter_keys().count()
+	}
+
+	#[test]
+	fn backfill_counts_every_active_point_and_removes_their_tallies() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			let mut meter = WeightMeter::new();
+
+			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
+
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
+			assert_eq!(
+				Counts::<Test>::iter().collect::<CountsBySubject>(),
+				CountsBySubject::from([
+					(subject(1), VoteCounts { up: 2, down: 0 }),
+					(subject(2), VoteCounts { up: 1, down: 0 }),
+					(subject(3), VoteCounts { up: 0, down: 1 }),
+					(subject(4), VoteCounts { up: 1, down: 1 }),
+				])
+			);
+			assert_eq!(tallies(), 0);
+			assert_eq!(
+				[read_score(1), read_score(2), read_score(3), read_score(4)],
+				[1, 0, -2, SUBJECT_DEFAULT_SCORE]
+			);
+		});
+	}
+
+	#[test]
+	fn backfill_step_weight_covers_one_point() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			let points = Points::<Test>::iter_keys().count();
+
+			let mut cursor = None;
+			for _ in 0..points {
+				let counted = counted_votes();
+				let remaining = tallies();
+				let mut meter = WeightMeter::with_limit(step_weight());
+				cursor = CountActivePoints::<Test>::step(cursor, &mut meter).unwrap();
+				assert!(cursor.is_some());
+				// Each step reads one point, which holds one vote or none. It removes one tally or
+				// none.
+				assert!(counted_votes() - counted <= 1);
+				assert!(remaining - tallies() <= 1);
+			}
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 1);
+			assert_eq!(counted_votes(), 6);
+			assert_eq!(tallies(), 0);
+
+			let mut meter = WeightMeter::with_limit(step_weight());
+			assert_eq!(CountActivePoints::<Test>::step(cursor, &mut meter), Ok(None));
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
+			assert_eq!(
+				Counts::<Test>::iter().collect::<CountsBySubject>(),
+				counts_from_points::<Test>()
+			);
+		});
+	}
+
+	#[test]
+	fn backfill_step_requires_the_weight_of_one_point() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			let required = step_weight();
+			let mut meter =
+				WeightMeter::with_limit(required.saturating_sub(Weight::from_parts(1, 0)));
+
+			assert_eq!(
+				CountActivePoints::<Test>::step(None, &mut meter),
+				Err(SteppedMigrationError::InsufficientWeight { required })
+			);
+			assert_eq!(counted_votes(), 0);
+			assert_eq!(tallies(), TALLIES);
+		});
+	}
+
+	#[test]
+	fn backfill_completes_on_empty_map() {
+		new_test_ext().execute_with(|| {
+			StorageVersion::new(1).put::<HonourPallet<Test>>();
+			let mut meter = WeightMeter::with_limit(step_weight());
+
+			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
+
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
+			assert_eq!(Counts::<Test>::iter().count(), 0);
+		});
+	}
+
+	/// The backfill keeps the tally of a subject without an active point and completes.
+	#[test]
+	fn backfill_keeps_a_tally_without_points_and_completes() {
+		new_test_ext().execute_with(|| {
+			Tally::<Test>::insert(subject(5), 3);
+			StorageVersion::new(1).put::<HonourPallet<Test>>();
+			let mut meter = WeightMeter::with_limit(step_weight());
+
+			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
+
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
+			assert_eq!(Tally::<Test>::iter_keys().collect::<Vec<_>>(), vec![subject(5)]);
+		});
+	}
+
+	/// A count that is full stays full. The backfill logs an error and counts the other points.
+	/// Subject 1 has counts before its first point, so the backfill keeps its tally.
+	#[test]
+	fn backfill_keeps_a_full_count_and_counts_the_other_points() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			Counts::<Test>::insert(subject(1), VoteCounts { up: u32::MAX, down: 0 });
+			let mut meter = WeightMeter::new();
+
+			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
+
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
+			assert_eq!(
+				Counts::<Test>::iter().collect::<CountsBySubject>(),
+				CountsBySubject::from([
+					(subject(1), VoteCounts { up: u32::MAX, down: 0 }),
+					(subject(2), VoteCounts { up: 1, down: 0 }),
+					(subject(3), VoteCounts { up: 0, down: 1 }),
+					(subject(4), VoteCounts { up: 1, down: 1 }),
+				])
+			);
+			assert_eq!(Tally::<Test>::iter_keys().collect::<Vec<_>>(), vec![subject(1)]);
+		});
+	}
+
+	/// Version 0 means that the points still have the old layout, and the backfill logs an error.
+	/// Version 2 means that the backfill ran already.
+	#[test]
+	fn backfill_skips_a_chain_not_at_version_1() {
+		for version in [0, 2] {
+			new_test_ext().execute_with(|| {
+				set_up_v1();
+				StorageVersion::new(version).put::<HonourPallet<Test>>();
+				let mut meter = WeightMeter::with_limit(step_weight());
+
+				assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
+
+				assert_eq!(meter.consumed(), Weight::zero());
+				assert_eq!(counted_votes(), 0);
+				assert_eq!(tallies(), TALLIES);
+				assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), version);
+			});
+		}
+	}
+
+	/// The two migrations in the order of the runtime, on votes of version 0. Then a voter changes
+	/// the direction of a migrated vote and clears it.
+	#[test]
+	fn migrated_votes_are_counted_and_stay_consistent() {
+		new_test_ext().execute_with(|| {
+			const VOTER: u8 = 0;
+			const POINT: PointId = 0;
+			let subject_alias = TestCrypto::alias_in_context(
+				&voter_secret_key(VOTER),
+				&context::subject(&subject(1)),
+			)
+			.expect("Failed to create subject alias");
+			v0::Points::<Test>::insert(
+				get_point_alias(VOTER, POINT),
+				v0::PointInfo {
+					subject: subject(1),
+					subject_alias,
+					direction: UP,
+					last_used_at: 0,
+				},
+			);
+			Votes::<Test>::insert(subject_alias, ());
+			Tally::<Test>::insert(subject(1), 0);
+			for (i, subject_n) in (1u8..).zip([2, 2, 3]) {
+				v0::Points::<Test>::insert(
+					[200 + i; 32],
+					v0::PointInfo {
+						subject: subject(subject_n),
+						subject_alias: [200 + i; 32],
+						direction: UP,
+						last_used_at: 0,
+					},
+				);
+			}
+			Tally::<Test>::insert(subject(2), 1);
+			Tally::<Test>::insert(subject(3), 0);
+			StorageVersion::new(0).put::<HonourPallet<Test>>();
+
+			let mut meter = WeightMeter::new();
+			assert_eq!(MigratePointsToActive::<Test>::step(None, &mut meter), Ok(None));
+			assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
+
+			assert_eq!(HonourPallet::<Test>::on_chain_storage_version(), 2);
+			assert_eq!(Tally::<Test>::iter().count(), 0);
+			assert_eq!(counts(1), votes(1, 0));
+			assert_eq!(counts(2), votes(2, 0));
+			assert_eq!(counts(3), votes(1, 0));
+			assert_eq!([read_score(1), read_score(2), read_score(3)], [0, 1, 0]);
+			assert_consistent();
+
+			set_time(PointFreezeDuration::get());
+			assert_ok!(try_bestow(VOTER, POINT, 1, DOWN));
+			assert_eq!(counts(1), votes(0, 1));
+			assert_eq!(read_score(1), -2);
+			assert_consistent();
+
+			set_time(2 * PointFreezeDuration::get());
+			assert_ok!(try_clear(VOTER, POINT));
+			assert_eq!(counts(1), None);
+			assert_eq!(read_score(1), SUBJECT_DEFAULT_SCORE);
+			assert_consistent();
+		});
+	}
+
+	/// Run the backfill and return the pre-upgrade state.
+	#[cfg(feature = "try-runtime")]
+	fn backfill_with_pre_upgrade_state() -> Vec<u8> {
+		let state = CountActivePoints::<Test>::pre_upgrade().unwrap();
+		let mut meter = WeightMeter::new();
+		assert_eq!(CountActivePoints::<Test>::step(None, &mut meter), Ok(None));
+		state
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_accept_a_complete_backfill() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			let state = backfill_with_pre_upgrade_state();
+
+			assert_ok!(CountActivePoints::<Test>::post_upgrade(state));
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_wrong_counts() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			let state = backfill_with_pre_upgrade_state();
+			Counts::<Test>::insert(subject(2), VoteCounts { up: 1, down: 1 });
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("the counts must match the active points".into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_kept_tally() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			let state = backfill_with_pre_upgrade_state();
+			Tally::<Test>::insert(subject(1), 1);
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("the migration must remove every tally".into())
+			);
+		});
+	}
+
+	/// The tally of subject 2 differs from the score of its points.
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_tally_that_differs_from_the_counts() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			Tally::<Test>::insert(subject(2), 5);
+			let state = backfill_with_pre_upgrade_state();
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("the score from the counts must match the tally".into())
+			);
+		});
+	}
+
+	/// Subject 5 has no points, so the backfill keeps its tally.
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_tally_of_a_subject_without_points() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			Tally::<Test>::insert(subject(5), 3);
+			let state = backfill_with_pre_upgrade_state();
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("the migration must remove every tally".into())
+			);
+		});
+	}
+
+	/// The pallet removes a tally that returns to the default score, so subject 4 has none.
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_a_tally_with_the_default_score() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			Tally::<Test>::insert(subject(4), SUBJECT_DEFAULT_SCORE);
+			let state = backfill_with_pre_upgrade_state();
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("a tally must differ from the default score".into())
+			);
+		});
+	}
+
+	/// Subject 2 has no tally, so the score of its points must be the default score.
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_counts_of_a_subject_without_a_tally() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			Tally::<Test>::remove(subject(2));
+			let state = backfill_with_pre_upgrade_state();
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("a subject without a tally must have the default score".into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_an_old_storage_version() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			let state = backfill_with_pre_upgrade_state();
+			StorageVersion::new(1).put::<HonourPallet<Test>>();
+
+			assert_eq!(
+				CountActivePoints::<Test>::post_upgrade(state),
+				Err("the storage version must be 2 after the migration".into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_reject_storage_version_0() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			StorageVersion::new(0).put::<HonourPallet<Test>>();
+
+			assert_eq!(
+				CountActivePoints::<Test>::pre_upgrade(),
+				Err("`MigratePointsToActive` must run first".into())
+			);
+		});
+	}
+
+	#[test]
+	#[cfg(feature = "try-runtime")]
+	fn try_runtime_checks_skip_a_chain_at_version_2() {
+		new_test_ext().execute_with(|| {
+			set_up_v1();
+			StorageVersion::new(2).put::<HonourPallet<Test>>();
+			let state = CountActivePoints::<Test>::pre_upgrade().unwrap();
+			Counts::<Test>::insert(subject(1), VoteCounts { up: 9, down: 9 });
+
+			assert_ok!(CountActivePoints::<Test>::post_upgrade(state));
 		});
 	}
 }
