@@ -745,7 +745,10 @@ pub trait AppendOnlyMembers: MembershipProver {
 	/// Initializes the chunks used by the member set for a particular ring size.
 	#[cfg(feature = "runtime-benchmarks")]
 	fn initialize_chunks(ring_size: RingExponent);
-	/// Onboards all queued members and builds the ring until all are included.
+	/// Onboards queued members and builds the ring.
+	///
+	/// Respects the onboarding size: if fewer members are queued, they stay queued and no error is
+	/// returned. To onboard a single member, set the onboarding size to 1 first.
 	#[cfg(feature = "runtime-benchmarks")]
 	fn onboard_all_and_build_ring(identifier: &Identifier, ring_index: RingIndex)
 		-> DispatchResult;
