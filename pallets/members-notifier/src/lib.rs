@@ -106,7 +106,11 @@ const TX_LONGEVITY: u64 = 64;
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
-	use frame_support::{pallet_prelude::*, traits::DefensiveTruncateFrom};
+	use frame_support::{
+		dispatch::{DispatchErrorWithPostInfo, PostDispatchInfo},
+		pallet_prelude::*,
+		traits::DefensiveTruncateFrom,
+	};
 	use frame_system::pallet_prelude::*;
 	use indiv_support::traits::RingExponent;
 	use sp_runtime::{
@@ -154,8 +158,9 @@ pub mod pallet {
 		/// Provider of ring roots.
 		type RingRootsProvider: RingRootsProvider<<Self::Crypto as GenerateVerifiable>::Members>;
 
-		/// Origin check for replay requests from subscribers.
-		/// Returns the ParaId of the requesting subscriber.
+		/// Origin of a parachain that calls this pallet over XCM.
+		/// Returns the ParaId of that parachain.
+		/// It must match only origins that the parachain controls.
 		type EnsureSubscriberOrigin: EnsureOrigin<Self::RuntimeOrigin, Success = ParaId> + 'static;
 
 		/// Channel info provider for querying HRMP channel max message size.
@@ -259,8 +264,8 @@ pub mod pallet {
 	pub type SubscribersWithCurrentBatch<T: Config> =
 		StorageMap<_, Identity, ParaId, (), OptionQuery>;
 
-	/// Last replay time per (subscriber, collection) pair.
-	/// Used to enforce a cooldown between replay requests.
+	/// Start time of the last cooldown per (subscriber, collection) pair.
+	/// `request_replay` uses it to enforce `ReplayCooldownSeconds`.
 	#[pallet::storage]
 	pub type LastReplayTime<T: Config> =
 		StorageDoubleMap<_, Identity, ParaId, Identity, Identifier, u64, OptionQuery>;
@@ -491,13 +496,19 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Requests replay of specific ring roots.
+		/// Requests a replay of the current ring roots at the given indices to a subscriber.
 		///
-		/// Permissionless — any signed origin can request a replay for any subscriber.
-		/// The subscriber parachain is identified by the `subscriber_parachain_id` parameter.
+		/// ## Origin
+		/// - **Subscriber**: Subscriber parachain via XCM (`EnsureSubscriberOrigin`). A request for
+		///   itself neither checks nor starts the cooldown, and its actual weight excludes
+		///   `RequestReplayRemoteWeight`. A request for another parachain follows the rule for a
+		///   signed account.
+		/// - **Any signed account**: The request fails with `ReplayCooldownActive` until
+		///   `ReplayCooldownSeconds` have passed since the last such request for the same
+		///   subscriber and collection. A successful request starts the cooldown.
 		///
-		/// Parameters:
-		/// - `subscriber_parachain_id`: The ParaId of the subscriber.
+		/// ## Parameters
+		/// - `subscriber_parachain_id`: The ParaId of the subscriber that receives the replay.
 		/// - `identifier`: Collection identifier.
 		/// - `ring_root_indices`: List of ring root indices, must be in strictly ascending order.
 		#[pallet::call_index(2)]
@@ -513,66 +524,90 @@ pub mod pallet {
 			subscriber_parachain_id: ParaId,
 			identifier: Identifier,
 			ring_root_indices: BoundedVec<RingIndex, T::MaxUpdatesPerBatch>,
-		) -> DispatchResult {
-			ensure_signed(origin)?;
-			ensure!(!ring_root_indices.is_empty(), Error::<T>::EmptyRingIndices);
-			let para_id = subscriber_parachain_id;
-
-			let subscriber_info =
-				Subscribers::<T>::get(para_id).ok_or(Error::<T>::SubscriberNotFound)?;
-
-			ensure!(
-				subscriber_info
-					.collections
-					.binary_search_by_key(&identifier, |&(i, _)| i)
-					.is_ok(),
-				Error::<T>::NotSubscribedToCollection
-			);
-
-			let next = T::RingRootsProvider::next_ring_index(identifier);
-			ensure!(
-				ring_root_indices.is_sorted_by(|a, b| a < b) &&
-					ring_root_indices.last().is_none_or(|&last| last < next),
-				Error::<T>::InvalidRingIndex
-			);
-
-			let max_per_xcm = Self::get_xcm_update_batch_size(para_id, Self::xcm_overhead())
-				.ok_or(Error::<T>::XcmSendFailed)?;
-			ensure!(
-				ring_root_indices.len() as u32 <= max_per_xcm,
-				Error::<T>::ExceedsChannelCapacity
-			);
-
-			let now = T::Clock::now().as_secs();
-			if let Some(last) = LastReplayTime::<T>::get(para_id, identifier) {
-				ensure!(
-					now.saturating_sub(last) >= T::ReplayCooldownSeconds::get(),
-					Error::<T>::ReplayCooldownActive
-				);
-			}
-
-			let indices_count = ring_root_indices.len() as u32;
-
-			let raw_updates = Self::resolve_updates_for_indices(identifier, &ring_root_indices);
-
-			let updates: BoundedVec<RingRootUpdate<T>, T::MaxUpdatesPerBatch> =
-				raw_updates.try_into().map_err(|_| Error::<T>::TooManyUpdates)?;
-
-			let batch = RingRootUpdatesBatch {
-				identifier,
-				sequence: SealedBatchSequence::<T>::get(),
-				source_time: T::Clock::now().as_secs(),
-				updates,
-				next_ring_index: next,
+		) -> DispatchResultWithPostInfo {
+			let subscriber_self_request = match T::EnsureSubscriberOrigin::try_origin(origin) {
+				Ok(id) => id == subscriber_parachain_id,
+				Err(origin) => {
+					ensure_signed(origin)?;
+					false
+				},
+			};
+			// The surcharge is for work that a request causes on the subscriber chain. The
+			// subscriber's request for itself does not carry it.
+			let post_info = PostDispatchInfo {
+				actual_weight: subscriber_self_request
+					.then(|| T::WeightInfo::request_replay(ring_root_indices.len() as u32)),
+				pays_fee: Pays::Yes,
 			};
 
-			Self::send_updates_to_subscriber(para_id, batch, subscriber_info.pallet_index)?;
+			let replay_result: DispatchResult = (|| {
+				ensure!(!ring_root_indices.is_empty(), Error::<T>::EmptyRingIndices);
+				let para_id = subscriber_parachain_id;
 
-			LastReplayTime::<T>::insert(para_id, identifier, now);
+				let subscriber_info =
+					Subscribers::<T>::get(para_id).ok_or(Error::<T>::SubscriberNotFound)?;
 
-			Self::deposit_event(Event::ReplayRequested { para_id, identifier, indices_count });
+				ensure!(
+					subscriber_info
+						.collections
+						.binary_search_by_key(&identifier, |&(i, _)| i)
+						.is_ok(),
+					Error::<T>::NotSubscribedToCollection
+				);
 
-			Ok(())
+				let next = T::RingRootsProvider::next_ring_index(identifier);
+				ensure!(
+					ring_root_indices.is_sorted_by(|a, b| a < b) &&
+						ring_root_indices.last().is_none_or(|&last| last < next),
+					Error::<T>::InvalidRingIndex
+				);
+
+				let max_per_xcm = Self::get_xcm_update_batch_size(para_id, Self::xcm_overhead())
+					.ok_or(Error::<T>::XcmSendFailed)?;
+				ensure!(
+					ring_root_indices.len() as u32 <= max_per_xcm,
+					Error::<T>::ExceedsChannelCapacity
+				);
+
+				// Another caller's request cannot block the subscriber's request for itself.
+				let now = T::Clock::now().as_secs();
+				ensure!(
+					subscriber_self_request ||
+						LastReplayTime::<T>::get(para_id, identifier).is_none_or(|last| {
+							now.saturating_sub(last) >= T::ReplayCooldownSeconds::get()
+						}),
+					Error::<T>::ReplayCooldownActive
+				);
+
+				let indices_count = ring_root_indices.len() as u32;
+
+				let raw_updates = Self::resolve_updates_for_indices(identifier, &ring_root_indices);
+
+				let updates: BoundedVec<RingRootUpdate<T>, T::MaxUpdatesPerBatch> =
+					raw_updates.try_into().map_err(|_| Error::<T>::TooManyUpdates)?;
+
+				let batch = RingRootUpdatesBatch {
+					identifier,
+					sequence: SealedBatchSequence::<T>::get(),
+					source_time: T::Clock::now().as_secs(),
+					updates,
+					next_ring_index: next,
+				};
+
+				Self::send_updates_to_subscriber(para_id, batch, subscriber_info.pallet_index)?;
+
+				if !subscriber_self_request {
+					LastReplayTime::<T>::insert(para_id, identifier, now);
+				}
+
+				Self::deposit_event(Event::ReplayRequested { para_id, identifier, indices_count });
+
+				Ok(())
+			})();
+
+			replay_result
+				.map(|()| post_info)
+				.map_err(|error| DispatchErrorWithPostInfo { post_info, error })
 		}
 
 		/// Enqueues pending updates into a sealed batch for distribution.

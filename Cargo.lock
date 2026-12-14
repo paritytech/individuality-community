@@ -6594,7 +6594,6 @@ dependencies = [
  "indiv-pallet-resources",
  "indiv-pallet-score",
  "indiv-support",
- "log",
  "pallet-asset-conversion",
  "pallet-asset-rate",
  "pallet-asset-tx-payment",

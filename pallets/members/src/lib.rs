@@ -3101,7 +3101,7 @@ pub mod pallet {
 			identifier: &Identifier,
 			ring_index: RingIndex,
 		) -> DispatchResult {
-			// Keep onboarding batches until the queue is exhausted.
+			// Respects the onboarding size: leftover members stay queued.
 			while Self::onboard_members(identifier, true).is_ok() {}
 			// Build the ring including all onboarded-but-not-yet-included members.
 			let collection =

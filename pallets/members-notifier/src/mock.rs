@@ -311,7 +311,8 @@ parameter_types! {
 	// Above MaxUpdatesPerBatch, as in the production runtimes, so that a `clear` bounded by the
 	// page size is distinguishable from one bounded by the collection count.
 	pub const MaxCollections: u32 = 100;
-	pub const RequestReplayRemoteWeight: frame_support::weights::Weight = frame_support::weights::Weight::zero();
+	pub const RequestReplayRemoteWeight: frame_support::weights::Weight =
+		frame_support::weights::Weight::from_parts(1_000_000, 1_000);
 	pub const OffchainWorkerInterval: u64 = 1;
 	pub const StuckBatchTimeout: u64 = 100;
 	pub const ReplayCooldownSeconds: u64 = 60;
@@ -433,6 +434,11 @@ pub fn pool_transactions() -> Vec<Vec<u8>> {
 
 pub fn authorized_origin() -> RuntimeOrigin {
 	RuntimeOrigin::from(frame_system::RawOrigin::<u64>::Authorized)
+}
+
+/// Returns the origin that `MockEnsureSubscriberOrigin` resolves to parachain 1000.
+pub fn subscriber_origin() -> RuntimeOrigin {
+	RuntimeOrigin::root()
 }
 
 pub fn subscriber_exists(para_id: u32) -> bool {

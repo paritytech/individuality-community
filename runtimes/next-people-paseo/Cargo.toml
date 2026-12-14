@@ -16,7 +16,6 @@ codec = { workspace = true, features = ["derive"] }
 ed25519-zebra = { workspace = true, optional = true }
 enumflags2 = { workspace = true }
 hex-literal = { workspace = true }
-log = { workspace = true }
 scale-info = { workspace = true, features = ["derive"] }
 serde_json = { features = ["alloc"], workspace = true }
 
@@ -169,7 +168,6 @@ std = [
 	"indiv-pallet-resources/std",
 	"indiv-pallet-score/std",
 	"indiv-support/std",
-	"log/std",
 	"pallet-asset-conversion/std",
 	"pallet-asset-rate/std",
 	"pallet-asset-tx-payment/std",

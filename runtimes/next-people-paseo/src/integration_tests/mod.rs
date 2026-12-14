@@ -77,6 +77,7 @@ mod external_asset_teleport;
 mod game_processing_time;
 mod lite_people_free_tx;
 mod lite_people_game_flow;
+mod members_notifier_subscriber_xcm;
 mod members_notifier_whitelist;
 mod migrations;
 mod network_suffix;
@@ -96,6 +97,15 @@ mod xcm_asset_rate_trader;
 mod xcm_fee_api;
 
 type VrfSecret = <Crypto as GenerateVerifiable>::Secret;
+
+fn asset_hub() -> ParaId {
+	ParaId::from(paseo_runtime_constants::system_parachain::NEXT_ASSET_HUB_ID)
+}
+
+/// The call is feeless and authorized, so it carries no signature.
+fn authorized_origin() -> RuntimeOrigin {
+	RuntimeOrigin::from(frame_system::RawOrigin::Authorized)
+}
 
 fn score_context() -> Context {
 	indiv_pallet_score::Pallet::<Runtime>::score_context()

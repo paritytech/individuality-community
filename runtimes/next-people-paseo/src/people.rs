@@ -39,6 +39,7 @@ use indiv_support::{
 use paseo_runtime_constants::system_parachain::{
 	NextAssetHubParaId, ASSET_HUB_ID, NEXT_ASSET_HUB_ID,
 };
+use polkadot_parachain_primitives::primitives::Sibling;
 use sp_runtime::{
 	traits::{AccountIdConversion, ConstI8, ConstU16},
 	DispatchResult, MultiSignature, MultiSigner, Percent, SaturatedConversion,
@@ -1702,14 +1703,20 @@ impl indiv_pallet_coinage::Config for Runtime {
 	type CoinFailureLockPeriod = ConstU64<60>;
 }
 
-/// Origin check that validates the caller is a sibling parachain and extracts its `ParaId`.
+/// Resolves the `ParaId` of a sibling parachain from its native origin or its signed sovereign
+/// account. A `Transact` with `OriginKind::SovereignAccount`, which `MembersSubscriber` sends,
+/// arrives as the signed sovereign account.
 pub struct EnsureSiblingParachain;
 impl frame_support::traits::EnsureOrigin<RuntimeOrigin> for EnsureSiblingParachain {
 	type Success = cumulus_primitives_core::ParaId;
 
 	fn try_origin(o: RuntimeOrigin) -> Result<Self::Success, RuntimeOrigin> {
+		if let Ok(cumulus_pallet_xcm::Origin::SiblingParachain(id)) = o.clone().into() {
+			return Ok(id);
+		}
 		match o.clone().into() {
-			Ok(cumulus_pallet_xcm::Origin::SiblingParachain(id)) => Ok(id),
+			Ok(frame_system::RawOrigin::Signed(who)) =>
+				Sibling::try_from_account(&who).map(Into::into).ok_or(o),
 			_ => Err(o),
 		}
 	}
@@ -1735,7 +1742,7 @@ impl indiv_pallet_members_notifier::Config for Runtime {
 	type MaxCollections = ConstU32<100>;
 	type UpdateTriggerBlocks = ConstU32<1>;
 	type UpdateTriggerThreshold = ConstU32<1>;
-	type RequestReplayRemoteWeight = ConstantWeight;
+	type RequestReplayRemoteWeight = MembersReplayRemoteWeight;
 	type OffchainWorkerInterval = ConstU32<1>;
 	type StuckBatchTimeout = ConstU32<100>;
 	type ReplayCooldownSeconds = ConstU64<60>;
@@ -1744,7 +1751,13 @@ impl indiv_pallet_members_notifier::Config for Runtime {
 }
 
 parameter_types! {
-	pub ConstantWeight: Weight = Weight::from_parts(10_000, 0);
+	/// Marginal cost of one ring root in a `process_ring_updates` batch on the subscriber chain.
+	/// `request_replay` charges it per requested index. It excludes the fixed cost of a batch.
+	///
+	/// Derived from the `process_ring_updates` weight on Asset Hub: the per-update execution term,
+	/// one `RingRoots` read and write, and the per-update proof size. Rounded up. Re-derive it
+	/// whenever the subscriber chain's `indiv_pallet_members_subscriber` weights are regenerated.
+	pub MembersReplayRemoteWeight: Weight = Weight::from_parts(1_350_000_000, 3_500);
 }
 
 /// Pallet index of `MembersSubscriber` in next-asset-hub-paseo's `construct_runtime!`.
