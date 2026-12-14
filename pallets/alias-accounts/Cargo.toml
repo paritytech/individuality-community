@@ -32,7 +32,6 @@ verifiable = { workspace = true }
 pallet-assets = { workspace = true }
 parking_lot = { workspace = true }
 pallet-balances = { workspace = true }
-xcm = { workspace = true }
 
 [features]
 default = ["std"]
@@ -50,7 +49,6 @@ std = [
 	"sp-io/std",
 	"sp-runtime/std",
 	"verifiable/std",
-	"xcm/std",
 ]
 runtime-benchmarks = [
 	"frame-benchmarking/runtime-benchmarks",
@@ -60,7 +58,6 @@ runtime-benchmarks = [
 	"pallet-assets/runtime-benchmarks",
 	"pallet-balances/runtime-benchmarks",
 	"sp-runtime/runtime-benchmarks",
-	"xcm/runtime-benchmarks",
 ]
 try-runtime = [
 	"frame-support/try-runtime",
