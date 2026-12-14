@@ -27,8 +27,8 @@ use frame_support::{
 };
 use indiv_pallet_people::PEOPLE_MEMBER_IDENTIFIER;
 use indiv_support::traits::{
-	AppendOnlyMembers, ContextualAlias, RevisedContextualAlias, RingExponent, RingMode,
-	RingPosition,
+	AddOnlyPeopleTrait, AppendOnlyMembers, ContextualAlias, RevisedContextualAlias, RingExponent,
+	RingMode, RingPosition,
 };
 use sp_core::offchain::{
 	testing::{TestOffchainExt, TestTransactionPoolExt},
@@ -91,6 +91,7 @@ fn update_score_with_attendance_works() {
 				has_ever_reached_personhood: false,
 				reached_personhood: false,
 				last_attended_game: None,
+				attended_games_while_recognized: 0,
 			})
 		);
 
@@ -116,6 +117,7 @@ fn update_score_with_attendance_works() {
 				has_ever_reached_personhood: false,
 				reached_personhood: false,
 				last_attended_game: Some(0),
+				attended_games_while_recognized: 0,
 			})
 		);
 
@@ -474,6 +476,50 @@ fn operate_payout_round_fails_if_no_round() {
 			exec_authorized_tx(Call::operate_payout_round { round_index: 0, limit: 1000 }),
 			InvalidTransaction::Future,
 		);
+	});
+}
+
+#[test]
+fn operate_payout_round_recycles_hold_after_unexpected_error() {
+	new_test_ext().execute_with(|| {
+		let participant = 1;
+		let participant_key = AccountOrPerson::Account(participant);
+		let round_index = 0;
+		let amount_per_round = 100;
+		let pot = PalletScore::score_pot_id();
+		fund_score_pot(1_000);
+		PalletScore::onboard_for_recognition(&participant).unwrap();
+		RoundsPointsForParticipant::<Test>::insert(round_index, &participant_key, 1);
+		CurrentRoundPoints::<Test>::put(1);
+		assert_ok!(PalletScore::schedule_payout_rounds(
+			RuntimeOrigin::root(),
+			amount_per_round,
+			2,
+			1
+		));
+		assert_ok!(exec_authorized_tx(Call::transition_round { round_index }));
+		advance_to(1);
+		assert_ok!(exec_authorized_tx(Call::transition_round { round_index }));
+		assert_eq!(Balances::balance_on_hold(&HoldReason::Payout.into(), &pot), 200);
+
+		// Make the exact payout release fail after the storage layer has started.
+		RoundPayouts::<Test>::mutate(round_index, |round| {
+			round.as_mut().unwrap().point_price = 201;
+		});
+
+		let result = std::panic::catch_unwind(|| {
+			exec_authorized_tx(Call::operate_payout_round { round_index, limit: 1 })
+		});
+		#[cfg(debug_assertions)]
+		assert!(result.is_err());
+		#[cfg(not(debug_assertions))]
+		assert_ok!(result.unwrap());
+
+		assert!(RoundPayouts::<Test>::get(round_index).is_none());
+		assert_eq!(Balances::balance_on_hold(&HoldReason::Payout.into(), &pot), amount_per_round);
+		assert_eq!(Balances::balance_on_hold(&HoldReason::Credit.into(), &pot), 0);
+		assert_eq!(Participants::<Test>::get(&participant_key).unwrap().credit, 0);
+		assert_eq!(RoundsPointsForParticipant::<Test>::get(round_index, &participant_key), 1);
 	});
 }
 
@@ -884,6 +930,111 @@ fn redeem_credit_transfer_failure_preserves_credit_and_hold() {
 }
 
 #[test]
+fn offboard_releases_outstanding_credit() {
+	new_test_ext().execute_with(|| {
+		let user = 22;
+		let user_key = AccountOrPerson::Account(user);
+		let credit = 10;
+		let pot = PalletScore::score_pot_id();
+		PalletScore::onboard_for_recognition(&user).unwrap();
+		Participants::<Test>::mutate(&user_key, |participant| {
+			participant.as_mut().unwrap().credit = credit;
+		});
+		fund_score_pot(credit);
+		assert_ok!(Balances::hold(&HoldReason::Credit.into(), &pot, credit));
+		assert_eq!(Balances::balance_on_hold(&HoldReason::Credit.into(), &pot), credit);
+
+		assert_ok!(PalletScore::offboard(&user_key));
+
+		assert!(!Participants::<Test>::contains_key(&user_key));
+		assert_eq!(Balances::balance_on_hold(&HoldReason::Credit.into(), &pot), 0);
+	});
+}
+
+#[test]
+fn offboard_with_zero_credit_leaves_other_credit_hold_untouched() {
+	new_test_ext().execute_with(|| {
+		let offboarded = 22;
+		let credit_holder = 23;
+		let offboarded_key = AccountOrPerson::Account(offboarded);
+		let credit_holder_key = AccountOrPerson::Account(credit_holder);
+		let credit = 10;
+		let pot = PalletScore::score_pot_id();
+		PalletScore::onboard_for_recognition(&offboarded).unwrap();
+		PalletScore::onboard_for_recognition(&credit_holder).unwrap();
+		Participants::<Test>::mutate(&credit_holder_key, |participant| {
+			participant.as_mut().unwrap().credit = credit;
+		});
+		fund_score_pot(credit);
+		assert_ok!(Balances::hold(&HoldReason::Credit.into(), &pot, credit));
+
+		assert_ok!(PalletScore::offboard(&offboarded_key));
+
+		assert!(!Participants::<Test>::contains_key(&offboarded_key));
+		assert_eq!(Balances::balance_on_hold(&HoldReason::Credit.into(), &pot), credit);
+		assert_eq!(Participants::<Test>::get(&credit_holder_key).unwrap().credit, credit);
+	});
+}
+
+#[test]
+fn offboard_removes_participant_when_credit_hold_release_fails() {
+	new_test_ext().execute_with(|| {
+		let user = 22;
+		let user_key = AccountOrPerson::Account(user);
+		PalletScore::onboard_for_recognition(&user).unwrap();
+		Participants::<Test>::mutate(&user_key, |participant| {
+			participant.as_mut().unwrap().credit = 10;
+		});
+
+		assert_ok!(PalletScore::offboard(&user_key));
+
+		assert!(!Participants::<Test>::contains_key(&user_key));
+	});
+}
+
+#[test]
+fn payout_credit_hold_matches_remaining_participant_credit_after_offboard() {
+	new_test_ext().execute_with(|| {
+		let offboarded = 11u64;
+		let remaining = 12u64;
+		let offboarded_key = AccountOrPerson::Account(offboarded);
+		let remaining_key = AccountOrPerson::Account(remaining);
+		let pot = PalletScore::score_pot_id();
+		PalletScore::onboard_for_recognition(&offboarded).unwrap();
+		PalletScore::onboard_for_recognition(&remaining).unwrap();
+		RoundsPointsForParticipant::<Test>::insert(0, &offboarded_key, 10);
+		RoundsPointsForParticipant::<Test>::insert(0, &remaining_key, 20);
+		CurrentRoundPoints::<Test>::put(30);
+		fund_score_pot(1_000);
+
+		assert_ok!(PalletScore::schedule_payout_rounds(RuntimeOrigin::root(), 60, 1, 10));
+		assert_ok!(exec_authorized_tx(Call::transition_round {
+			round_index: CurrentRoundIndex::<Test>::get()
+		}));
+		advance_to(11);
+		assert_ok!(exec_authorized_tx(Call::transition_round {
+			round_index: CurrentRoundIndex::<Test>::get()
+		}));
+		assert_ok!(exec_authorized_tx(Call::operate_payout_round { round_index: 0, limit: 1_000 }));
+
+		let offboarded_credit = Participants::<Test>::get(&offboarded_key).unwrap().credit;
+		let remaining_credit = Participants::<Test>::get(&remaining_key).unwrap().credit;
+		assert_eq!(Balances::balance_on_hold(&HoldReason::Credit.into(), &pot), 60);
+
+		assert_ok!(PalletScore::offboard(&offboarded_key));
+
+		assert!(!Participants::<Test>::contains_key(&offboarded_key));
+		assert_eq!(Balances::balance_on_hold(&HoldReason::Credit.into(), &pot), remaining_credit);
+		assert_eq!(offboarded_credit + remaining_credit, 60);
+
+		let destination = 999u64;
+		assert_ok!(PalletScore::redeem_credit(RuntimeOrigin::signed(remaining), destination));
+		assert_eq!(Balances::balance(&destination), remaining_credit);
+		assert_eq!(Balances::balance_on_hold(&HoldReason::Credit.into(), &pot), 0);
+	});
+}
+
+#[test]
 fn payout_for_offboarded_participant_is_recycled() {
 	new_test_ext().execute_with(|| {
 		// 1. Fund the pot enough for this test:
@@ -901,7 +1052,7 @@ fn payout_for_offboarded_participant_is_recycled() {
 		CurrentRoundPoints::<Test>::put(30);
 
 		// 4. Offboard user A *before* the payout: remove from `Participants`.
-		PalletScore::offboard(&AccountOrPerson::Account(user_a));
+		assert_ok!(PalletScore::offboard(&AccountOrPerson::Account(user_a)));
 		assert!(!Participants::<Test>::contains_key(AccountOrPerson::Account(user_a)));
 
 		// 5. Schedule 1 round of 60; start and transition the round:
@@ -1148,7 +1299,7 @@ fn recognition_flow() {
 		));
 		let participant = Participants::<Test>::get(&user_key).unwrap();
 		let personal_id = match participant.recognition {
-			Recognition::Recognized(id) => id,
+			Recognition::Recognized { id, .. } => id,
 			_ => panic!("Expected participant to be Recognized now"),
 		};
 
@@ -1202,7 +1353,7 @@ fn recognition_flow() {
 		assert_ok!(PalletScore::register(RuntimeOrigin::signed(user), None));
 		let participant = Participants::<Test>::get(&user_key).unwrap();
 		match participant.recognition {
-			Recognition::Recognized(same_id) => assert_eq!(same_id, personal_id),
+			Recognition::Recognized { id: same_id, .. } => assert_eq!(same_id, personal_id),
 			_ => panic!("Expected participant recognized again"),
 		}
 		// Confirm People pallet => recognized again
@@ -1526,7 +1677,7 @@ fn register_works_for_suspended_participant() {
 		assert_ok!(PalletScore::register(RuntimeOrigin::signed(user), Some((key, proof))));
 		let participant = Participants::<Test>::get(&who).unwrap();
 		let id = match participant.recognition {
-			Recognized(id) => id,
+			Recognized { id, .. } => id,
 			_ => panic!("expected participant to be Recognized after registration"),
 		};
 
@@ -1555,7 +1706,7 @@ fn register_works_for_suspended_participant() {
 		// Should succeed now.
 		assert_ok!(PalletScore::register(RuntimeOrigin::signed(user), None));
 		let participant = Participants::<Test>::get(&who).unwrap();
-		assert_eq!(participant.recognition, Recognized(id));
+		assert_eq!(participant.recognition, Recognized { id, newly_recognized: true });
 		assert!(participant.reached_personhood);
 		assert!(participant.has_ever_reached_personhood);
 		System::assert_last_event(
@@ -1567,6 +1718,127 @@ fn register_works_for_suspended_participant() {
 			PalletScore::register(RuntimeOrigin::signed(user), None),
 			Error::<Test>::Recognized
 		);
+	});
+}
+
+#[test]
+fn offboard_suspends_recognized_participant() {
+	new_test_ext().execute_with(|| {
+		// Create the people collection first
+		assert_ok!(Members::create_collection(
+			0,
+			PEOPLE_MEMBER_IDENTIFIER,
+			1,
+			RingMode::Flexible,
+			RingExponent::R2e9,
+			None,
+		));
+		advance_to(1);
+
+		let user = 11u64;
+		let who = AccountOrPerson::Account(user);
+
+		// Get to Recognized state.
+		PalletScore::onboard_for_recognition(&user).unwrap();
+		let (key, sk) = mock_key(user);
+		let proof = {
+			let mut msg = b"pop register using".to_vec();
+			msg.extend_from_slice(&user.encode()[..]);
+			Mock::sign(&sk, &msg[..]).unwrap()
+		};
+		Participants::<Test>::mutate(&who, |p| {
+			p.as_mut().unwrap().score = 21;
+			p.as_mut().unwrap().reached_personhood = true;
+		});
+		assert_ok!(PalletScore::register(RuntimeOrigin::signed(user), Some((key, proof))));
+
+		assert_ok!(PalletScore::offboard(&who));
+
+		assert!(!Participants::<Test>::contains_key(&who));
+		// The offboard suspended the person: their member key is suspended in the people ring.
+		assert_eq!(
+			indiv_pallet_members::Members::<Test>::get(PEOPLE_MEMBER_IDENTIFIER, key),
+			Some(RingPosition::Suspended)
+		);
+		// The mutation session opened by the offboard is closed again.
+		assert!(
+			indiv_pallet_members::RingsState::<Test>::get(PEOPLE_MEMBER_IDENTIFIER).append_only()
+		);
+	});
+}
+
+#[test]
+fn offboard_fails_when_suspension_fails() {
+	new_test_ext().execute_with(|| {
+		let user = 11u64;
+		let who = AccountOrPerson::Account(user);
+
+		// A `Recognized` participant whose personal id does not belong to any person, so the
+		// suspension on offboard fails.
+		PalletScore::onboard_for_recognition(&user).unwrap();
+		Participants::<Test>::mutate(&who, |p| {
+			p.as_mut().unwrap().recognition = Recognized { id: 404, newly_recognized: false };
+		});
+
+		assert_noop!(PalletScore::offboard(&who), indiv_pallet_people::Error::<Test>::NotPerson);
+	});
+}
+
+/// A failed personhood suspension preserves the participant state and the next qualifying
+/// absence retries a suspension.
+#[test]
+fn set_attendance_retries_suspension_after_failure() {
+	new_test_ext().execute_with(|| {
+		// Create the people collection first
+		assert_ok!(Members::create_collection(
+			0,
+			PEOPLE_MEMBER_IDENTIFIER,
+			1,
+			RingMode::Flexible,
+			RingExponent::R2e9,
+			None,
+		));
+
+		let user = 11u64;
+		let who = AccountOrPerson::Account(user);
+
+		// A `Recognized` participant whose personal id does not belong to any person yet, so
+		// the suspension fails.
+		assert_ok!(PalletScore::onboard_for_recognition(&user));
+		Participants::<Test>::mutate(&who, |p| {
+			let p = p.as_mut().unwrap();
+			p.recognition = Recognized { id: 0, newly_recognized: false };
+			p.reached_personhood = true;
+			p.score = 21;
+		});
+
+		// No grace: any absence suspends.
+		let schedule: AbsenceGraceTiers = BoundedVec::try_from(vec![AbsenceGraceTier {
+			population_size_threshold: u32::MAX,
+			window: 0,
+			allowed_misses: 0,
+		}])
+		.unwrap();
+		assert_ok!(PalletScore::set_absence_grace_schedule(RuntimeOrigin::root(), schedule));
+
+		// First absence: the suspension fails, the participant stays recognised and keeps
+		// their personhood.
+		attend(&who, false);
+		let p = Participants::<Test>::get(&who).unwrap();
+		assert_eq!(p.recognition, Recognized { id: 0, newly_recognized: false });
+		assert!(p.reached_personhood);
+
+		// The person with that id now exists.
+		let id = People::reserve_new_id();
+		assert_eq!(id, 0);
+		let (key, _sk) = mock_key(user);
+		assert_ok!(People::recognize_personhood(id, Some(key)));
+
+		// The next absence retries the suspension, which now succeeds.
+		attend(&who, false);
+		let p = Participants::<Test>::get(&who).unwrap();
+		assert_eq!(p.recognition, Suspended(0));
+		assert!(!p.reached_personhood);
 	});
 }
 
@@ -1628,7 +1900,7 @@ fn register_works_for_not_recognized_participant() {
 		// Should succeed now.
 		assert_ok!(PalletScore::register(RuntimeOrigin::signed(user), Some((key, proof))));
 		let participant = Participants::<Test>::get(&who).unwrap();
-		assert!(matches!(participant.recognition, Recognized(_)));
+		assert!(matches!(participant.recognition, Recognized { newly_recognized: true, .. }));
 		assert!(participant.reached_personhood);
 		assert!(participant.has_ever_reached_personhood);
 		System::assert_last_event(
@@ -1678,7 +1950,7 @@ fn setup_recognised_person(user: u64) -> (AccountOrPerson<u64>, u64) {
 
 	let participant = Participants::<Test>::get(&who).unwrap();
 	let personal_id = match participant.recognition {
-		Recognized(id) => id,
+		Recognized { id, .. } => id,
 		_ => panic!("Expected Recognized"),
 	};
 
@@ -1717,7 +1989,7 @@ fn grace_ratio_suspension() {
 			attend(&who, false);
 			let p = Participants::<Test>::get(&who).unwrap();
 			assert!(
-				matches!(p.recognition, Recognized(_)),
+				matches!(p.recognition, Recognized { .. }),
 				"should remain Recognized after {i} misses (allowed_misses=5)"
 			);
 			assert!(p.reached_personhood);
@@ -1734,6 +2006,26 @@ fn grace_ratio_suspension() {
 	});
 }
 
+#[test]
+fn set_attendance_ends_the_newly_recognized_state() {
+	new_test_ext().execute_with(|| {
+		set_active_members(100); // grace ratio = (5, 6): one absence does not suspend
+		let (who, id) = setup_recognised_person(99);
+		assert_eq!(
+			Participants::<Test>::get(&who).unwrap().recognition,
+			Recognized { id, newly_recognized: true }
+		);
+
+		// An absence ends the state as an attendance does.
+		attend(&who, false);
+
+		assert_eq!(
+			Participants::<Test>::get(&who).unwrap().recognition,
+			Recognized { id, newly_recognized: false }
+		);
+	});
+}
+
 /// Attending pushes misses out of the rolling window, preventing suspension.
 #[test]
 fn attendance_within_window_prevents_suspension() {
@@ -1747,19 +2039,19 @@ fn attendance_within_window_prevents_suspension() {
 			attend(&who, false);
 		}
 		let p = Participants::<Test>::get(&who).unwrap();
-		assert!(matches!(p.recognition, Recognized(_)), "still Recognized after 5 misses");
+		assert!(matches!(p.recognition, Recognized { .. }), "still Recognized after 5 misses");
 
 		// Attend once — window still has 5 misses out of 6, but within allowance.
 		attend(&who, true);
 		let p = Participants::<Test>::get(&who).unwrap();
-		assert!(matches!(p.recognition, Recognized(_)), "still Recognized after recovery");
+		assert!(matches!(p.recognition, Recognized { .. }), "still Recognized after recovery");
 
 		// Keep missing — the single attendance stays in the window, capping misses at 5.
 		for _ in 0..5 {
 			attend(&who, false);
 			let p = Participants::<Test>::get(&who).unwrap();
 			assert!(
-				matches!(p.recognition, Recognized(_)),
+				matches!(p.recognition, Recognized { .. }),
 				"still Recognized — attendance keeps misses within allowance"
 			);
 		}
@@ -1849,7 +2141,7 @@ fn large_network_second_miss_in_window_suspends() {
 		// First miss: 1 miss in 6, within allowance.
 		attend(&who, false);
 		let p = Participants::<Test>::get(&who).unwrap();
-		assert!(matches!(p.recognition, Recognized(_)), "1 miss in 6 is tolerated");
+		assert!(matches!(p.recognition, Recognized { .. }), "1 miss in 6 is tolerated");
 
 		// Attend a few then miss again: 2 misses in window of 6.
 		attend(&who, true);
@@ -1879,10 +2171,10 @@ fn grace_ratio_window_three_full_cycle() {
 		// First two misses: 2 misses in 3, within allowance.
 		attend(&who, false);
 		let p = Participants::<Test>::get(&who).unwrap();
-		assert!(matches!(p.recognition, Recognized(_)));
+		assert!(matches!(p.recognition, Recognized { .. }));
 		attend(&who, false);
 		let p = Participants::<Test>::get(&who).unwrap();
-		assert!(matches!(p.recognition, Recognized(_)));
+		assert!(matches!(p.recognition, Recognized { .. }));
 		assert!(p.reached_personhood);
 
 		// Third miss: 3 misses in window of 3, exceeds allowance → suspended.
@@ -1912,7 +2204,7 @@ fn grace_ratio_window_three_full_cycle() {
 		assert_ok!(PalletScore::register(RuntimeOrigin::signed(99), None));
 		let p = Participants::<Test>::get(&who).unwrap();
 		assert!(
-			matches!(p.recognition, Recognized(id) if id == personal_id),
+			matches!(p.recognition, Recognized { id, .. } if id == personal_id),
 			"register(None) should resume personhood with same id"
 		);
 		assert!(p.reached_personhood);
@@ -1935,7 +2227,7 @@ fn grace_ratio_window_two_full_cycle() {
 		// First miss: 1/2, tolerated.
 		attend(&who, false);
 		let p = Participants::<Test>::get(&who).unwrap();
-		assert!(matches!(p.recognition, Recognized(_)));
+		assert!(matches!(p.recognition, Recognized { .. }));
 		assert!(p.reached_personhood);
 		// Score: started at 15, lost 1 => 14.
 		assert_eq!(p.score, 14);
@@ -1968,7 +2260,7 @@ fn grace_ratio_window_two_full_cycle() {
 		assert_ok!(PalletScore::register(RuntimeOrigin::signed(99), None));
 		let p = Participants::<Test>::get(&who).unwrap();
 		assert!(
-			matches!(p.recognition, Recognized(id) if id == personal_id),
+			matches!(p.recognition, Recognized { id, .. } if id == personal_id),
 			"register(None) should resume personhood with same ID"
 		);
 		assert!(p.reached_personhood);
@@ -1992,7 +2284,7 @@ fn grace_ratio_large_network_full_cycle() {
 		// First miss: 1/6, tolerated.
 		attend(&who, false);
 		let p = Participants::<Test>::get(&who).unwrap();
-		assert!(matches!(p.recognition, Recognized(_)));
+		assert!(matches!(p.recognition, Recognized { .. }));
 		// Score: started at 21 (capped), lost 1 => 20.
 		assert_eq!(p.score, 20);
 
@@ -2024,7 +2316,7 @@ fn grace_ratio_large_network_full_cycle() {
 		assert_ok!(PalletScore::register(RuntimeOrigin::signed(99), None));
 		let p = Participants::<Test>::get(&who).unwrap();
 		assert!(
-			matches!(p.recognition, Recognized(id) if id == personal_id),
+			matches!(p.recognition, Recognized { id, .. } if id == personal_id),
 			"register(None) should resume personhood with same ID"
 		);
 
@@ -2034,7 +2326,7 @@ fn grace_ratio_large_network_full_cycle() {
 			attend(&who, true);
 			let p = Participants::<Test>::get(&who).unwrap();
 			assert!(
-				matches!(p.recognition, Recognized(_)),
+				matches!(p.recognition, Recognized { .. }),
 				"should remain Recognized after attendance {i}"
 			);
 			assert!(p.reached_personhood);
@@ -2055,9 +2347,119 @@ fn attending_does_not_suspend() {
 		for _ in 0..8 {
 			attend(&who, true);
 			let p = Participants::<Test>::get(&who).unwrap();
-			assert!(matches!(p.recognition, Recognized(_)));
+			assert!(matches!(p.recognition, Recognized { .. }));
 			assert!(p.reached_personhood);
 		}
+	});
+}
+
+fn attended_games_while_recognized(who: &AccountOrPerson<u64>) -> u32 {
+	Participants::<Test>::get(who).unwrap().attended_games_while_recognized
+}
+
+#[test]
+fn attended_games_while_recognized_counts_recognized_attendances_only() {
+	new_test_ext().execute_with(|| {
+		// Participant attended until the threshold and registered.
+		let (who, _personal_id) = setup_recognised_person(99);
+		assert_eq!(attended_games_while_recognized(&who), 0);
+
+		// Participant attends a game.
+		attend(&who, true);
+		// Game is counted.
+		assert_eq!(attended_games_while_recognized(&who), 1);
+
+		// Participant misses a game.
+		attend(&who, false);
+		// Count is unchanged.
+		assert_eq!(attended_games_while_recognized(&who), 1);
+
+		// Participant attends another game.
+		attend(&who, true);
+		// Game is counted.
+		assert_eq!(attended_games_while_recognized(&who), 2);
+	});
+}
+
+#[test]
+fn attended_games_while_recognized_skips_not_recognized_attendances() {
+	new_test_ext().execute_with(|| {
+		// Participant is onboarded for recognition.
+		assert_ok!(PalletScore::onboard_for_recognition(&99));
+		let who = AccountOrPerson::Account(99);
+
+		// Participant attends until they reach personhood but does not register.
+		while !Participants::<Test>::get(&who).unwrap().reached_personhood {
+			attend(&who, true);
+		}
+		// Games attended while not recognized are not counted.
+		assert_eq!(Participants::<Test>::get(&who).unwrap().recognition, NotRecognized);
+		assert_eq!(attended_games_while_recognized(&who), 0);
+	});
+}
+
+#[test]
+fn attended_games_while_recognized_skips_suspended_attendances() {
+	new_test_ext().execute_with(|| {
+		// Person registered, attended one game and the grace period was disabled.
+		let (who, personal_id) = setup_recognised_person(99);
+		attend(&who, true);
+		let schedule: AbsenceGraceTiers = BoundedVec::try_from(vec![AbsenceGraceTier {
+			population_size_threshold: u32::MAX,
+			window: 0,
+			allowed_misses: 0,
+		}])
+		.unwrap();
+		assert_ok!(PalletScore::set_absence_grace_schedule(RuntimeOrigin::root(), schedule));
+
+		// Person misses a game.
+		attend(&who, false);
+		// Person is suspended and the count is unchanged.
+		assert_eq!(Participants::<Test>::get(&who).unwrap().recognition, Suspended(personal_id));
+		assert_eq!(attended_games_while_recognized(&who), 1);
+
+		// Suspended person attends until they reach personhood again.
+		while !Participants::<Test>::get(&who).unwrap().reached_personhood {
+			attend(&who, true);
+		}
+		// Games attended while suspended are not counted.
+		assert_eq!(Participants::<Test>::get(&who).unwrap().recognition, Suspended(personal_id));
+		assert_eq!(attended_games_while_recognized(&who), 1);
+
+		// Person resumes recognition and attends a game.
+		assert_ok!(PalletScore::register(RuntimeOrigin::signed(99), None));
+		attend(&who, true);
+		// Count continues from its value before the suspension.
+		assert_eq!(attended_games_while_recognized(&who), 2);
+	});
+}
+
+#[test]
+fn attended_games_while_recognized_skips_externally_recognized_attendances() {
+	new_test_ext().execute_with(|| {
+		// Person was onboarded as externally recognized.
+		let person_alias = [42u8; 32];
+		assert_ok!(PalletScore::onboard_externally_recognized(&person_alias));
+		let who = AccountOrPerson::Person(person_alias);
+
+		// Person attends a game.
+		attend(&who, true);
+		// Externally recognized games are not counted.
+		assert_eq!(attended_games_while_recognized(&who), 0);
+	});
+}
+
+#[test]
+fn force_set_attendance_counts_attended_games_while_recognized() {
+	new_test_ext().execute_with(|| {
+		// Person registered.
+		advance_to(1);
+		let (who, _personal_id) = setup_recognised_person(7);
+
+		// Root forces an attendance.
+		assert_ok!(PalletScore::force_set_attendance(RuntimeOrigin::root(), who.clone(), true, 5));
+		// Game is counted.
+		assert_eq!(attended_games_while_recognized(&who), 1);
 	});
 }
 
@@ -2136,6 +2538,117 @@ fn set_absence_grace_schedule_rejects_window_too_large() {
 
 		// Verify storage was not modified — still the default.
 		assert_eq!(AbsenceGraceSchedule::<Test>::get(), DefaultAbsenceGraceTiers::<Test>::get());
+	});
+}
+
+#[test]
+fn force_set_attendance_requires_root() {
+	new_test_ext().execute_with(|| {
+		let user = 7u64;
+		assert_ok!(PalletScore::onboard_for_recognition(&user));
+		let who = AccountOrPerson::Account(user);
+
+		assert_noop!(
+			PalletScore::force_set_attendance(RuntimeOrigin::signed(user), who.clone(), true, 0),
+			DispatchError::BadOrigin
+		);
+		assert_noop!(
+			PalletScore::force_set_attendance(RuntimeOrigin::none(), who.clone(), true, 0),
+			DispatchError::BadOrigin
+		);
+
+		// The participant is untouched.
+		let p = Participants::<Test>::get(&who).unwrap();
+		assert_eq!(p.score, 0);
+		assert_eq!(p.last_attended_game, None);
+	});
+}
+
+#[test]
+fn force_set_attendance_fails_for_non_participant() {
+	new_test_ext().execute_with(|| {
+		let who = AccountOrPerson::Account(7u64);
+		assert_noop!(
+			PalletScore::force_set_attendance(RuntimeOrigin::root(), who, true, 0),
+			Error::<Test>::NoScore
+		);
+	});
+}
+
+/// Root can set attendance outside of a game. The effect on the participant matches a regular
+/// attendance report, and the attendance report session is closed afterwards.
+#[test]
+fn force_set_attendance_works() {
+	new_test_ext().execute_with(|| {
+		advance_to(1);
+		// With a people collection in place, the mutation session semaphore is real, so we can
+		// check below that the call closes the session it opened.
+		assert_ok!(Members::create_collection(
+			0,
+			PEOPLE_MEMBER_IDENTIFIER,
+			1,
+			RingMode::Flexible,
+			RingExponent::R2e9,
+			None,
+		));
+		let user = 7u64;
+		assert_ok!(PalletScore::onboard_for_recognition(&user));
+		let who = AccountOrPerson::Account(user);
+
+		// Attended: same outcome as the first attendance in `update_score_with_attendance_works`.
+		assert_ok!(PalletScore::force_set_attendance(RuntimeOrigin::root(), who.clone(), true, 5));
+		let p = Participants::<Test>::get(&who).unwrap();
+		assert_eq!(p.score, 1);
+		assert_eq!(p.streak, Streak::Attended(1));
+		assert_eq!(p.last_attended_game, Some(5));
+		System::assert_last_event(
+			Event::AttendanceForced { who: who.clone(), attended: true, game_index: 5 }.into(),
+		);
+
+		// Absent: score is penalised and `last_attended_game` keeps pointing at game 5.
+		assert_ok!(PalletScore::force_set_attendance(RuntimeOrigin::root(), who.clone(), false, 6));
+		let p = Participants::<Test>::get(&who).unwrap();
+		assert_eq!(p.score, 0);
+		assert_eq!(p.streak, Streak::Absent(1));
+		assert_eq!(p.last_attended_game, Some(5));
+		System::assert_last_event(
+			Event::AttendanceForced { who: who.clone(), attended: false, game_index: 6 }.into(),
+		);
+
+		// The session opened by the call was closed again: there is nothing left to end.
+		assert!(PalletScore::end_attendance_report_session().is_err());
+	});
+}
+
+/// The forced attendance goes through the full `set_attendance` logic, including suspension of
+/// a recognised person in `People`, which requires the mutation session the call opens.
+#[test]
+fn force_set_attendance_absence_suspends_recognised_person() {
+	new_test_ext().execute_with(|| {
+		advance_to(1);
+		let (who, personal_id) = setup_recognised_person(7);
+		assert_eq!(
+			Participants::<Test>::get(&who).unwrap().recognition,
+			Recognized { id: personal_id, newly_recognized: true }
+		);
+
+		// No grace: any absence suspends.
+		let schedule: AbsenceGraceTiers = BoundedVec::try_from(vec![AbsenceGraceTier {
+			population_size_threshold: u32::MAX,
+			window: 0,
+			allowed_misses: 0,
+		}])
+		.unwrap();
+		assert_ok!(PalletScore::set_absence_grace_schedule(RuntimeOrigin::root(), schedule));
+
+		assert_ok!(PalletScore::force_set_attendance(RuntimeOrigin::root(), who.clone(), false, 0));
+		let p = Participants::<Test>::get(&who).unwrap();
+		assert_eq!(p.recognition, Suspended(personal_id));
+		assert!(!p.reached_personhood);
+		System::assert_last_event(
+			Event::AttendanceForced { who: who.clone(), attended: false, game_index: 0 }.into(),
+		);
+		assert!(PalletScore::end_attendance_report_session().is_err());
 	});
 }
 
@@ -2344,7 +2857,7 @@ fn mid_session_schedule_tightening_does_not_affect_current_session() {
 		}
 		let p = Participants::<Test>::get(&who).unwrap();
 		assert!(
-			matches!(p.recognition, Recognized(_)),
+			matches!(p.recognition, Recognized { .. }),
 			"still recognized after 5 misses under (5,6)"
 		);
 		// Start a new session (caches ratio), then tighten the schedule mid-session.
@@ -2367,7 +2880,7 @@ fn mid_session_schedule_tightening_does_not_affect_current_session() {
 		People::on_poll(System::block_number(), &mut WeightMeter::new());
 		let p = Participants::<Test>::get(&who).unwrap();
 		assert!(
-			matches!(p.recognition, Recognized(_)),
+			matches!(p.recognition, Recognized { .. }),
 			"still recognized: mid-session change did not affect current session"
 		);
 		// Next session picks up the strict (0, 0) ratio. Any absence now suspends.
@@ -2402,7 +2915,7 @@ fn schedule_relaxation_saves_participant_next_session() {
 		attend(&who, false);
 		let p = Participants::<Test>::get(&who).unwrap();
 		assert!(
-			matches!(p.recognition, Recognized(_)),
+			matches!(p.recognition, Recognized { .. }),
 			"still recognized after 1 miss under (1,2)"
 		);
 		// Governance relaxes the schedule to (5, 6) before the next session.
@@ -2421,7 +2934,7 @@ fn schedule_relaxation_saves_participant_next_session() {
 		attend(&who, false);
 		let p = Participants::<Test>::get(&who).unwrap();
 		assert!(
-			matches!(p.recognition, Recognized(_)),
+			matches!(p.recognition, Recognized { .. }),
 			"still recognized: relaxed (5,6) ratio saved the participant"
 		);
 	});
@@ -2494,9 +3007,9 @@ fn full_cycle_onboard_attend_cash_out_redeem_credit() {
 	});
 }
 
-// The invitation integration test (onboard for free via game invite, then cash_out and
-// redeem_credit for free via ScoreAsParticipant) lives in the runtime integration tests:
-// runtimes/next-people-paseo/src/integration_tests/score_game_invitation_flow.rs
+// The lite invite integration tests (onboard for free via lite invite, then cash_out and
+// redeem_credit for free via ScoreAsParticipant) live in the runtime integration tests:
+// runtimes/next-people-paseo/src/integration_tests/score_game_account_flow.rs
 
 // =====================================================================
 // set_personhood_threshold_schedule
@@ -2855,6 +3368,36 @@ fn personhood_schedule_change_is_lazy_until_next_session() {
 	});
 }
 
+/// Until the first session, `PersonhoodThreshold` is the highest threshold and a participant that
+/// never attended a game cannot register. The first session computes it from the schedule.
+#[test]
+fn register_is_refused_until_the_first_session_computes_the_threshold() {
+	new_test_ext().execute_with(|| {
+		// The mock sets a threshold. A chain has none before its first session.
+		PersonhoodThreshold::<Test>::kill();
+		assert_eq!(PersonhoodThreshold::<Test>::get(), 21);
+
+		let user = 99u64;
+		assert_ok!(PalletScore::onboard_for_recognition(&user));
+		assert_eq!(Participants::<Test>::get(AccountOrPerson::Account(user)).unwrap().score, 0);
+
+		let (key, sk) = mock_key(user);
+		let proof = {
+			let mut msg = b"pop register using".to_vec();
+			msg.extend_from_slice(&user.encode()[..]);
+			Mock::sign(&sk, &msg[..]).unwrap()
+		};
+		assert_noop!(
+			PalletScore::register(RuntimeOrigin::signed(user), Some((key, proof))),
+			Error::<Test>::HasNotReachedPersonhood
+		);
+
+		// The default curve at 100 active people yields a threshold of 1.
+		set_active_members(100);
+		assert_eq!(PersonhoodThreshold::<Test>::get(), 1);
+	});
+}
+
 /// Raising the threshold does NOT retroactively suspend an already-recognized
 /// participant whose score is now below the new bar.
 #[test]
@@ -2865,7 +3408,7 @@ fn personhood_schedule_raise_does_not_retroactively_suspend() {
 		assert_eq!(PersonhoodThreshold::<Test>::get(), 1);
 		let (who, personal_id) = setup_recognised_person(99);
 		let p = Participants::<Test>::get(&who).unwrap();
-		assert!(matches!(p.recognition, Recognized(id) if id == personal_id));
+		assert!(matches!(p.recognition, Recognized { id, .. } if id == personal_id));
 		let original_score = p.score;
 		assert!(original_score < 21, "score should be modest under default curve at N=100");
 
@@ -2882,7 +3425,7 @@ fn personhood_schedule_raise_does_not_retroactively_suspend() {
 		// Recognition retained — non-retroactivity guarantee.
 		let p = Participants::<Test>::get(&who).unwrap();
 		assert!(
-			matches!(p.recognition, Recognized(_)),
+			matches!(p.recognition, Recognized { .. }),
 			"raising the bar must not retroactively suspend already-recognized participants"
 		);
 		assert!(p.reached_personhood, "reached_personhood must remain true");
@@ -2977,4 +3520,383 @@ fn integrity_test_passes() {
 	new_test_ext().execute_with(|| {
 		<Pallet<Test> as Hooks<u64>>::integrity_test();
 	});
+}
+
+mod migration {
+	use super::*;
+	use crate::migration::{
+		v1, v1::MigrateToAttendedGamesCounter, v2::MigrateToNewlyRecognized, MigrateV0ToV1,
+		MigrateV1ToV2,
+	};
+	use frame_support::{
+		storage::unhashed,
+		traits::{GetStorageVersion, OnRuntimeUpgrade, StorageVersion, UncheckedOnRuntimeUpgrade},
+	};
+
+	/// Writes a participant in the shape stored before the attended games counter existed.
+	fn put_old_participant(key: &AccountOrPerson<u64>, credit: u64) {
+		let old = (
+			7u8,
+			Streak::Attended(3),
+			AttendanceHistory::default(),
+			credit,
+			true,
+			true,
+			true,
+			v1::Recognition::Recognized(42),
+			Some(5u32),
+		);
+		unhashed::put_raw(&Participants::<Test>::hashed_key_for(key), &old.encode());
+	}
+
+	/// Returns a participant in the version 1 shape with the given recognition.
+	fn v1_participant(credit: u64, recognition: v1::Recognition) -> v1::Participant<u64> {
+		v1::Participant {
+			score: 7,
+			streak: Streak::Attended(3),
+			attendance_history: AttendanceHistory::default(),
+			credit,
+			cashed_out: true,
+			reached_personhood: true,
+			has_ever_reached_personhood: true,
+			recognition,
+			last_attended_game: Some(5),
+			attended_games_while_recognized: 4,
+		}
+	}
+
+	/// Returns the current-shape counterpart of [`v1_participant`].
+	fn participant(credit: u64, recognition: Recognition) -> Participant<u64> {
+		Participant {
+			score: 7,
+			streak: Streak::Attended(3),
+			attendance_history: AttendanceHistory::default(),
+			credit,
+			cashed_out: true,
+			reached_personhood: true,
+			has_ever_reached_personhood: true,
+			recognition,
+			last_attended_game: Some(5),
+			attended_games_while_recognized: 4,
+		}
+	}
+
+	fn old_keys() -> [AccountOrPerson<u64>; 3] {
+		[
+			AccountOrPerson::Account(1),
+			AccountOrPerson::Account(2),
+			AccountOrPerson::Person([3u8; 32]),
+		]
+	}
+
+	#[test]
+	fn versioned_migration_translates_and_bumps_the_version() {
+		new_test_ext().execute_with(|| {
+			// Chain at version 0 holds one participant in the old shape.
+			StorageVersion::new(0).put::<PalletScore>();
+			let key = AccountOrPerson::Account(1);
+			put_old_participant(&key, 77);
+
+			// The wired migration runs.
+			let weight = <MigrateV0ToV1<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+
+			// Every stored field survives and the counter starts at zero.
+			assert_eq!(
+				v1::Participants::<Test>::get(&key),
+				Some(v1::Participant {
+					score: 7,
+					streak: Streak::Attended(3),
+					attendance_history: AttendanceHistory::default(),
+					credit: 77,
+					cashed_out: true,
+					reached_personhood: true,
+					has_ever_reached_personhood: true,
+					recognition: v1::Recognition::Recognized(42),
+					last_attended_game: Some(5),
+					attended_games_while_recognized: 0,
+				})
+			);
+			assert_eq!(PalletScore::on_chain_storage_version(), 1, "the gate must close behind it");
+			// One read and write for the one participant, one more read for the end of the
+			// prefix iteration, and a read and write for the version the gate checks and stamps.
+			let db = <Test as frame_system::Config>::DbWeight::get();
+			assert_eq!(weight, db.reads_writes(3, 2), "the translation must charge what it did");
+		});
+	}
+
+	#[test]
+	fn translates_participants_written_before_the_counter() {
+		new_test_ext().execute_with(|| {
+			// An old-shaped participant is stored.
+			let key = AccountOrPerson::Account(1);
+			put_old_participant(&key, 77);
+			assert_eq!(
+				v1::Participants::<Test>::get(&key),
+				None,
+				"the old encoding must not decode"
+			);
+
+			// The inner migration runs.
+			MigrateToAttendedGamesCounter::<Test>::on_runtime_upgrade();
+
+			// The participant decodes again.
+			let participant =
+				v1::Participants::<Test>::get(&key).expect("the migration restored it");
+			assert_eq!(participant.credit, 77);
+			assert_eq!(participant.attended_games_while_recognized, 0);
+		});
+	}
+
+	#[test]
+	fn translates_every_participant() {
+		new_test_ext().execute_with(|| {
+			// Three old-shaped participants are stored.
+			for key in &old_keys() {
+				put_old_participant(key, 5);
+			}
+
+			// The inner migration runs.
+			MigrateToAttendedGamesCounter::<Test>::on_runtime_upgrade();
+
+			// All three decode.
+			assert_eq!(v1::Participants::<Test>::iter().count(), 3);
+		});
+	}
+
+	#[test]
+	fn fresh_chain_skips_the_migration() {
+		new_test_ext().execute_with(|| {
+			assert_eq!(
+				PalletScore::on_chain_storage_version(),
+				PalletScore::in_code_storage_version(),
+				"genesis must stamp the in-code version"
+			);
+			// A participant registered by the current code has a non-zero counter and is newly
+			// recognized.
+			let key = AccountOrPerson::Account(1);
+			let current = participant(9, Recognized { id: 42, newly_recognized: true });
+			Participants::<Test>::insert(&key, &current);
+
+			// The wired migrations run.
+			let db = <Test as frame_system::Config>::DbWeight::get();
+			let weight = <MigrateV0ToV1<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+			assert_eq!(weight, db.reads(1));
+			let weight = <MigrateV1ToV2<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+			assert_eq!(weight, db.reads(1));
+
+			// The participant is untouched and only the version reads are charged.
+			assert_eq!(
+				Participants::<Test>::get(&key),
+				Some(current),
+				"the gates must leave a current participant alone"
+			);
+		});
+	}
+
+	#[test]
+	fn versioned_migration_adds_newly_recognized_and_bumps_the_version() {
+		new_test_ext().execute_with(|| {
+			// Chain at version 1 holds one recognized participant in the version 1 shape.
+			StorageVersion::new(1).put::<PalletScore>();
+			let key = AccountOrPerson::Account(1);
+			v1::Participants::<Test>::insert(
+				&key,
+				v1_participant(77, v1::Recognition::Recognized(42)),
+			);
+			assert_eq!(Participants::<Test>::get(&key), None, "the old encoding must not decode");
+
+			// The wired migration runs.
+			let weight = <MigrateV1ToV2<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+
+			// Every stored field survives and the participant is not newly recognized.
+			assert_eq!(
+				Participants::<Test>::get(&key),
+				Some(participant(77, Recognized { id: 42, newly_recognized: false }))
+			);
+			assert_eq!(PalletScore::on_chain_storage_version(), 2, "the gate must close behind it");
+			// One read and write for the one participant, one more read for the end of the
+			// prefix iteration, and a read and write for the version the gate checks and stamps.
+			let db = <Test as frame_system::Config>::DbWeight::get();
+			assert_eq!(weight, db.reads_writes(3, 2), "the translation must charge what it did");
+		});
+	}
+
+	#[test]
+	fn newly_recognized_migration_keeps_every_recognition_variant() {
+		new_test_ext().execute_with(|| {
+			// One participant per version 1 recognition variant is stored.
+			let cases = [
+				(1, v1::Recognition::ExternallyRecognized, ExternallyRecognized),
+				(2, v1::Recognition::NotRecognized, NotRecognized),
+				(3, v1::Recognition::Suspended(11), Suspended(11)),
+				(
+					4,
+					v1::Recognition::Recognized(12),
+					Recognized { id: 12, newly_recognized: false },
+				),
+			];
+			let expected = cases
+				.into_iter()
+				.map(|(who, old, new)| {
+					let key = AccountOrPerson::Account(who);
+					v1::Participants::<Test>::insert(&key, v1_participant(who, old));
+					(key, participant(who, new))
+				})
+				.collect::<Vec<_>>();
+			let person = AccountOrPerson::Person([3u8; 32]);
+			v1::Participants::<Test>::insert(
+				&person,
+				v1_participant(5, v1::Recognition::Recognized(13)),
+			);
+
+			// The inner migration runs.
+			MigrateToNewlyRecognized::<Test>::on_runtime_upgrade();
+
+			// Each participant keeps its fields and its recognition.
+			for (key, participant) in expected {
+				assert_eq!(Participants::<Test>::get(&key), Some(participant));
+			}
+			assert_eq!(
+				Participants::<Test>::get(&person),
+				Some(participant(5, Recognized { id: 13, newly_recognized: false }))
+			);
+			assert_eq!(Participants::<Test>::iter().count(), 5);
+		});
+	}
+
+	#[test]
+	fn both_migrations_chain_from_version_zero() {
+		new_test_ext().execute_with(|| {
+			// Chain at version 0 holds one participant in the oldest shape.
+			StorageVersion::new(0).put::<PalletScore>();
+			let key = AccountOrPerson::Account(1);
+			put_old_participant(&key, 77);
+
+			// Both wired migrations run in the runtime order.
+			<MigrateV0ToV1<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+			<MigrateV1ToV2<Test> as OnRuntimeUpgrade>::on_runtime_upgrade();
+
+			// The participant decodes under the current type.
+			assert_eq!(
+				Participants::<Test>::get(&key),
+				Some(Participant {
+					attended_games_while_recognized: 0,
+					..participant(77, Recognized { id: 42, newly_recognized: false })
+				})
+			);
+			assert_eq!(PalletScore::on_chain_storage_version(), 2);
+		});
+	}
+
+	#[cfg(feature = "try-runtime")]
+	#[test]
+	fn try_runtime_checks_span_the_translation() {
+		new_test_ext().execute_with(|| {
+			// Three old-shaped participants are stored and none decodes.
+			for key in &old_keys() {
+				put_old_participant(key, 5);
+			}
+			assert_eq!(v1::Participants::<Test>::iter().count(), 0, "nothing decodes before");
+
+			// Pre-upgrade state is captured and the migration runs.
+			let state = MigrateToAttendedGamesCounter::<Test>::pre_upgrade().expect("counts keys");
+			assert_eq!(u32::decode(&mut &state[..]).unwrap(), 3, "keys are counted, not entries");
+			MigrateToAttendedGamesCounter::<Test>::on_runtime_upgrade();
+
+			// Post-upgrade check passes.
+			assert_ok!(MigrateToAttendedGamesCounter::<Test>::post_upgrade(state));
+		});
+	}
+
+	#[cfg(feature = "try-runtime")]
+	#[test]
+	fn post_upgrade_check_catches_a_lost_participant() {
+		new_test_ext().execute_with(|| {
+			// Pre-upgrade state counted one participant.
+			let key = AccountOrPerson::Account(1);
+			put_old_participant(&key, 5);
+			let state = MigrateToAttendedGamesCounter::<Test>::pre_upgrade().expect("counts keys");
+
+			// A value that decodes as neither shape is dropped by `translate_values`.
+			unhashed::put_raw(&Participants::<Test>::hashed_key_for(&key), &[0xffu8]);
+			MigrateToAttendedGamesCounter::<Test>::on_runtime_upgrade();
+
+			// Post-upgrade check reports the loss.
+			assert!(MigrateToAttendedGamesCounter::<Test>::post_upgrade(state).is_err());
+		});
+	}
+
+	#[cfg(feature = "try-runtime")]
+	#[test]
+	fn newly_recognized_try_runtime_checks_span_the_translation() {
+		new_test_ext().execute_with(|| {
+			// Two recognized participants and one that is not are stored in the version 1 shape.
+			let [first, second, third] = old_keys();
+			v1::Participants::<Test>::insert(
+				&first,
+				v1_participant(5, v1::Recognition::Recognized(1)),
+			);
+			v1::Participants::<Test>::insert(
+				&second,
+				v1_participant(5, v1::Recognition::NotRecognized),
+			);
+			v1::Participants::<Test>::insert(
+				&third,
+				v1_participant(5, v1::Recognition::Recognized(2)),
+			);
+
+			// Pre-upgrade state is captured and the migration runs.
+			let state = MigrateToNewlyRecognized::<Test>::pre_upgrade().expect("counts keys");
+			assert_eq!(<(u32, u32)>::decode(&mut &state[..]).unwrap(), (3, 2));
+			MigrateToNewlyRecognized::<Test>::on_runtime_upgrade();
+
+			// Post-upgrade check passes.
+			assert_ok!(MigrateToNewlyRecognized::<Test>::post_upgrade(state));
+		});
+	}
+
+	#[cfg(feature = "try-runtime")]
+	#[test]
+	fn newly_recognized_post_upgrade_check_catches_a_lost_participant() {
+		new_test_ext().execute_with(|| {
+			// Pre-upgrade state counted one recognized participant.
+			let key = AccountOrPerson::Account(1);
+			v1::Participants::<Test>::insert(
+				&key,
+				v1_participant(5, v1::Recognition::Recognized(1)),
+			);
+			let state = MigrateToNewlyRecognized::<Test>::pre_upgrade().expect("counts keys");
+
+			// A value that decodes as neither shape is dropped by `translate_values`.
+			unhashed::put_raw(&Participants::<Test>::hashed_key_for(&key), &[0xffu8]);
+			MigrateToNewlyRecognized::<Test>::on_runtime_upgrade();
+
+			// Post-upgrade check reports the loss.
+			assert!(MigrateToNewlyRecognized::<Test>::post_upgrade(state).is_err());
+		});
+	}
+
+	#[cfg(feature = "try-runtime")]
+	#[test]
+	fn newly_recognized_post_upgrade_check_rejects_a_newly_recognized_participant() {
+		new_test_ext().execute_with(|| {
+			// Pre-upgrade state counted one recognized participant.
+			let key = AccountOrPerson::Account(1);
+			v1::Participants::<Test>::insert(
+				&key,
+				v1_participant(5, v1::Recognition::Recognized(1)),
+			);
+			let state = MigrateToNewlyRecognized::<Test>::pre_upgrade().expect("counts keys");
+			MigrateToNewlyRecognized::<Test>::on_runtime_upgrade();
+
+			// The participant is marked as newly recognized after the migration.
+			Participants::<Test>::insert(
+				&key,
+				participant(5, Recognized { id: 1, newly_recognized: true }),
+			);
+
+			// Post-upgrade check reports it.
+			assert!(MigrateToNewlyRecognized::<Test>::post_upgrade(state).is_err());
+		});
+	}
 }

@@ -28,7 +28,7 @@ use indiv_pallet_coinage::{
 	UNLOADING_RECYCLER_CONTEXT,
 };
 use indiv_support::traits::Alias;
-use sp_core::blake2_256;
+use sp_crypto_hashing::blake2_256;
 use sp_runtime::bounded_vec;
 
 /// Helper function to build the unload extrinsic using AsUnloadTokenFromOutput.
@@ -54,7 +54,7 @@ fn build_unload_fee_from_output_ext(
 
 	// 1. Calculate the inherited implication hash
 	let rest_ext_for_implication = (
-		(tx_ext.0 .0 .9.clone(), tx_ext.0 .0 .10.clone()),
+		(tx_ext.0 .0 .8.clone(), tx_ext.0 .0 .9.clone(), tx_ext.0 .0 .10.clone()),
 		tx_ext.0 .1.clone(),
 		tx_ext.0 .2.clone(),
 		tx_ext.0 .3.clone(),
@@ -64,9 +64,10 @@ fn build_unload_fee_from_output_ext(
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
-	let implication_base = (0u8, &call);
+	let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 	let implication_explicit = &rest_ext_for_implication;
 	let implication_implicit = rest_ext_for_implication.implicit().unwrap();
 	let inherited_implication = (implication_base, implication_explicit, &implication_implicit);
@@ -139,7 +140,7 @@ fn build_unload_fee_from_output_ext(
 	};
 
 	// 4. Update the extension (Index 0.0.7)
-	tx_ext.0 .0 .8 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(info));
+	tx_ext.0 .0 .7 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(info));
 
 	finalize_uxt(call, tx_ext)
 }

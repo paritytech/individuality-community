@@ -17,12 +17,13 @@
 //! The per-collection ERC-721 precompile.
 
 use super::*;
+use frame_support::traits::UnixTime;
 use frame_system::RawOrigin;
-use pallet_revive::{codec::DecodeAll, sp_runtime::traits::UniqueSaturatedInto};
-use pallet_scarcity::{
-	weights::WeightInfo as _, ItemDefs, ItemIndex, OnCollectionDeleted, OnPurseOccupied,
-	Pallet as Scarcity, ValidateMetadata,
+use indiv_pallet_scarcity::{
+	weights::WeightInfo as _, ContractNftCount, ItemDefs, ItemIndex, OnCollectionDeleted,
+	OnPurseOccupied, Pallet as Scarcity, ValidateMetadata,
 };
+use pallet_revive::{codec::DecodeAll, sp_runtime::traits::UniqueSaturatedInto};
 use IScarcityCollection::IScarcityCollectionCalls;
 
 /// ERC-721 precompile answering for every collection under the address prefix `PREFIX`.
@@ -34,7 +35,7 @@ pub struct ScarcityCollection<T, const PREFIX: u16>(PhantomData<T>);
 
 impl<T, const PREFIX: u16> pallet_revive::precompiles::Precompile for ScarcityCollection<T, PREFIX>
 where
-	T: pallet_scarcity::Config + pallet_revive::Config,
+	T: indiv_pallet_scarcity::Config + pallet_revive::Config,
 {
 	type T = T;
 	type Interface = IScarcityCollectionCalls;
@@ -46,10 +47,7 @@ where
 		input: &Self::Interface,
 		env: &mut impl Ext<T = Self::T>,
 	) -> Result<Vec<u8>, Error> {
-		frame_support::ensure!(
-			!env.is_delegate_call(),
-			pallet_revive::Error::<T>::PrecompileDelegateDenied
-		);
+		ensure_not_delegate(env)?;
 		ensure_no_value(env)?;
 		if env.is_read_only() && is_mutating(input) {
 			return Err(Error::Error(pallet_revive::Error::<T>::StateChangeDenied.into()));
@@ -104,6 +102,11 @@ where
 				Safety::Checked { data: &[] },
 				env,
 			),
+			// Pledges, see the crate documentation.
+			IScarcityCollectionCalls::pledgeOf(call) => Self::pledge_of(collection, call, env),
+			IScarcityCollectionCalls::pledge(call) => Self::pledge(collection, call, env),
+			IScarcityCollectionCalls::seize(call) => Self::seize(collection, call, env),
+			IScarcityCollectionCalls::release(call) => Self::release(collection, call, env),
 			// Approvals: unsupported by the purse model, see the crate documentation.
 			IScarcityCollectionCalls::approve(_) |
 			IScarcityCollectionCalls::setApprovalForAll(_) => {
@@ -148,7 +151,8 @@ where
 			IScarcityCollectionCalls::deleteCollection(_) =>
 				Self::delete_collection(collection, env),
 			// Scarcity reads
-			IScarcityCollectionCalls::collectionOwner(_) => Self::collection_owner(collection, env),
+			IScarcityCollectionCalls::collectionOwner(_) | IScarcityCollectionCalls::owner(_) =>
+				Self::collection_owner(collection, env),
 			IScarcityCollectionCalls::pendingCollectionOwner(_) =>
 				Self::pending_collection_owner(collection, env),
 			IScarcityCollectionCalls::collectionOwnerDeposit(_) =>
@@ -214,6 +218,9 @@ pub(crate) fn is_mutating(input: &IScarcityCollectionCalls) -> bool {
 		IScarcityCollectionCalls::transferFrom(_) |
 		IScarcityCollectionCalls::safeTransferFrom_0(_) |
 		IScarcityCollectionCalls::safeTransferFrom_1(_) |
+		IScarcityCollectionCalls::pledge(_) |
+		IScarcityCollectionCalls::seize(_) |
+		IScarcityCollectionCalls::release(_) |
 		IScarcityCollectionCalls::approve(_) |
 		IScarcityCollectionCalls::setApprovalForAll(_) |
 		IScarcityCollectionCalls::defineItem(_) |
@@ -237,6 +244,7 @@ pub(crate) fn is_mutating(input: &IScarcityCollectionCalls) -> bool {
 		IScarcityCollectionCalls::tokenOfOwnerByIndex(_) |
 		IScarcityCollectionCalls::getApproved(_) |
 		IScarcityCollectionCalls::isApprovedForAll(_) |
+		IScarcityCollectionCalls::pledgeOf(_) |
 		IScarcityCollectionCalls::locked(_) |
 		IScarcityCollectionCalls::royaltyInfo(_) |
 		IScarcityCollectionCalls::contractURI(_) |
@@ -244,6 +252,7 @@ pub(crate) fn is_mutating(input: &IScarcityCollectionCalls) -> bool {
 		IScarcityCollectionCalls::symbol(_) |
 		IScarcityCollectionCalls::tokenURI(_) |
 		IScarcityCollectionCalls::collectionOwner(_) |
+		IScarcityCollectionCalls::owner(_) |
 		IScarcityCollectionCalls::pendingCollectionOwner(_) |
 		IScarcityCollectionCalls::collectionOwnerDeposit(_) |
 		IScarcityCollectionCalls::itemSupply(_) |
@@ -257,9 +266,14 @@ pub(crate) fn is_mutating(input: &IScarcityCollectionCalls) -> bool {
 	}
 }
 
+/// The pallet's clock, in Unix seconds, against which a pledge has effect.
+fn now<T: indiv_pallet_scarcity::Config>() -> u64 {
+	<T as indiv_pallet_scarcity::Config>::UnixTime::now().as_secs()
+}
+
 impl<T, const PREFIX: u16> ScarcityCollection<T, PREFIX>
 where
-	T: pallet_scarcity::Config + pallet_revive::Config,
+	T: indiv_pallet_scarcity::Config + pallet_revive::Config,
 {
 	fn supports_interface(
 		call: &IScarcityCollection::supportsInterfaceCall,
@@ -281,15 +295,13 @@ where
 		call: &IScarcityCollection::balanceOfCall,
 		env: &mut impl Ext<T = T>,
 	) -> Result<Vec<u8>, Error> {
-		// Reverse address mapping plus the purse read.
-		charge_reads(env, 2)?;
+		// Reverse address mapping, the purse read and the contract count.
+		charge_reads(env, 3)?;
 		if call.owner == Address::ZERO {
 			return Err(revert(ERR_ZERO_OWNER));
 		}
-		let holds = NftsByOwner::<T>::get(account_of::<T>(&call.owner))
-			.is_some_and(|nft| nft.collection == collection);
-		let balance = if holds { U256::ONE } else { U256::ZERO };
-		Ok(IScarcityCollection::balanceOfCall::abi_encode_returns(&balance))
+		let balance = Scarcity::<T>::balance_of(&account_of::<T>(&call.owner), collection);
+		Ok(IScarcityCollection::balanceOfCall::abi_encode_returns(&U256::from(balance)))
 	}
 
 	fn owner_of(
@@ -302,11 +314,13 @@ where
 		Ok(IScarcityCollection::ownerOfCall::abi_encode_returns(&address_of::<T>(&purse)))
 	}
 
-	/// The single token a purse holds, at index 0.
+	/// The token of this collection at position `index` among those `owner` holds.
 	///
-	/// A purse holds at most one instance, so this is `balanceOf` with the answer in place of the
-	/// count, and every index above 0 is out of range. It does not make the collection ERC-721
-	/// Enumerable, which also needs `totalSupply` and `tokenByIndex`.
+	/// A purse holds at most one instance, at index 0. A contract's tokens in `ContractNfts`
+	/// follow, in storage order, which is stable while the contract's holdings do not change.
+	/// Reaching index `i` reads `i + 1` of the contract's tokens of this collection, and a token
+	/// of another collection adds no read. It does not make the collection ERC-721 Enumerable,
+	/// which also needs `totalSupply` and `tokenByIndex`.
 	fn token_of_owner_by_index(
 		collection: CollectionId,
 		call: &IScarcityCollection::tokenOfOwnerByIndexCall,
@@ -317,17 +331,37 @@ where
 		if call.owner == Address::ZERO {
 			return Err(revert(ERR_ZERO_OWNER));
 		}
-		// EIP-721 requires a throw for any index at or above the holder's balance, which is 1 for
-		// a holder of this collection and 0 for everyone else.
-		let nft = NftsByOwner::<T>::get(account_of::<T>(&call.owner))
-			.filter(|nft| nft.collection == collection)
-			.ok_or_else(|| revert(ERR_INDEX_OUT_OF_RANGE))?;
-		if !call.index.is_zero() {
+		let owner = account_of::<T>(&call.owner);
+		// EIP-721 requires a throw for any index at or above the holder's balance.
+		let mut remaining =
+			u32::try_from(call.index).map_err(|_| revert(ERR_INDEX_OUT_OF_RANGE))?;
+		if let Some(nft) = NftsByOwner::<T>::get(&owner).filter(|nft| nft.collection == collection)
+		{
+			if remaining == 0 {
+				return Self::encode_token(nft.instance);
+			}
+			remaining -= 1;
+		}
+		// The count bounds the walk before it starts: an index past it reverts for one read.
+		charge_reads(env, 1)?;
+		if remaining >= ContractNftCount::<T>::get(&owner, collection) {
 			return Err(revert(ERR_INDEX_OUT_OF_RANGE));
 		}
-		Ok(IScarcityCollection::tokenOfOwnerByIndexCall::abi_encode_returns(&U256::from(
-			nft.instance,
-		)))
+		charge_reads(env, u64::from(remaining) + 1)?;
+		let Some(nft) =
+			ContractNfts::<T>::iter_prefix_values((&owner, collection)).nth(remaining as usize)
+		else {
+			log::error!(
+				target: LOG_TARGET,
+				"ContractNftCount of {owner:?} for collection {collection} exceeds its ContractNfts entries"
+			);
+			return Err(revert(ERR_INDEX_OUT_OF_RANGE));
+		};
+		Self::encode_token(nft.instance)
+	}
+
+	fn encode_token(instance: InstanceId) -> Result<Vec<u8>, Error> {
+		Ok(IScarcityCollection::tokenOfOwnerByIndexCall::abi_encode_returns(&U256::from(instance)))
 	}
 
 	fn get_approved(
@@ -345,12 +379,13 @@ where
 		call: &IScarcityCollection::lockedCall,
 		env: &mut impl Ext<T = T>,
 	) -> Result<Vec<u8>, Error> {
-		// The instance lookup, then the definition carrying the flag.
-		charge_reads(env, 3)?;
+		// The instance lookup, the definition carrying the flag and the clock.
+		charge_reads(env, 4)?;
 		let (_, nft) = live_instance::<T>(collection, &call.tokenId)?;
 		let transferability =
 			Scarcity::<T>::transferability_of(&nft).map_err(revert_scarcity::<T>)?;
-		let locked = transferability == Transferability::Soulbound;
+		let locked = transferability == Transferability::Soulbound ||
+			Scarcity::<T>::live_pledge(&nft, now::<T>()).is_some();
 		Ok(IScarcityCollection::lockedCall::abi_encode_returns(&locked))
 	}
 
@@ -394,16 +429,12 @@ where
 		))
 	}
 
-	/// Royalty terms a sale can actually be priced against, or `None`.
+	/// Royalty terms a sale can be priced against, or `None`.
 	///
-	/// Every way a collection can fail to configure a royalty answers `None` rather than
-	/// reverting: an unset key, a receiver that is not an address or is the zero address,
-	/// basis points that do not decode, and a share above 100%. A marketplace that calls this
-	/// without catching reverts would otherwise fail the whole sale, which makes one bad
-	/// metadata value cost far more than the royalty it was meant to collect. Implementations
-	/// backed by typed storage reject these when the royalty is set; this one stores raw bytes
-	/// under a metadata key, so the read is the only place left to reject them.
-	fn royalty_terms(nft: &Nft) -> Result<Option<([u8; 20], u128)>, Error> {
+	/// Answers `None` for every misconfiguration: an unset key, a receiver that is not an address
+	/// or is the zero address, basis points that do not decode, and a share above 100%. The values
+	/// are raw metadata bytes, so this read is the only place that can reject them.
+	fn royalty_terms(nft: &NftOf<T>) -> Result<Option<([u8; 20], u128)>, Error> {
 		let (Some(receiver), Some(basis_points)) = (
 			Self::item_bytes(nft, ROYALTY_RECEIVER_KEY)?,
 			Self::item_bytes(nft, ROYALTY_BASIS_POINTS_KEY)?,
@@ -413,11 +444,9 @@ where
 		let Ok(receiver) = <[u8; 20]>::try_from(receiver) else {
 			return Ok(None);
 		};
-		// Quoting an amount payable to the zero address would have a marketplace burn it.
-		// Note this is not the fallback sentinel it is elsewhere: implementations that store
-		// the receiver and the share together read a zero item-level receiver as "use the
-		// collection default", whereas resolution here has already chosen the item-level value,
-		// so a zero receiver means no royalty and discards the collection's terms.
+		// A zero receiver means no royalty: quoting an amount payable to it would have a
+		// marketplace burn it. Item-scope resolution has already chosen the item value, so a zero
+		// receiver here does not fall back to the collection's terms.
 		if receiver == [0u8; 20] {
 			return Ok(None);
 		}
@@ -435,7 +464,7 @@ where
 	///
 	/// The reserved keys are shorter than any sane `MaxKeyLen`, so the revert here reports a
 	/// runtime misconfiguration rather than anything a collection can cause.
-	fn item_bytes(nft: &Nft, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+	fn item_bytes(nft: &NftOf<T>, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
 		let key =
 			MetadataKeyOf::<T>::try_from(key.to_vec()).map_err(|_| revert(ERR_KEY_TOO_LONG))?;
 		Ok(Scarcity::<T>::item_metadata_of(nft.collection, nft.item, &key)
@@ -504,10 +533,12 @@ where
 		// The pallet call plus the runtime's metadata policy, which validates every pair inside
 		// it, mirroring the pallet's own weight annotation.
 		env.charge(
-			<T as pallet_scarcity::Config>::WeightInfo::define_item(call.keys.len() as u32)
-				.saturating_add(<T as pallet_scarcity::Config>::MetadataPolicy::validate_weight(
-					call.keys.len() as u32,
-				)),
+			<T as indiv_pallet_scarcity::Config>::WeightInfo::define_item(call.keys.len() as u32)
+				.saturating_add(
+					<T as indiv_pallet_scarcity::Config>::MetadataPolicy::validate_weight(
+						call.keys.len() as u32,
+					),
+				),
 		)?;
 		let metadata = bounded_metadata::<T>(&call.keys, &call.values)?;
 		let who = caller_account::<T>(env)?;
@@ -527,14 +558,18 @@ where
 		// then the pallet call and the runtime's metadata policy and purse hook behind it.
 		charge_reads(env, 2)?;
 		env.charge(
-			<T as pallet_scarcity::Config>::WeightInfo::mint(call.keys.len() as u32)
-				.saturating_add(<T as pallet_scarcity::Config>::MetadataPolicy::validate_weight(
-					call.keys.len() as u32,
-				)),
+			<T as indiv_pallet_scarcity::Config>::WeightInfo::mint(call.keys.len() as u32)
+				.saturating_add(
+					<T as indiv_pallet_scarcity::Config>::MetadataPolicy::validate_weight(
+						call.keys.len() as u32,
+					),
+				),
 		)?;
-		env.charge(<<T as pallet_scarcity::Config>::OnPurseOccupied as OnPurseOccupied<
-			T::AccountId,
-		>>::on_mint_weight())?;
+		let hook = env.charge(
+			<<T as indiv_pallet_scarcity::Config>::OnPurseOccupied as OnPurseOccupied<
+				T::AccountId,
+			>>::on_purse_occupied_weight(),
+		)?;
 		// The zero address maps to a real fallback purse; minting there would strand the
 		// instance behind a burn-shaped `Transfer` log.
 		if call.to == Address::ZERO {
@@ -543,6 +578,7 @@ where
 		let metadata = bounded_metadata::<T>(&call.keys, &call.values)?;
 		let who = caller_account::<T>(env)?;
 		let to = account_of::<T>(&call.to);
+		env.adjust_gas(hook, Scarcity::<T>::purse_hook_weight(&to));
 		let instance = Scarcity::<T>::do_mint(who, collection, call.item, to, metadata)
 			.map_err(revert_scarcity::<T>)?;
 		let token = U256::from(instance);
@@ -566,7 +602,10 @@ where
 	/// Move a token on its holder's own authority.
 	///
 	/// The caller must be the holder. Without an approval mechanism there is no third party to
-	/// resolve, so the ERC-721 spender cases all collapse to this one.
+	/// resolve, so the ERC-721 spender cases all collapse to this one. A pledgee moves a pledged
+	/// token through `seize` only: ERC-5192 requires the EIP-721 transfer functions to throw
+	/// while `locked()` answers true. The holder of a pledged token is refused ahead of the move's
+	/// charges.
 	fn transfer_from(
 		collection: CollectionId,
 		transfer: Transfer<'_>,
@@ -577,34 +616,26 @@ where
 		if *transfer.to == Address::ZERO {
 			return Err(revert(ERR_ZERO_DESTINATION));
 		}
-		// Collection-membership validation reads and both reverse address mappings.
-		charge_reads(env, 4)?;
+		// Collection-membership validation reads, both reverse address mappings and the clock.
+		charge_reads(env, 5)?;
 		let (holder, nft) = live_instance::<T>(collection, transfer.token)?;
 		if account_of::<T>(transfer.from) != holder {
 			return Err(revert(ERR_WRONG_HOLDER));
 		}
-		if caller_account::<T>(env)? != holder {
-			return Err(revert(ERR_NOT_HOLDER));
+		let caller = caller_account::<T>(env)?;
+		if caller != holder {
+			let reason = if Self::pledgee_account(&nft, &caller, address_of::<T>(&holder)).is_some()
+			{
+				ERR_PLEDGEE_TRANSFER
+			} else {
+				ERR_NOT_HOLDER
+			};
+			return Err(revert(reason));
 		}
-		// `force_transfer` is benchmarked at seven reads and six writes against
-		// `do_transfer_by_holder`'s five and four, so it dominates on count. The two do not touch
-		// the same keys, though: `force_transfer` reads `Instances` and `Collections`, which this
-		// path does not need, and does not read `ItemDefs`, which the transferability check here
-		// does. A dedicated weight replaces this once `transfer_by_holder` is benchmarked on
-		// reference hardware, which also settles proof size, where the substitution is only
-		// approximately conservative.
-		env.charge(<T as pallet_scarcity::Config>::WeightInfo::force_transfer())?;
-		let to = account_of::<T>(transfer.to);
-		Scarcity::<T>::do_transfer_by_holder(&holder, nft.instance, to)
-			.map_err(revert_scarcity::<T>)?;
-		deposit_event(
-			env,
-			IScarcityCollection::Transfer {
-				from: *transfer.from,
-				to: *transfer.to,
-				tokenId: *transfer.token,
-			},
-		)?;
+		if Scarcity::<T>::live_pledge(&nft, now::<T>()).is_some() {
+			return Err(revert(ERR_PLEDGED));
+		}
+		Self::move_by_holder(&holder, nft.instance, &transfer, env)?;
 		if let Safety::Checked { data } = safety {
 			// A revert here unwinds the move above with the rest of the frame.
 			if let Acknowledgement::Unavailable = Self::acknowledge_receipt(&transfer, data, env)? {
@@ -614,12 +645,175 @@ where
 		Ok(Vec::new())
 	}
 
+	/// Move a token on its holder's authority and log the move.
+	///
+	/// Charges the pallet entry and the registration of a purse-key destination.
+	/// `WeightInfo::transfer_by_holder` does not cover the registration: the extrinsic adds the
+	/// same term to its own annotation, and the benchmark runtime wires no handler. A contract
+	/// destination gets the registration charge back.
+	fn move_by_holder(
+		holder: &T::AccountId,
+		instance: InstanceId,
+		transfer: &Transfer<'_>,
+		env: &mut impl Ext<T = T>,
+	) -> Result<(), Error> {
+		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::transfer_by_holder())?;
+		let to = account_of::<T>(transfer.to);
+		let hook = env.charge(Self::registration_weight())?;
+		env.adjust_gas(hook, Scarcity::<T>::purse_hook_weight(&to));
+		Scarcity::<T>::do_transfer_by_holder(holder, instance, to).map_err(revert_scarcity::<T>)?;
+		deposit_event(
+			env,
+			IScarcityCollection::Transfer {
+				from: *transfer.from,
+				to: *transfer.to,
+				tokenId: *transfer.token,
+			},
+		)
+	}
+
+	/// What registering a move's destination costs.
+	fn registration_weight() -> Weight {
+		<<T as indiv_pallet_scarcity::Config>::OnPurseOccupied as OnPurseOccupied<T::AccountId>>::on_purse_occupied_weight()
+	}
+
+	fn pledge_of(
+		collection: CollectionId,
+		call: &IScarcityCollection::pledgeOfCall,
+		env: &mut impl Ext<T = T>,
+	) -> Result<Vec<u8>, Error> {
+		// The instance lookup and the clock.
+		charge_reads(env, 3)?;
+		let (_, nft) = live_instance::<T>(collection, &call.tokenId)?;
+		let (pledgee, until) = match Scarcity::<T>::live_pledge(&nft, now::<T>()) {
+			Some(pledge) => (address_of::<T>(&pledge.pledgee), pledge.until),
+			None => (Address::ZERO, 0),
+		};
+		Ok(IScarcityCollection::pledgeOfCall::abi_encode_returns(
+			&IScarcityCollection::pledgeOfReturn { pledgee, until },
+		))
+	}
+
+	/// Pledge a token on its holder's authority, paid by the holder.
+	fn pledge(
+		collection: CollectionId,
+		call: &IScarcityCollection::pledgeCall,
+		env: &mut impl Ext<T = T>,
+	) -> Result<Vec<u8>, Error> {
+		if call.pledgee == Address::ZERO {
+			return Err(revert(ERR_ZERO_PLEDGEE));
+		}
+		// Collection-membership validation reads and the pledgee's reverse address mapping.
+		charge_reads(env, 3)?;
+		let (holder, nft) = live_instance::<T>(collection, &call.tokenId)?;
+		if caller_account::<T>(env)? != holder {
+			return Err(revert(ERR_NOT_HOLDER));
+		}
+		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::pledge())?;
+		let pledgee = account_of::<T>(&call.pledgee);
+		Scarcity::<T>::do_pledge_by_holder(&holder, nft.instance, pledgee, call.until)
+			.map_err(revert_scarcity::<T>)?;
+		deposit_event(env, IScarcityCollection::Locked { tokenId: call.tokenId })?;
+		Ok(Vec::new())
+	}
+
+	/// Move a pledged token on its pledgee's authority, to an empty purse key or a contract.
+	///
+	/// A contract pledgee seizes into its own custody with `seize(tokenId, address(this))`.
+	fn seize(
+		collection: CollectionId,
+		call: &IScarcityCollection::seizeCall,
+		env: &mut impl Ext<T = T>,
+	) -> Result<Vec<u8>, Error> {
+		// See `mint` on why the zero address is rejected.
+		if call.to == Address::ZERO {
+			return Err(revert(ERR_ZERO_DESTINATION));
+		}
+		// Collection-membership validation reads, the destination's reverse address mapping and
+		// the clock.
+		charge_reads(env, 4)?;
+		let (holder, nft) = live_instance::<T>(collection, &call.tokenId)?;
+		let holder_address = address_of::<T>(&holder);
+		let pledgee = Self::ensure_pledgee(&nft, holder_address, env)?;
+		// See `force_transfer` on why the address is compared as well as the account.
+		if call.to == holder_address && account_of::<T>(&call.to) != holder {
+			return Err(revert(ERR_SELF_TRANSFER));
+		}
+		// The pallet entry and the registration of a purse-key destination, which
+		// `WeightInfo::seize` does not cover. Charged past the refusals above; a refusal the
+		// pallet makes, such as an occupied destination, is charged in full.
+		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::seize())?;
+		let to = account_of::<T>(&call.to);
+		let hook = env.charge(Self::registration_weight())?;
+		env.adjust_gas(hook, Scarcity::<T>::purse_hook_weight(&to));
+		Scarcity::<T>::do_seize(&pledgee, nft.instance, to).map_err(revert_scarcity::<T>)?;
+		deposit_event(env, IScarcityCollection::Unlocked { tokenId: call.tokenId })?;
+		deposit_event(
+			env,
+			IScarcityCollection::Transfer {
+				from: holder_address,
+				to: call.to,
+				tokenId: call.tokenId,
+			},
+		)?;
+		Ok(Vec::new())
+	}
+
+	/// Drop a pledge on its pledgee's authority.
+	fn release(
+		collection: CollectionId,
+		call: &IScarcityCollection::releaseCall,
+		env: &mut impl Ext<T = T>,
+	) -> Result<Vec<u8>, Error> {
+		// Collection-membership validation reads and the clock.
+		charge_reads(env, 3)?;
+		let (holder, nft) = live_instance::<T>(collection, &call.tokenId)?;
+		let pledgee = Self::ensure_pledgee(&nft, address_of::<T>(&holder), env)?;
+		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::release())?;
+		Scarcity::<T>::do_release(&pledgee, nft.instance).map_err(revert_scarcity::<T>)?;
+		deposit_event(env, IScarcityCollection::Unlocked { tokenId: call.tokenId })?;
+		Ok(Vec::new())
+	}
+
+	/// The pledgee account of the pledge with effect on `nft`, if the caller holds it.
+	///
+	/// Refuses a caller that holds no such pledge with [`ERR_NOT_PLEDGEE`], ahead of the pallet's
+	/// charge. See [`Self::pledgee_account`] on who holds the pledge.
+	fn ensure_pledgee(
+		nft: &NftOf<T>,
+		holder_address: Address,
+		env: &mut impl Ext<T = T>,
+	) -> Result<T::AccountId, Error> {
+		let caller = caller_account::<T>(env)?;
+		Self::pledgee_account(nft, &caller, holder_address).ok_or_else(|| revert(ERR_NOT_PLEDGEE))
+	}
+
+	/// The account the pledge with effect on `nft` names, if `caller` holds that pledge.
+	///
+	/// The match is on the address, not the account, and a caller with `holder_address` never
+	/// matches. The crate documentation explains both rules.
+	fn pledgee_account(
+		nft: &NftOf<T>,
+		caller: &T::AccountId,
+		holder_address: Address,
+	) -> Option<T::AccountId> {
+		let caller_address = address_of::<T>(caller);
+		if caller_address == holder_address {
+			return None;
+		}
+		Scarcity::<T>::live_pledge(nft, now::<T>())
+			.filter(|pledge| {
+				pledge.pledgee == *caller || address_of::<T>(&pledge.pledgee) == caller_address
+			})
+			.map(|pledge| pledge.pledgee.clone())
+	}
+
 	/// Ask the destination of a `safeTransferFrom` to acknowledge the token it now holds.
 	///
 	/// Answers [`Acknowledgement::Unavailable`] for every destination carrying code: the
 	/// `IERC721Receiver::onERC721Received` call this owes them needs `Ext::call`, whose
 	/// reentrancy argument `pallet-revive` does not export. See the crate documentation for
-	/// what the call does once it can be made, and why it will not permit reentry.
+	/// what the call would do and why it would not permit reentry.
 	fn acknowledge_receipt(
 		transfer: &Transfer<'_>,
 		_data: &[u8],
@@ -629,7 +823,7 @@ where
 		if env.code_size(&H160(transfer.to.into_array())) == 0 {
 			return Ok(Acknowledgement::Acknowledged);
 		}
-		// TODO(paritytech/individuality#1298): once that lands, call
+		// TODO(<https://github.com/paritytech/individuality/issues/1298>): once that lands, call
 		// `IERC721Receiver::onERC721Received` here with `ReentrancyProtection::Strict` and
 		// answer `Acknowledged` only for its own selector, forwarding `data` unread.
 		Ok(Acknowledgement::Unavailable)
@@ -640,10 +834,10 @@ where
 		call: &IScarcityCollection::forceTransferCall,
 		env: &mut impl Ext<T = T>,
 	) -> Result<Vec<u8>, Error> {
-		// Collection-membership validation reads, the destination's reverse address mapping and
-		// the pallet call.
-		charge_reads(env, 3)?;
-		env.charge(<T as pallet_scarcity::Config>::WeightInfo::force_transfer())?;
+		// Collection-membership validation reads, the destination's reverse address mapping, the
+		// clock and the pallet call.
+		charge_reads(env, 4)?;
+		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::force_transfer())?;
 		// See `mint` on why the zero address is rejected.
 		if call.to == Address::ZERO {
 			return Err(revert(ERR_ZERO_DESTINATION));
@@ -651,12 +845,32 @@ where
 		let (from, nft) = live_instance::<T>(collection, &call.tokenId)?;
 		let who = caller_account::<T>(env)?;
 		let to = account_of::<T>(&call.to);
+		let from_address = address_of::<T>(&from);
+		// The pallet rejects a move to the current holder, but it compares accounts and this
+		// call carries an address. `ownerOf` reports an unregistered purse key as a truncated
+		// hash, and resolving that hash back yields the fallback account instead of the key, so
+		// the two accounts differ and the pallet's check passes. The instance would then leave a
+		// holder that asked for nothing under a log naming one address for both ends.
+		if call.to == from_address && to != from {
+			return Err(revert(ERR_SELF_TRANSFER));
+		}
+		// The move registers its destination, which the benchmark does not cover. See
+		// `move_by_holder`. Charged past the rejections above so a revert does not pay for a
+		// registration that never happens.
+		let hook = env.charge(Self::registration_weight())?;
+		env.adjust_gas(hook, Scarcity::<T>::purse_hook_weight(&to));
+		// The move clears a pledge with effect, which `locked()` reported, so it announces
+		// `Unlocked` as `seize` and `release` do.
+		let pledged = Scarcity::<T>::live_pledge(&nft, now::<T>()).is_some();
 		Scarcity::<T>::force_transfer(RawOrigin::Signed(who).into(), nft.instance, to)
-			.map_err(revert_scarcity::<T>)?;
+			.map_err(|e| revert_scarcity::<T>(e.error))?;
+		if pledged {
+			deposit_event(env, IScarcityCollection::Unlocked { tokenId: call.tokenId })?;
+		}
 		deposit_event(
 			env,
 			IScarcityCollection::Transfer {
-				from: address_of::<T>(&from),
+				from: from_address,
 				to: call.to,
 				tokenId: call.tokenId,
 			},
@@ -678,8 +892,8 @@ where
 		charge_reads(env, 2)?;
 		let (purse, nft) = live_instance::<T>(collection, &call.tokenId)?;
 		let who = caller_account::<T>(env)?;
-		let worst = <T as pallet_scarcity::Config>::WeightInfo::force_burn(
-			<T as pallet_scarcity::Config>::MaxInstanceMetadata::get(),
+		let worst = <T as indiv_pallet_scarcity::Config>::WeightInfo::force_burn(
+			<T as indiv_pallet_scarcity::Config>::MaxInstanceMetadata::get(),
 		);
 		let charged = env.charge(worst)?;
 		let post = Scarcity::<T>::force_burn(RawOrigin::Signed(who).into(), nft.instance)
@@ -699,12 +913,10 @@ where
 	/// Announce a metadata write that changes what a standard read returns.
 	///
 	/// Only the reserved keys behind `tokenURI` and `contractURI` have a standard event. Every
-	/// other key emits nothing, `name` and `symbol` included: no standard defines an event for
-	/// them, and announcing a change that no standard read reflects would have consumers refetch a
-	/// document that did not move.
+	/// other key emits nothing, `name` and `symbol` included, because no standard defines an event
+	/// for them.
 	///
-	/// A removal announces even when the key was absent. Telling them apart costs a read, and a
-	/// consumer refetching once too often is cheaper than one that never learns.
+	/// A removal announces even when the key was absent, because telling them apart costs a read.
 	fn announce_metadata_write(
 		key: &[u8],
 		scope: Scope,
@@ -742,8 +954,10 @@ where
 		env: &mut impl Ext<T = T>,
 	) -> Result<Vec<u8>, Error> {
 		env.charge(
-			<T as pallet_scarcity::Config>::WeightInfo::set_collection_metadata()
-				.saturating_add(<T as pallet_scarcity::Config>::MetadataPolicy::validate_weight(1)),
+			<T as indiv_pallet_scarcity::Config>::WeightInfo::set_collection_metadata()
+				.saturating_add(
+					<T as indiv_pallet_scarcity::Config>::MetadataPolicy::validate_weight(1),
+				),
 		)?;
 		let bounded = bounded_key::<T>(key)?;
 		let who = caller_account::<T>(env)?;
@@ -768,8 +982,9 @@ where
 		env: &mut impl Ext<T = T>,
 	) -> Result<Vec<u8>, Error> {
 		env.charge(
-			<T as pallet_scarcity::Config>::WeightInfo::set_item_metadata()
-				.saturating_add(<T as pallet_scarcity::Config>::MetadataPolicy::validate_weight(1)),
+			<T as indiv_pallet_scarcity::Config>::WeightInfo::set_item_metadata().saturating_add(
+				<T as indiv_pallet_scarcity::Config>::MetadataPolicy::validate_weight(1),
+			),
 		)?;
 		let bounded = bounded_key::<T>(key)?;
 		let who = caller_account::<T>(env)?;
@@ -799,8 +1014,10 @@ where
 		// for its own collection.
 		charge_reads(env, 2)?;
 		env.charge(
-			<T as pallet_scarcity::Config>::WeightInfo::set_instance_metadata()
-				.saturating_add(<T as pallet_scarcity::Config>::MetadataPolicy::validate_weight(1)),
+			<T as indiv_pallet_scarcity::Config>::WeightInfo::set_instance_metadata()
+				.saturating_add(
+					<T as indiv_pallet_scarcity::Config>::MetadataPolicy::validate_weight(1),
+				),
 		)?;
 		let (_, nft) = live_instance::<T>(collection, token)?;
 		let bounded = bounded_key::<T>(key)?;
@@ -824,7 +1041,7 @@ where
 		env: &mut impl Ext<T = T>,
 	) -> Result<Vec<u8>, Error> {
 		// The pallet call, plus the reverse address mapping a nomination resolves.
-		env.charge(<T as pallet_scarcity::Config>::WeightInfo::nominate_collection_owner())?;
+		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::nominate_collection_owner())?;
 		if successor.is_some() {
 			charge_reads(env, 1)?;
 		}
@@ -853,7 +1070,7 @@ where
 		collection: CollectionId,
 		env: &mut impl Ext<T = T>,
 	) -> Result<Vec<u8>, Error> {
-		env.charge(<T as pallet_scarcity::Config>::WeightInfo::claim_collection_ownership())?;
+		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::claim_collection_ownership())?;
 		// The outgoing owner, read before the call replaces it, for the event's `previousOwner`.
 		charge_reads(env, 1)?;
 		let previous = Collections::<T>::get(collection)
@@ -880,7 +1097,7 @@ where
 		call: &IScarcityCollection::deleteItemCall,
 		env: &mut impl Ext<T = T>,
 	) -> Result<Vec<u8>, Error> {
-		env.charge(<T as pallet_scarcity::Config>::WeightInfo::delete_item())?;
+		env.charge(<T as indiv_pallet_scarcity::Config>::WeightInfo::delete_item())?;
 		let who = caller_account::<T>(env)?;
 		Scarcity::<T>::delete_item(RawOrigin::Signed(who).into(), collection, call.item)
 			.map_err(revert_scarcity::<T>)?;
@@ -895,8 +1112,8 @@ where
 		// The runtime's cross-pallet cleanup hook runs inside the pallet call, so its weight
 		// is charged with it, mirroring the pallet's own weight annotation.
 		env.charge(
-			<T as pallet_scarcity::Config>::WeightInfo::delete_collection().saturating_add(
-				<T as pallet_scarcity::Config>::OnCollectionDeleted::on_delete_weight(),
+			<T as indiv_pallet_scarcity::Config>::WeightInfo::delete_collection().saturating_add(
+				<T as indiv_pallet_scarcity::Config>::OnCollectionDeleted::on_delete_weight(),
 			),
 		)?;
 		let who = caller_account::<T>(env)?;
@@ -1006,6 +1223,8 @@ where
 				mintedAt: nft.minted_at,
 				lastMoved: nft.last_moved,
 				stateNonce: nft.state_nonce,
+				feelessMovesLeft: <T as indiv_pallet_scarcity::Config>::MaximumMoves::get()
+					.saturating_sub(nft.moves),
 			},
 		))
 	}

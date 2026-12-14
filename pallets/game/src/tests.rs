@@ -15,21 +15,26 @@
 // limitations under the License.
 
 use crate::{
-	mock::{deposit::MockConsideration, Game, *},
+	migration::MigrateV1ToV2,
+	mock::{Game, *},
 	*,
 };
 use codec::Encode;
 use frame_support::{
 	assert_noop, assert_ok,
 	dispatch::Pays,
-	traits::{Get, Hooks, OffchainWorker},
+	parameter_types,
+	traits::{Get, GetStorageVersion, Hooks, OffchainWorker, OnRuntimeUpgrade, StorageVersion},
+	weights::Weight,
 	BoundedVec,
 };
 use indiv_pallet_people::PEOPLE_MEMBER_IDENTIFIER;
-use indiv_support::traits::{AppendOnlyMembers, RingExponent, RingMode};
+use indiv_support::traits::{
+	AddOnlyPeopleTrait, AppendOnlyMembers, RingExponent, RingMode, RingPosition,
+};
 use sp_core::{crypto::VrfSecret, ed25519, sr25519, Pair};
-use sp_runtime::{testing::TestSignature, transaction_validity::InvalidTransaction, AccountId32};
-use sp_statement_store::Statement;
+use sp_runtime::{transaction_validity::InvalidTransaction, AccountId32};
+use sp_statement_store::{get_allowance, increase_allowance_by, Statement, StatementAllowance};
 use std::{slice, time::Duration};
 use verifiable::{mock::Mock, GenerateVerifiable};
 
@@ -38,6 +43,15 @@ const BOB: AccountId32 = AccountId32::new(*b"20______________________________");
 const CHARLIE: AccountId32 = AccountId32::new(*b"30______________________________");
 const DAVE: AccountId32 = AccountId32::new(*b"40______________________________");
 const EVE: AccountId32 = AccountId32::new(*b"50______________________________");
+
+/// The earliest `game_play_time` `schedule_games` accepts for the game following `previous`.
+fn minimal_next_game_play_time(previous: &GameSchedule<u32, u128>) -> u32 {
+	let durations = <Test as Config>::DefaultPhaseDurations::get();
+	GameTimes::<Test>::player_process_end(previous) +
+		durations.registration +
+		durations.shuffle +
+		durations.post_shuffle_margin
+}
 
 // Test one game with votes, groups and reports including
 // - a player that doesn't send a report
@@ -62,14 +76,14 @@ fn basic_game() {
 
 		run_game_scenario(schedule, &players, |player| {
 			let number_of_group: u32 = 2;
-			let max_per_group: u32 = 3;
+			let full_group_size: u32 = 3;
 			let rounds: usize = 2;
 
 			let mut full_report = Vec::new();
 			for round in 0..rounds {
 				let player_shuffled_position = PlayerToIndex::<Test>::get(player).unwrap()[round];
 				let player_group_index = player_shuffled_position % number_of_group;
-				let other_players = (0..max_per_group)
+				let other_players = (0..full_group_size)
 					.map(|x| player_group_index + x * number_of_group)
 					.filter(|&x| x < players.len() as u32)
 					.filter(|&x| x != player_shuffled_position);
@@ -162,8 +176,6 @@ fn outdated_game_schedule_multi_game() {
 		let players = [AccountOrPerson::Account(ALICE), AccountOrPerson::Account(BOB)];
 
 		// 1. Two games are scheduled with minimum valid spacing (no overlap at scheduling time).
-		let durations = <Test as Config>::DefaultPhaseDurations::get();
-
 		let game_1 = GameSchedule::<u32, u128> {
 			game_play_time: 100,
 			rounds: 1,
@@ -171,14 +183,8 @@ fn outdated_game_schedule_multi_game() {
 			..Default::default()
 		};
 
-		let game_1_player_process_end = GameTimes::<Test>::player_process_end(&game_1);
-		let minimal_next_game_play_time = game_1_player_process_end +
-			durations.registration +
-			durations.shuffle +
-			durations.post_shuffle_margin;
-
 		let game_2 = GameSchedule::<u32, u128> {
-			game_play_time: minimal_next_game_play_time,
+			game_play_time: minimal_next_game_play_time(&game_1),
 			rounds: 1,
 			max_group_size: 2,
 			..Default::default()
@@ -204,11 +210,7 @@ fn outdated_game_schedule_multi_game() {
 		for p in &players {
 			match p {
 				AccountOrPerson::Account(acc) => {
-					assert_ok!(Game::sign_up_with_account(
-						RuntimeOrigin::signed(acc.clone()),
-						DEFAULT_IDENTIFIER_KEY,
-						None,
-					));
+					assert_ok!(sign_up_with_lite_invite(acc.clone()));
 				},
 				AccountOrPerson::Person(alias) => {
 					let account = AccountId32::new(*alias);
@@ -216,7 +218,7 @@ fn outdated_game_schedule_multi_game() {
 						runtime_origin_for_alias(alias),
 						DEFAULT_IDENTIFIER_KEY,
 						account.clone(),
-						AccountAuthority(account),
+						StatementSignature(account),
 						None,
 					));
 				},
@@ -262,10 +264,18 @@ fn outdated_game_schedule_multi_game() {
 		MOCK_UNIX_TIME
 			.with(|v| *v.borrow_mut() = Duration::from_secs(game_2_registration_start as u64 + 1));
 
-		// 4. Attempting to start the second game fails with OutdatedGameSetup.
-		advance_process(); // on_poll tries to start the game but it is already too late -> skipped.
+		// 4. Starting the second game fails with OutdatedGameSetup. The schedule is dropped and the
+		//    drop is reported.
+		advance_process();
 		assert_eq!(GameSchedules::<Test>::get().len(), 0);
 		assert!(crate::Game::<Test>::get().is_none());
+		System::assert_has_event(
+			Event::<Test>::GameScheduleDropped {
+				game_play_time: game_2.game_play_time,
+				error: Error::<Test>::OutdatedGameSetup.into(),
+			}
+			.into(),
+		);
 	});
 }
 
@@ -462,6 +472,342 @@ fn offboard_live_player() {
 	});
 }
 
+const OTHER_GRANT: StatementAllowance = StatementAllowance { max_count: 7, max_size: 70 };
+
+fn limits_granting(granted: StatementAllowance) -> Option<PlayerStatementLimitsRecord> {
+	Some(PlayerStatementLimitsRecord { granted: granted.into(), next: None })
+}
+
+/// A report that confirms every co-player, so `reporter` attends and stays live.
+fn attending_report(reporter: &AccountOrPerson<AccountId32>) -> FullReport<Test> {
+	build_report_with_opinion(reporter, |_| Report::Person)
+}
+
+fn live_player_schedule(game_play_time: u32) -> GameSchedule<u32, u128> {
+	GameSchedule::<u32, u128> { game_play_time, rounds: 2, max_group_size: 2, ..Default::default() }
+}
+
+fn solo_player_schedule(game_play_time: u32) -> GameSchedule<u32, u128> {
+	GameSchedule::<u32, u128> { game_play_time, rounds: 1, max_group_size: 2, ..Default::default() }
+}
+
+/// Plays one game that `accounts` attend. Each account holds `OTHER_GRANT` from another pallet.
+fn sign_up_live_players_with_other_grant(accounts: &[AccountId32]) {
+	for account in accounts {
+		increase_allowance_by(account, OTHER_GRANT);
+	}
+	let players = accounts.iter().cloned().map(AccountOrPerson::Account).collect::<Vec<_>>();
+	run_game_scenario(live_player_schedule(25), &players, |p| Some(attending_report(p)));
+}
+
+/// Plays one game with ALICE, applies `change` to `PlayerStatementLimit` and offboards ALICE.
+///
+/// Asserts that ALICE keeps only `OTHER_GRANT`.
+fn assert_offboard_revokes_the_granted_allowance(change: fn(u32) -> u32) {
+	new_test_ext().execute_with(|| {
+		let granted = PlayerStatementLimit::get();
+		sign_up_live_players_with_other_grant(&[ALICE]);
+		assert_eq!(get_allowance(ALICE), OTHER_GRANT.saturating_add(granted.clone()));
+
+		PlayerStatementLimit::set(&StatementAllowance {
+			max_count: change(granted.max_count),
+			max_size: change(granted.max_size),
+		});
+		assert_ok!(Game::offboard(RuntimeOrigin::signed(ALICE)));
+
+		assert_eq!(get_allowance(ALICE), OTHER_GRANT);
+	});
+}
+
+#[test]
+fn offboard_revokes_the_granted_player_allowance_after_a_limit_increase() {
+	assert_offboard_revokes_the_granted_allowance(|limit| limit * 2);
+}
+
+#[test]
+fn offboard_revokes_the_granted_player_allowance_after_a_limit_decrease() {
+	assert_offboard_revokes_the_granted_allowance(|limit| limit / 2);
+}
+
+#[test]
+fn player_processing_moves_live_players_to_a_changed_limit() {
+	new_test_ext().execute_with(|| {
+		let granted = PlayerStatementLimit::get();
+		sign_up_live_players_with_other_grant(&[ALICE]);
+		let raised = StatementAllowance { max_count: 2000, max_size: 2000 };
+		PlayerStatementLimit::set(&raised);
+
+		run_game_scenario_with_phase(
+			live_player_schedule(60),
+			|| {
+				for account in [ALICE, BOB] {
+					assert_ok!(sign_up_account(account));
+				}
+				// A new player gets the granted limit until player processing.
+				assert_eq!(get_allowance(BOB), granted);
+			},
+			|| {
+				for account in [ALICE, BOB] {
+					let report = attending_report(&AccountOrPerson::Account(account.clone()));
+					assert_ok!(Game::report(RuntimeOrigin::signed(account), report));
+				}
+			},
+		);
+
+		assert_eq!(get_allowance(ALICE), OTHER_GRANT.saturating_add(raised.clone()));
+		assert_eq!(get_allowance(BOB), raised.clone());
+		assert_eq!(PlayerStatementLimits::<Test>::get(), limits_granting(raised));
+
+		assert_ok!(Game::offboard(RuntimeOrigin::signed(ALICE)));
+		assert_eq!(get_allowance(ALICE), OTHER_GRANT);
+	});
+}
+
+#[test]
+fn player_processing_moves_live_alias_players_to_a_changed_limit() {
+	new_test_ext().execute_with(|| {
+		let alias = id_to_alias(101);
+		let players = [AccountOrPerson::Person(alias), AccountOrPerson::Person(id_to_alias(102))];
+		run_game_scenario(live_player_schedule(25), &players, |p| Some(attending_report(p)));
+		let raised = StatementAllowance { max_count: 2000, max_size: 2000 };
+		PlayerStatementLimit::set(&raised);
+		run_game_scenario(live_player_schedule(60), &players, |p| Some(attending_report(p)));
+		assert_eq!(get_allowance(AccountId32::new(alias)), raised);
+	});
+}
+
+#[test]
+fn player_processing_restores_the_limit_after_a_depleted_limit() {
+	new_test_ext().execute_with(|| {
+		let granted = PlayerStatementLimit::get();
+		let players = [AccountOrPerson::Account(ALICE), AccountOrPerson::Account(BOB)];
+		run_game_scenario(live_player_schedule(25), &players, |p| Some(attending_report(p)));
+
+		// A revocation of this size would remove more than `granted` holds.
+		PlayerStatementLimit::set(&StatementAllowance {
+			max_count: 0,
+			max_size: granted.max_size * 2,
+		});
+		run_game_scenario(live_player_schedule(60), &players, |p| Some(attending_report(p)));
+		assert_eq!(get_allowance(ALICE), StatementAllowance::default());
+		assert_eq!(PlayerStatementLimits::<Test>::get(), limits_granting(Default::default()));
+
+		PlayerStatementLimit::set(&granted);
+		run_game_scenario(live_player_schedule(95), &players, |p| Some(attending_report(p)));
+		assert_eq!(get_allowance(ALICE), granted);
+	});
+}
+
+#[test]
+fn player_processing_applies_the_limit_at_its_start() {
+	new_test_ext().execute_with(|| {
+		sign_up_live_players_with_other_grant(&[ALICE, BOB]);
+		let first = StatementAllowance { max_count: 2000, max_size: 2000 };
+		PlayerStatementLimit::set(&first);
+
+		let schedule = live_player_schedule(60);
+		assert_ok!(Game::schedule_games(RuntimeOrigin::root(), vec![schedule.clone()]));
+		advance_process();
+		for account in [ALICE, BOB] {
+			assert_ok!(Game::sign_up_with_account(
+				RuntimeOrigin::signed(account),
+				DEFAULT_IDENTIFIER_KEY,
+				None
+			));
+		}
+		advance_to_reporting_phase(&schedule);
+		for account in [ALICE, BOB] {
+			let report = attending_report(&AccountOrPerson::Account(account.clone()));
+			assert_ok!(Game::report(RuntimeOrigin::signed(account), report));
+		}
+		let report_ends = GameTimes::<Test>::reporting_end(&schedule);
+		MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs((report_ends + 1) as u64));
+		advance_process(); // reporting -> player process step1
+
+		// Process one player, then change the limit.
+		let one_player = <Test as Config>::WeightInfo::player_process_step1()
+			.saturating_add(<Test as Config>::WeightInfo::player_process_step1_inner_loop(2));
+		Game::player_process_step1(&mut WeightMeter::with_limit(one_player));
+		assert!(matches!(
+			crate::Game::<Test>::get().unwrap().state,
+			GameState::PlayerProcess {
+				step: PlayerProcessStep::Step1ProcessPlayers { last_iteration: Some(_), .. }
+			}
+		));
+		PlayerStatementLimit::set(&StatementAllowance { max_count: 3000, max_size: 3000 });
+		advance_process(); // step1 -> step2
+		advance_process(); // step2 -> step3
+		advance_process(); // step3 -> done
+
+		for account in [ALICE, BOB] {
+			assert_eq!(get_allowance(account), OTHER_GRANT.saturating_add(first.clone()));
+		}
+		assert_eq!(PlayerStatementLimits::<Test>::get(), limits_granting(first));
+	});
+}
+
+#[test]
+fn archive_revokes_the_granted_player_allowance_after_a_limit_change() {
+	new_test_ext().execute_with(|| {
+		increase_allowance_by(ALICE, OTHER_GRANT);
+		let lowered = StatementAllowance { max_count: 1, max_size: 1 };
+		run_game_scenario_with_phase(
+			solo_player_schedule(10),
+			|| {
+				assert_ok!(sign_up_with_lite_invite(ALICE));
+			},
+			// ALICE does not report, so the game archives ALICE.
+			|| PlayerStatementLimit::set(&lowered),
+		);
+
+		assert!(ArchivedPlayers::<Test>::contains_key(AccountOrPerson::Account(ALICE)));
+		assert_eq!(get_allowance(ALICE), OTHER_GRANT);
+		assert_eq!(PlayerStatementLimits::<Test>::get(), limits_granting(lowered));
+	});
+}
+
+#[test]
+fn statement_account_switch_moves_the_granted_player_allowance() {
+	new_test_ext().execute_with(|| {
+		let granted = PlayerStatementLimit::get();
+		let alias = id_to_alias(101);
+		let previous_account = AccountId32::new(alias);
+		let next_account = id_to_account(202);
+		increase_allowance_by(&previous_account, OTHER_GRANT);
+		run_game_scenario(
+			solo_player_schedule(10),
+			slice::from_ref(&AccountOrPerson::Person(alias)),
+			|_| Some(vec![BoundedVec::default()].try_into().unwrap()),
+		);
+
+		PlayerStatementLimit::set(&StatementAllowance { max_count: 2000, max_size: 2000 });
+		run_game_scenario_with_phase(
+			solo_player_schedule(25),
+			|| {
+				assert_ok!(Game::sign_up_with_alias(
+					runtime_origin_for_alias(&alias),
+					DEFAULT_IDENTIFIER_KEY,
+					next_account.clone(),
+					StatementSignature(next_account.clone()),
+					None
+				));
+				assert_eq!(get_allowance(&previous_account), OTHER_GRANT);
+				assert_eq!(get_allowance(&next_account), granted);
+			},
+			|| {},
+		);
+	});
+}
+
+#[test]
+fn player_statement_limits_are_stored_on_first_grant() {
+	new_test_ext().execute_with(|| {
+		let granted = PlayerStatementLimit::get();
+		assert!(!PlayerStatementLimits::<Test>::exists());
+
+		assert_ok!(Game::new_game(&live_player_schedule(10)));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
+		PlayerStatementLimit::set(&StatementAllowance { max_count: 1, max_size: 1 });
+
+		assert_eq!(PlayerStatementLimits::<Test>::get(), limits_granting(granted.clone()));
+		assert_ok!(sign_up_with_lite_invite(BOB));
+		assert_eq!(get_allowance(BOB), granted);
+	});
+}
+
+parameter_types! {
+	pub PlayerStatementLimitBeforeV2: StatementAllowance =
+		StatementAllowance { max_count: 5, max_size: 50 };
+}
+
+#[test]
+fn migration_v2_stores_the_allowance_that_players_hold() {
+	new_test_ext().execute_with(|| {
+		StorageVersion::new(1).put::<Game>();
+
+		MigrateV1ToV2::<Test, PlayerStatementLimitBeforeV2>::on_runtime_upgrade();
+
+		assert_eq!(
+			PlayerStatementLimits::<Test>::get(),
+			limits_granting(PlayerStatementLimitBeforeV2::get())
+		);
+		assert_eq!(Game::on_chain_storage_version(), StorageVersion::new(2));
+	});
+}
+
+#[test]
+fn migration_v2_runs_only_from_version_one() {
+	new_test_ext().execute_with(|| {
+		StorageVersion::new(0).put::<Game>();
+
+		MigrateV1ToV2::<Test, PlayerStatementLimitBeforeV2>::on_runtime_upgrade();
+
+		assert!(!PlayerStatementLimits::<Test>::exists());
+	});
+}
+
+// `sign_up_with_account` gives no credibility, so it refuses an account that has none.
+#[test]
+fn sign_up_with_account_refuses_a_new_account() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(Game::new_game(&solo_player_schedule(10)));
+
+		assert_noop!(
+			Game::sign_up_with_account(RuntimeOrigin::signed(ALICE), DEFAULT_IDENTIFIER_KEY, None),
+			Error::<Test>::NotActivePlayer
+		);
+		assert!(!Players::<Test>::contains_key(AccountOrPerson::Account(ALICE)));
+	});
+}
+
+// An archived account lost its credibility, so `sign_up_with_account` refuses it. A lite invite
+// signs it up again.
+#[test]
+fn sign_up_with_account_refuses_an_archived_account() {
+	new_test_ext().execute_with(|| {
+		let alice = AccountOrPerson::Account(ALICE);
+		// ALICE does not report, so the game archives her.
+		run_game_scenario(solo_player_schedule(10), slice::from_ref(&alice), |_| None);
+		assert!(ArchivedPlayers::<Test>::contains_key(&alice));
+
+		assert_ok!(Game::new_game(&solo_player_schedule(40)));
+		assert_noop!(
+			Game::sign_up_with_account(RuntimeOrigin::signed(ALICE), DEFAULT_IDENTIFIER_KEY, None),
+			Error::<Test>::NotActivePlayer
+		);
+		assert!(ArchivedPlayers::<Test>::contains_key(&alice));
+		assert!(!Players::<Test>::contains_key(&alice));
+
+		assert_ok!(sign_up_with_lite_invite(ALICE));
+		assert!(Players::<Test>::get(&alice).is_some_and(|player| player.is_registered()));
+	});
+}
+
+// An active player signs up without a fee and keeps its first game and its credibility.
+#[test]
+fn sign_up_with_account_accepts_an_active_player() {
+	new_test_ext().execute_with(|| {
+		let alice = AccountOrPerson::Account(ALICE);
+		// ALICE attends a game, so she stays an active player.
+		run_game_scenario(solo_player_schedule(10), slice::from_ref(&alice), |_| {
+			Some(vec![BoundedVec::default()].try_into().unwrap())
+		});
+		let first_game =
+			Players::<Test>::get(&alice).expect("ALICE is an active player").first_game;
+
+		assert_ok!(Game::new_game(&solo_player_schedule(40)));
+		let post_info =
+			Game::sign_up_with_account(RuntimeOrigin::signed(ALICE), DEFAULT_IDENTIFIER_KEY, None)
+				.expect("an active player signs up");
+
+		assert_eq!(post_info.pays_fee, Pays::No);
+		let player = Players::<Test>::get(&alice).expect("ALICE is an active player");
+		assert!(player.is_registered());
+		assert_eq!(player.first_game, first_game);
+		assert!(matches!(player.credibility, PlayerCredibility::Invited));
+	});
+}
+
 #[test]
 fn archived_player_can_sign_up_again() {
 	new_test_ext().execute_with(|| {
@@ -475,7 +821,7 @@ fn archived_player_can_sign_up_again() {
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 10,
 			rounds: 2,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 
@@ -496,7 +842,7 @@ fn archived_player_can_sign_up_again() {
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 25,
 			rounds: 2,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 
@@ -513,6 +859,42 @@ fn archived_player_can_sign_up_again() {
 	});
 }
 
+// An account that signs up and misses a game stays a player while it has score left. An absence
+// costs the length of the absence streak.
+#[test]
+fn lite_invited_player_archival_flow() {
+	new_test_ext().execute_with(|| {
+		let alice = AccountOrPerson::Account(ALICE);
+		let score = || indiv_pallet_score::Participants::<Test>::get(&alice).unwrap().score;
+		let is_active = || {
+			Players::<Test>::contains_key(&alice) && !ArchivedPlayers::<Test>::contains_key(&alice)
+		};
+
+		// ALICE attends two games in a row.
+		run_game_scenario(solo_player_schedule(10), slice::from_ref(&alice), |_| {
+			Some(vec![BoundedVec::default()].try_into().unwrap())
+		});
+		assert_eq!(score(), 1);
+		assert!(is_active());
+		run_game_scenario(solo_player_schedule(20), slice::from_ref(&alice), |_| {
+			Some(vec![BoundedVec::default()].try_into().unwrap())
+		});
+		assert_eq!(score(), 3);
+		assert!(is_active());
+
+		// ALICE signs up and does not report. She has score left, so she stays a player.
+		run_game_scenario(solo_player_schedule(60), slice::from_ref(&alice), |_| None);
+		assert_eq!(score(), 2);
+		assert!(is_active());
+
+		// The second absence in a row costs her remaining score, so the game archives her.
+		run_game_scenario(solo_player_schedule(90), slice::from_ref(&alice), |_| None);
+		assert_eq!(score(), 0);
+		assert!(!Players::<Test>::contains_key(&alice));
+		assert!(ArchivedPlayers::<Test>::contains_key(&alice));
+	});
+}
+
 #[test]
 fn cannot_offboard_during_game() {
 	new_test_ext().execute_with(|| {
@@ -523,18 +905,14 @@ fn cannot_offboard_during_game() {
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 10,
 			rounds: 2,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 
 		assert_ok!(Game::new_game(&schedule));
 
 		// Sign up
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
 
 		// ------------------------------------------------------
 		// 2) try offboarding
@@ -554,17 +932,13 @@ fn cannot_register_twice() {
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 25,
 			rounds: 2,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 		assert_ok!(Game::new_game(&schedule));
 
 		// 2) First sign_up should succeed
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
 
 		// The SignedUp event is emitted.
 		System::assert_has_event(
@@ -580,33 +954,48 @@ fn cannot_register_twice() {
 }
 
 #[test]
+fn reports_open_when_the_game_starts() {
+	new_test_ext().execute_with(|| {
+		let schedule = GameSchedule::<u32, u128> {
+			game_play_time: 20,
+			rounds: 1,
+			max_group_size: 2,
+			..Default::default()
+		};
+		assert_ok!(Game::new_game(&schedule));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
+		advance_to_reporting_phase(&schedule);
+		let full_report: FullReport<Test> = vec![BoundedVec::default()].try_into().unwrap();
+
+		// The shuffle ends before the game starts.
+		let game_date = u64::from(crate::Game::<Test>::get().unwrap().game_date);
+		MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs(game_date - 1));
+		assert_noop!(
+			Game::report(RuntimeOrigin::signed(ALICE), full_report.clone()),
+			Error::<Test>::NoReporting
+		);
+
+		MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs(game_date));
+		assert_ok!(Game::report(RuntimeOrigin::signed(ALICE), full_report));
+	});
+}
+
+#[test]
 fn cannot_report_twice() {
 	new_test_ext().execute_with(|| {
 		// Create a new game.
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 20,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 		assert_ok!(Game::new_game(&schedule));
 
 		// Sign up player.
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
 
-		// Fast-forward time beyond registration_ends, so we can transition.
-		let registration_ends = GameTimes::<Test>::registration_end(&schedule);
-		MOCK_UNIX_TIME
-			.with(|v| *v.borrow_mut() = Duration::from_secs(registration_ends as u64 + 1));
-
-		advance_process(); // Transition to shuffle.
-		advance_process(); // Shuffle to report.
-
-		// Now the game is in `Reporting` phase.
+		advance_to_reporting_phase(&schedule);
 
 		// Player sees exactly 0 other player.
 		let partial_report: BoundedVec<Report, _> = BoundedVec::default();
@@ -670,7 +1059,7 @@ mod games_scheduling {
 					vec![GameSchedule::<u32, u128> {
 						game_play_time: 100,
 						rounds: 2,
-						max_group_size: 0, // max_group_size must be > 0
+						max_group_size: 0, // max_group_size must be > MinGroupSize
 						..Default::default()
 					}]
 				),
@@ -696,6 +1085,31 @@ mod games_scheduling {
 	}
 
 	#[test]
+	fn schedule_games_requires_min_group_size() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			MinGroupSize::set(&2);
+
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 100,
+				rounds: 2,
+				max_group_size: 2,
+				..Default::default()
+			};
+			assert_noop!(Game::new_game(&schedule), Error::<Test>::InvalidGameSetup);
+			assert_noop!(
+				Game::schedule_games(RuntimeOrigin::root(), vec![schedule.clone()]),
+				Error::<Test>::InvalidGameSetup
+			);
+
+			assert_ok!(Game::schedule_games(
+				RuntimeOrigin::root(),
+				vec![GameSchedule { max_group_size: 3, ..schedule }]
+			));
+		});
+	}
+
+	#[test]
 	fn schedule_games_checks_if_max_games_scheduled_limit_is_respected() {
 		new_test_ext().execute_with(|| {
 			// let offset: u32 = <Test as Config>::GamePhasesOffset::get();
@@ -708,9 +1122,10 @@ mod games_scheduling {
 
 			// Attempt to schedule more than the limit fails
 			let max_games: usize = <Test as Config>::MaxGameSchedules::get();
+			// Play times start at 100: a schedule at 0 leaves no room before its registration.
 			let too_many_games = (0..max_games + 1)
 				.map(|i| GameSchedule::<u32, u128> {
-					game_play_time: i as u32 * 100,
+					game_play_time: (i as u32 + 1) * 100,
 					rounds: 2,
 					max_group_size: 2,
 					..Default::default()
@@ -725,7 +1140,7 @@ mod games_scheduling {
 			// Attempt to schedule less than the limit succeeds
 			let games_within_limit = (0..max_games - 1)
 				.map(|i| GameSchedule::<u32, u128> {
-					game_play_time: i as u32 * 100,
+					game_play_time: (i as u32 + 1) * 100,
 					rounds: 2,
 					max_group_size: 2,
 					..Default::default()
@@ -870,12 +1285,8 @@ mod games_scheduling {
 				..Default::default()
 			};
 
-			let durations = <Test as Config>::DefaultPhaseDurations::get();
 			let game1_player_process_end = GameTimes::<Test>::player_process_end(&game1);
-			let minimal_next_game_play_time = game1_player_process_end +
-				durations.registration +
-				durations.shuffle +
-				durations.post_shuffle_margin;
+			let minimal_next_game_play_time = minimal_next_game_play_time(&game1);
 			let game2 = GameSchedule::<u32, u128> {
 				// game2 reporting would start at game1 estimated end, leaving no time for
 				// registration and shuffle
@@ -1093,8 +1504,8 @@ mod games_scheduling {
 	/// Initial state: no ongoing game, no scheduled games.
 	/// The flow goes as follows:
 	/// 1. A few games are scheduled: ManagerOrigin calls schedule_games.
-	/// 2. Enough time passes for the first scheduled game to become the ongoing game (through
-	///    on_poll trigger).
+	/// 2. Enough time passes for the first scheduled game to become the ongoing game (through the
+	///    `start_game` step).
 	/// 3. The first game passes through all of its phases and is no longer the ongoing game
 	///    (removed from the storage item).
 	/// 4. The second game from the schedule is scheduled as next game.
@@ -1178,8 +1589,8 @@ mod games_scheduling {
 			}
 
 			// Some weight: big enough to process some shuffle and player process, and small enough
-			// to not be able to process 1000 players in one block. We double because the hooks halve
-			// the available weight
+			// to not be able to process 1000 players in one block. The step budget is half of the
+			// block weight, hence the doubling.
 			let weights = Weight::from_parts(2 * (15 + 10 * 10), 2 * (15 + 10 * 10));
 
 			// Two games are scheduled
@@ -1206,11 +1617,7 @@ mod games_scheduling {
 			for p in &players {
 				match p {
 					AccountOrPerson::Account(account_id) => {
-						assert_ok!(Game::sign_up_with_account(
-							RuntimeOrigin::signed(account_id.clone()),
-							DEFAULT_IDENTIFIER_KEY,
-							None,
-						));
+						assert_ok!(sign_up_with_lite_invite(account_id.clone()));
 					},
 					AccountOrPerson::Person(alias) => {
 						let stmt_account = AccountId32::new(*alias);
@@ -1218,7 +1625,7 @@ mod games_scheduling {
 							runtime_origin_for_alias(alias),
 							DEFAULT_IDENTIFIER_KEY,
 							stmt_account.clone(),
-							AccountAuthority(stmt_account),
+							StatementSignature(stmt_account),
 							None,
 						));
 					},
@@ -1231,13 +1638,13 @@ mod games_scheduling {
 					<GameSchedule<u32, u128> as GameTimes<Test>>::registration_end(game) as u64 + 1,
 				)
 			});
-			advance_process_with_weights(weights, Weight::zero()); // register to shuffle
+			advance_process_with_weights(weights); // register to shuffle
 			assert_eq!(
 				crate::Game::<Test>::get().unwrap().state,
 				GameState::Shuffle { step: ShuffleStep::Step1Insert { last_iteration: None } }
 			);
 
-			advance_process_with_weights(weights, weights); // some incomplete shuffle
+			advance_process_with_weights(weights); // some incomplete shuffle
 			assert!(
 				matches!(
 					crate::Game::<Test>::get().unwrap().state,
@@ -1252,7 +1659,7 @@ mod games_scheduling {
 
 			// Finish the shuffle
 			while matches!(crate::Game::<Test>::get().unwrap().state, GameState::Shuffle { .. }) {
-				advance_process_with_weights(weights, weights); // continue the shuffle
+				advance_process_with_weights(weights); // continue the shuffle
 				stop_at_step2 |= matches!(
 					crate::Game::<Test>::get().unwrap().state,
 					GameState::Shuffle { step: ShuffleStep::Step2Retrieve { .. }}
@@ -1294,7 +1701,7 @@ mod games_scheduling {
 					<GameSchedule<u32, u128> as GameTimes<Test>>::reporting_end(game) as u64 + 1,
 				)
 			});
-			advance_process_with_weights(weights, Weight::zero()); // report to player process
+			advance_process_with_weights(weights); // report to player process
 			assert!(matches!(
 				crate::Game::<Test>::get().unwrap().state,
 				GameState::PlayerProcess {
@@ -1302,7 +1709,7 @@ mod games_scheduling {
 				}
 			));
 
-			advance_process_with_weights(weights, weights); // some incomplete player process
+			advance_process_with_weights(weights); // some incomplete player process
 			assert!(
 				matches!(
 					crate::Game::<Test>::get().unwrap().state,
@@ -1318,14 +1725,13 @@ mod games_scheduling {
 
 			// finish the player process, then the clearing-indices and ending phases
 			while crate::Game::<Test>::get().is_some() {
-				// We use zero for idle weight in order not to trigger the next game in on_idle.
-				advance_process_with_weights(weights, Weight::zero());
+				advance_process_with_weights(weights);
 			}
 
 			// Now the game is finished
 			assert!(crate::Game::<Test>::get().is_none());
 
-			advance_process_with_weights(weights, weights); // finished game to next game
+			advance_process_with_weights(weights); // finished game to next game
 
 			// New game has started
 			assert_eq!(
@@ -1501,759 +1907,7 @@ fn note_attendance_counts_both_account_and_person_attendees() {
 }
 
 #[test]
-fn manager_can_set_play_deposit() {
-	new_test_ext().execute_with(|| {
-		System::set_block_number(1);
-		assert_eq!(PlayDepositAmount::<Test>::get(), 2);
-		assert_ok!(Game::set_play_deposit(RuntimeOrigin::root(), 42));
-		assert_eq!(PlayDepositAmount::<Test>::get(), 42);
-		System::assert_last_event(Event::PlayDepositSet { amount: 42 }.into());
-	});
-}
-
-#[test]
-fn non_manager_cannot_set_play_deposit() {
-	new_test_ext().execute_with(|| {
-		assert_noop!(
-			Game::set_play_deposit(RuntimeOrigin::signed(ALICE), 42),
-			sp_runtime::DispatchError::BadOrigin
-		);
-	});
-}
-
-#[test]
-fn play_deposit_change_only_applies_to_future_signups() {
-	new_test_ext().execute_with(|| {
-		use deposit::DepositStorage;
-
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-		assert_ok!(Game::new_game(&schedule));
-
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
-		assert_eq!(
-			DepositStorage::<Test>::get().active.into_inner(),
-			vec![(ALICE, MockConsideration(0))]
-		);
-
-		assert_ok!(Game::set_play_deposit(RuntimeOrigin::root(), 99));
-		assert_eq!(PlayDepositAmount::<Test>::get(), 99);
-		assert_eq!(
-			DepositStorage::<Test>::get().active.into_inner(),
-			vec![(ALICE, MockConsideration(0))]
-		);
-
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(BOB),
-			DEFAULT_IDENTIFIER_KEY,
-			None
-		));
-		assert_eq!(
-			DepositStorage::<Test>::get().active.into_inner(),
-			vec![(ALICE, MockConsideration(0)), (BOB, MockConsideration(1))]
-		);
-	});
-}
-
-#[test]
-fn set_play_deposit_rejects_zero() {
-	new_test_ext().execute_with(|| {
-		let original = PlayDepositAmount::<Test>::get();
-		assert_noop!(
-			Game::set_play_deposit(RuntimeOrigin::root(), 0),
-			Error::<Test>::InvalidPlayDeposit
-		);
-		assert_eq!(PlayDepositAmount::<Test>::get(), original);
-	});
-}
-
-#[test]
-fn deposit_required_if_no_invite_and_account() {
-	new_test_ext().execute_with(|| {
-		use deposit::DepositStorage;
-
-		// Initially, there should be no deposits at all.
-		let before = DepositStorage::<Test>::get();
-		assert_eq!(before.active.len(), 0);
-		assert_eq!(before.burned.len(), 0);
-		assert_eq!(before.dropped.len(), 0);
-
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-
-		// Create a game.
-		assert_ok!(Game::new_game(&schedule));
-
-		// An Account (ID=1) signs up with NO invite => deposit must be created.
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
-
-		let after = DepositStorage::<Test>::get();
-		assert_eq!(after.active.len(), 1, "Exactly one deposit must now be active");
-		assert_eq!(after.active[0].0, ALICE, "The deposit belongs to account=1");
-		assert_eq!(after.burned.len(), 0);
-		assert_eq!(after.dropped.len(), 0);
-	});
-}
-
-#[test]
-fn deposit_not_required_for_person() {
-	new_test_ext().execute_with(|| {
-		use deposit::DepositStorage;
-
-		let before = DepositStorage::<Test>::get();
-		assert_eq!(before.active.len(), 0);
-		assert_eq!(before.burned.len(), 0);
-		assert_eq!(before.dropped.len(), 0);
-
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-
-		// Create a game.
-		assert_ok!(Game::new_game(&schedule));
-
-		// A Person signs up => no deposit required.
-		let alias_person = [9u8; 32];
-		let alias_origin = runtime_origin_for_alias(&alias_person);
-		let stmt_account = AccountId32::new(alias_person);
-		assert_ok!(Game::sign_up_with_alias(
-			alias_origin.clone(),
-			DEFAULT_IDENTIFIER_KEY,
-			stmt_account.clone(),
-			AccountAuthority(stmt_account),
-			None,
-		));
-
-		let after_person = DepositStorage::<Test>::get();
-		assert_eq!(after_person.active.len(), 0, "No deposit created for a Person");
-		assert_eq!(after_person.burned.len(), 0);
-		assert_eq!(after_person.dropped.len(), 0);
-	});
-}
-
-#[test]
-fn deposit_not_required_for_person_reached_personhood() {
-	new_test_ext().execute_with(|| {
-		use deposit::DepositStorage;
-
-		let alice = AccountOrPerson::Account(ALICE);
-
-		let mut schedule = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-
-		run_game_scenario(schedule.clone(), slice::from_ref(&alice), |_p| {
-			Some(vec![Default::default()].try_into().unwrap())
-		});
-
-		schedule.game_play_time += 10;
-		while !Score::reached_personhood(&alice) {
-			let deposits = DepositStorage::<Test>::get();
-			assert_eq!(deposits.active.len(), 1);
-			assert_eq!(deposits.burned.len(), 0);
-			assert_eq!(deposits.dropped.len(), 0);
-
-			run_game_scenario(schedule.clone(), slice::from_ref(&alice), |_p| {
-				Some(vec![Default::default()].try_into().unwrap())
-			});
-			schedule.game_play_time += 10;
-		}
-
-		let deposits = DepositStorage::<Test>::get();
-		assert_eq!(deposits.active.len(), 0);
-		assert_eq!(deposits.burned.len(), 0);
-		assert_eq!(deposits.dropped.len(), 1);
-
-		// Create a game.
-		assert_ok!(Game::new_game(&schedule));
-
-		// Signs up => no deposit required.
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
-
-		let after_person = DepositStorage::<Test>::get();
-		assert_eq!(after_person.active.len(), 0);
-		assert_eq!(after_person.burned.len(), 0);
-		assert_eq!(after_person.dropped.len(), 1);
-	});
-}
-
-#[test]
-fn deposit_slashed_if_not_attending_first_game_otherwise_kept_active() {
-	new_test_ext().execute_with(|| {
-		use deposit::DepositStorage;
-
-		let alice = AccountOrPerson::Account(ALICE);
-		let bob = AccountOrPerson::Account(BOB);
-
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-
-		run_game_scenario(schedule, &[alice.clone(), bob.clone()], |p| {
-			if *p == alice {
-				Some(vec![vec![Report::NotPerson].try_into().unwrap()].try_into().unwrap())
-			} else {
-				None
-			}
-		});
-
-		// The "None" above ensures the player never calls `report`, thus is absent.
-		// Because it's an account with no invite, a deposit is created at sign_up,
-		// then is BURNED at the end. Let's confirm:
-		let final_deposit = DepositStorage::<Test>::get();
-
-		assert_eq!(
-			final_deposit.burned.into_inner(),
-			vec![MockConsideration(1)],
-			"bob deposit is burned"
-		);
-		assert_eq!(
-			final_deposit.active.into_inner(),
-			vec![(ALICE, MockConsideration(0))],
-			"alice deposit is active"
-		);
-		assert_eq!(final_deposit.dropped.len(), 0, "No deposits should be dropped");
-	});
-}
-
-#[test]
-fn deposit_is_given_back_when_offboarding() {
-	new_test_ext().execute_with(|| {
-		use deposit::DepositStorage;
-
-		// Initially, there should be no deposits
-		let initial = DepositStorage::<Test>::get();
-		assert_eq!(initial.active.len(), 0);
-		assert_eq!(initial.burned.len(), 0);
-		assert_eq!(initial.dropped.len(), 0);
-
-		let alice = AccountOrPerson::Account(ALICE);
-
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-
-		// Create/run one short game.
-		run_game_scenario(schedule, slice::from_ref(&alice), |_p| {
-			Some(vec![BoundedVec::default()].try_into().unwrap())
-		});
-
-		// Alice is not recognized, deposit is active
-		let participant = indiv_pallet_score::Participants::<Test>::get(&alice).unwrap();
-		assert_eq!(participant.score, 1);
-		assert!(!Score::reached_personhood(&alice));
-		let mid = DepositStorage::<Test>::get();
-		assert_eq!(mid.active.len(), 1, "Should see 1 active deposit for Alice");
-		assert_eq!(mid.burned.len(), 0);
-		assert_eq!(mid.dropped.len(), 0);
-
-		// Offboard now that no game is active.
-		assert_ok!(Game::offboard(RuntimeOrigin::signed(ALICE)));
-
-		// Confirm the deposit is returned — i.e. now found in `dropped`.
-		let final_ds = DepositStorage::<Test>::get();
-		assert_eq!(final_ds.active.len(), 0);
-		assert_eq!(final_ds.burned.len(), 0);
-		assert_eq!(final_ds.dropped.len(), 1);
-	});
-}
-
-// Test the flow for the deposit for a non-invited player
-// - signs up and pay deposit
-// - attends
-// - attends
-// - is absent
-// - is absent -> score 0 -> deposit slashed
-#[test]
-fn player_without_invite_deposit_flow() {
-	new_test_ext().execute_with(|| {
-		use deposit::DepositStorage;
-
-		let alice = AccountOrPerson::Account(ALICE);
-
-		// ─────────────────────────────────────────────────────────────────────────────
-		//  Game #1: The participant attends => deposit remains active => score is 1
-		// ─────────────────────────────────────────────────────────────────────────────
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-		run_game_scenario(schedule, slice::from_ref(&alice), |_p| {
-			// Return Some(empty reports) => "attend" for round #0
-			let partial_report: BoundedVec<Report, _> = BoundedVec::default();
-			let full_report: FullReport<Test> = vec![partial_report].try_into().unwrap();
-			Some(full_report)
-		});
-
-		assert!(indiv_pallet_score::Participants::<Test>::get(&alice).unwrap().score == 1);
-		let deposits1 = DepositStorage::<Test>::get();
-		assert_eq!(deposits1.active.len(), 1);
-		assert_eq!(deposits1.burned.len(), 0);
-		assert_eq!(deposits1.dropped.len(), 0);
-
-		// ─────────────────────────────────────────────────────────────────────────────
-		//  Game #2: The participant attends => deposit remains active => score is 3
-		// ─────────────────────────────────────────────────────────────────────────────
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 20,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-		run_game_scenario(schedule, slice::from_ref(&alice), |_p| {
-			// Return Some(empty reports) => "attend" for round #0
-			let partial_report: BoundedVec<Report, _> = BoundedVec::default();
-			let full_report: FullReport<Test> = vec![partial_report].try_into().unwrap();
-			Some(full_report)
-		});
-
-		assert_eq!(indiv_pallet_score::Participants::<Test>::get(&alice).unwrap().score, 3);
-		let deposits1 = DepositStorage::<Test>::get();
-		assert_eq!(deposits1.active.len(), 1);
-		assert_eq!(deposits1.burned.len(), 0);
-		assert_eq!(deposits1.dropped.len(), 0);
-
-		// ─────────────────────────────────────────────────────────────────────────────
-		//  Game #3: The participant is absent => deposit remains active => score is 2
-		// ─────────────────────────────────────────────────────────────────────────────
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 60,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-		run_game_scenario(schedule, slice::from_ref(&alice), |_p| {
-			// Return None => means "no report" => absent
-			None
-		});
-
-		assert_eq!(indiv_pallet_score::Participants::<Test>::get(&alice).unwrap().score, 2);
-		let deposits1 = DepositStorage::<Test>::get();
-		assert_eq!(deposits1.active.len(), 1);
-		assert_eq!(deposits1.burned.len(), 0);
-		assert_eq!(deposits1.dropped.len(), 0);
-
-		// ─────────────────────────────────────────────────────────────────────────────
-		//  Game #4: The participant is absent => score is 0 => deposit slashed
-		// ─────────────────────────────────────────────────────────────────────────────
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 90,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-		run_game_scenario(schedule, slice::from_ref(&alice), |_p| {
-			// Return None => means "no report" => absent
-			None
-		});
-
-		assert_eq!(indiv_pallet_score::Participants::<Test>::get(&alice).unwrap().score, 0);
-		let deposits2 = DepositStorage::<Test>::get();
-		assert_eq!(deposits2.active.len(), 0);
-		assert_eq!(deposits2.burned.len(), 1);
-		assert_eq!(deposits2.dropped.len(), 0);
-	});
-}
-
-// tests:
-// * invites doesn't require deposit in the first participated game
-// * even in another later game
-// * but if go back to zero, and play again then requires deposit or invite
-#[test]
-fn invited_player_deposit_scenarios() {
-	new_test_ext().execute_with(|| {
-		use deposit::DepositStorage;
-
-		const INVITER: AccountId32 = ALICE;
-		const INVITED: AccountId32 = AccountId32::new(*b"101_____________________________");
-		let ticket = 456_u64;
-		let signature = TestSignature(ticket, INVITED.encode());
-		let ticket_2 = 457_u64;
-		let signature_2 = TestSignature(ticket_2, INVITED.encode());
-
-		assert_eq!(DepositStorage::<Test>::get().active.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().burned.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().dropped.len(), 0);
-
-		// Helper: run the game flow from new_game() -> sign_up() -> shuffle -> report -> process
-		fn run_game_flow(
-			game_date: u32,
-			use_invite: Option<(AccountId32, u64, TestSignature)>,
-			do_report: bool,
-		) {
-			use std::time::Duration;
-
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: game_date,
-				rounds: 1,
-				max_group_size: 2,
-				..Default::default()
-			};
-
-			let registration_ends = GameTimes::<Test>::registration_end(&schedule);
-			let game_play_time = GameTimes::<Test>::game_play_time(&schedule);
-			let report_ends = GameTimes::<Test>::reporting_end(&schedule);
-
-			// 1) Create game
-			assert_ok!(Game::new_game(&schedule));
-
-			// 2) sign_up
-			if let Some((INVITER, ticket, signature)) = use_invite {
-				let nonce = frame_system::Account::<Test>::get(&INVITED).nonce;
-				assert_ok!(exec_invited_tx(
-					INVITED,
-					crate::GameAsInvitedData { nonce, inviter: INVITER, ticket, signature },
-					Call::sign_up_with_invite {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: None
-					},
-				));
-			} else {
-				assert_ok!(exec_signed_tx(
-					INVITED,
-					Call::sign_up_with_account {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: None
-					},
-				));
-			}
-
-			// 3) Fast-forward time beyond registration_ends => triggers shuffle
-			MOCK_UNIX_TIME
-				.with(|m| *m.borrow_mut() = Duration::from_secs((registration_ends + 1) as u64));
-			advance_process(); // register to shuffle
-			advance_process(); // shuffle to report
-
-			// 4) Move to the game day, optionally do report if do_report == true
-			MOCK_UNIX_TIME.with(|m| *m.borrow_mut() = Duration::from_secs(game_play_time as u64));
-			if do_report {
-				let full_report: FullReport<Test> = vec![Default::default()].try_into().unwrap();
-				assert_ok!(Game::report(RuntimeOrigin::signed(INVITED), full_report));
-			}
-
-			// 5) Move time beyond report_ends => transition => process
-			MOCK_UNIX_TIME
-				.with(|m| *m.borrow_mut() = Duration::from_secs((report_ends + 1) as u64));
-			advance_process(); // report to player process
-			advance_process(); // step1 -> step2
-			advance_process(); // step2 -> step3
-			advance_process(); // step3 -> done
-		}
-
-		// ------------------------------------------------------
-		// 1) GIVE out invites from root -> (inviter)
-		// ------------------------------------------------------
-		assert_ok!(Game::grant_invites(RuntimeOrigin::root(), INVITER, 2));
-
-		// `inviter` sets a ticket for `invited_account`
-		assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(INVITER), ticket));
-		assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(INVITER), ticket_2));
-
-		// ------------------------------------------------------
-		// Game #1: The invited user signs up with an invite => no deposit => attends
-		// ------------------------------------------------------
-		run_game_flow(
-			/* game_date= */ 10,
-			Some((INVITER, ticket, signature.clone())),
-			/* do_report= */ true,
-		);
-		assert_eq!(DepositStorage::<Test>::get().active.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().burned.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().dropped.len(), 0);
-
-		// ------------------------------------------------------
-		// Game #2: No invite passed, but the user is still invited => no deposit
-		// ------------------------------------------------------
-		run_game_flow(
-			/* game_date= */ 20, /* use_invite= */ None, /* do_report= */ true,
-		);
-		assert_eq!(DepositStorage::<Test>::get().active.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().burned.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().dropped.len(), 0);
-
-		// ------------------------------------------------------
-		// Game #3: The user signs up (still no deposit), does NOT report => absent
-		// ------------------------------------------------------
-		run_game_flow(
-			/* game_date= */ 30, /* use_invite= */ None, /* do_report= */ false,
-		);
-		assert_eq!(DepositStorage::<Test>::get().active.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().burned.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().dropped.len(), 0);
-
-		// ------------------------------------------------------
-		// Game #4: The user signs up (still no deposit), does NOT report => absent
-		// => score 0 => archived
-		// ------------------------------------------------------
-		run_game_flow(
-			/* game_date= */ 40, /* use_invite= */ None, /* do_report= */ false,
-		);
-		assert!(ArchivedPlayers::<Test>::get(AccountOrPerson::Account(INVITED)).is_some());
-		assert_eq!(DepositStorage::<Test>::get().active.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().burned.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().dropped.len(), 0);
-
-		// ------------------------------------------------------
-		// Game #5: The user signs up with a new invite (still no deposit), no report => archived
-		// ------------------------------------------------------
-		run_game_flow(
-			/* game_date= */ 50,
-			/* use_invite= */ Some((INVITER, ticket_2, signature_2.clone())),
-			/* do_report= */ false,
-		);
-		assert_eq!(DepositStorage::<Test>::get().active.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().burned.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().dropped.len(), 0);
-
-		// ------------------------------------------------------
-		// Game #6: The user signs up, now it requires a deposit.
-		// ------------------------------------------------------
-		run_game_flow(
-			/* game_date= */ 60, /* use_invite= */ None, /* do_report= */ true,
-		);
-		assert_eq!(DepositStorage::<Test>::get().active.len(), 1);
-		assert_eq!(DepositStorage::<Test>::get().burned.len(), 0);
-		assert_eq!(DepositStorage::<Test>::get().dropped.len(), 0);
-	});
-}
-
-#[test]
-fn invites_flow_scenario() {
-	new_test_ext().execute_with(|| {
-		System::set_block_number(1);
-		use crate::AvailableInvites;
-
-		let root_origin = RuntimeOrigin::root();
-		const INVITER: AccountId32 = ALICE;
-		let ticket1 = 101u64;
-		let ticket2 = 202u64;
-		let ticket3 = 303u64;
-		let ticket_not_exists = 999u64;
-
-		// Initially, no invites are set:
-		assert_eq!(AvailableInvites::<Test>::get(INVITER), 0);
-
-		// ------------------------------------------------------------------
-		// (1) Root calls `grant_invites(INVITER, 2)`.
-		// ------------------------------------------------------------------
-		assert_ok!(Game::grant_invites(root_origin.clone(), INVITER, 2));
-		// The InvitesGranted event is emitted.
-		System::assert_has_event(
-			Event::<Test>::InvitesGranted { account: INVITER, count: 2 }.into(),
-		);
-		// Check storage
-		assert_eq!(AvailableInvites::<Test>::get(INVITER), 2);
-		assert_eq!(PendingInvites::<Test>::iter_keys().count(), 0);
-
-		// ------------------------------------------------------------------
-		// (2) Inviter calls `set_invite_ticket(ticket1)` => should succeed.
-		// ------------------------------------------------------------------
-		let post_info = Game::set_invite_ticket(RuntimeOrigin::signed(INVITER), ticket1)
-			.expect("inviter has invites left");
-		// Distributing an invite is free.
-		assert_eq!(post_info.pays_fee, Pays::No);
-		// The InviteTicketSet event is emitted.
-		System::assert_has_event(Event::<Test>::InviteTicketSet { inviter: INVITER }.into());
-		assert_eq!(AvailableInvites::<Test>::get(INVITER), 1);
-		assert!(PendingInvites::<Test>::contains_key(INVITER, ticket1));
-
-		// ------------------------------------------------------------------
-		// (3) Inviter calls `set_invite_ticket(ticket2)` => should succeed.
-		// ------------------------------------------------------------------
-		assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(INVITER), ticket2));
-		// The InviteTicketSet event is emitted.
-		System::assert_has_event(Event::<Test>::InviteTicketSet { inviter: INVITER }.into());
-		assert_eq!(AvailableInvites::<Test>::get(INVITER), 0);
-		assert!(PendingInvites::<Test>::contains_key(INVITER, ticket1));
-		assert!(PendingInvites::<Test>::contains_key(INVITER, ticket2));
-
-		// ------------------------------------------------------------------
-		// (4) Trying `set_invite_ticket(ticket3)` again => fails with `NoInvites`
-		//     because we have no more available invites.
-		// ------------------------------------------------------------------
-		assert_noop!(
-			Game::set_invite_ticket(RuntimeOrigin::signed(INVITER), ticket3),
-			Error::<Test>::NoInvites
-		);
-		// Confirm storage hasn't changed
-		assert_eq!(AvailableInvites::<Test>::get(INVITER), 0);
-		assert!(PendingInvites::<Test>::contains_key(INVITER, ticket1));
-		assert!(PendingInvites::<Test>::contains_key(INVITER, ticket2));
-
-		// ------------------------------------------------------------------
-		// (5) Cancel a ticket that does *not* exist => fails with `NoTicket`.
-		// ------------------------------------------------------------------
-		assert_noop!(
-			Game::cancel_invite_ticket(RuntimeOrigin::signed(INVITER), ticket_not_exists),
-			Error::<Test>::NoTicket
-		);
-
-		// ------------------------------------------------------------------
-		// (6) Inviter calls `cancel_invite_ticket(ticket1)` => success.
-		//     This should remove `ticket1` from `pending` and increment `available`.
-		// ------------------------------------------------------------------
-		assert_ok!(Game::cancel_invite_ticket(RuntimeOrigin::signed(INVITER), ticket1));
-		// The InviteTicketCancelled event is emitted.
-		System::assert_has_event(Event::<Test>::InviteTicketCancelled { inviter: INVITER }.into());
-		assert_eq!(AvailableInvites::<Test>::get(INVITER), 1);
-		assert!(!PendingInvites::<Test>::contains_key(INVITER, ticket1));
-		assert!(PendingInvites::<Test>::contains_key(INVITER, ticket2));
-
-		// (Optional) We could re-invite using `ticket1` again, but let's skip.
-
-		// ------------------------------------------------------------------
-		// (7) Root calls `remove_available_and_pending_invites(INVITER)`.
-		//     This zeroes out everything and removes the key from inviters storage.
-		// ------------------------------------------------------------------
-		assert_ok!(Game::remove_available_and_pending_invites(root_origin.clone(), INVITER, 100));
-		assert_eq!(AvailableInvites::<Test>::get(INVITER), 0);
-		assert!(!PendingInvites::<Test>::contains_key(INVITER, ticket1));
-		assert!(!PendingInvites::<Test>::contains_key(INVITER, ticket2));
-	});
-}
-
-#[test]
-fn set_invite_ticket_fail_when_no_inviter_record() {
-	new_test_ext().execute_with(|| {
-		let error = Game::set_invite_ticket(RuntimeOrigin::signed(ALICE), 123)
-			.expect_err("caller has no invites");
-		assert_eq!(error.error, Error::<Test>::NoInvites.into());
-		assert_eq!(error.post_info.pays_fee, Pays::Yes);
-	});
-}
-
-#[test]
-fn set_invite_ticket_fail_when_already_invited() {
-	new_test_ext().execute_with(|| {
-		assert_ok!(Game::grant_invites(RuntimeOrigin::root(), ALICE, 2));
-		assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(ALICE), 123));
-		let error = Game::set_invite_ticket(RuntimeOrigin::signed(ALICE), 123)
-			.expect_err("ticket is already pending");
-		assert_eq!(error.error, Error::<Test>::AlreadyInvited.into());
-		assert_eq!(error.post_info.pays_fee, Pays::Yes);
-	});
-}
-
-#[test]
-fn test_invited_player_never_pay_fees() {
-	new_test_ext().execute_with(|| {
-		// Suppose we have an "inviter" with invites
-		const INVITER: AccountId32 = ALICE;
-		let ticket = 12345u64;
-		let signature = TestSignature(ticket, NOT_FUNDED_ACCOUNT.encode());
-
-		// Give 1 invite
-		assert_ok!(Game::grant_invites(RuntimeOrigin::root(), INVITER, 1));
-		assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(INVITER), ticket));
-
-		// Run a first game
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-		run_game_scenario_with_phase(
-			schedule,
-			/* sign up */
-			|| {
-				assert_ok!(exec_invited_tx(
-					NOT_FUNDED_ACCOUNT,
-					GameAsInvitedData {
-						nonce: 0,
-						inviter: INVITER,
-						ticket,
-						signature: signature.clone()
-					},
-					Call::sign_up_with_invite {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: None
-					}
-				));
-			},
-			/* report_ */
-			|| {
-				let empty_full_report = vec![vec![].try_into().unwrap()].try_into().unwrap();
-				assert_ok!(exec_participant_tx(
-					NOT_FUNDED_ACCOUNT,
-					1, // participant nonce
-					Call::report { full_report: empty_full_report }
-				));
-			},
-		);
-
-		// Run a second game
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 40,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-		run_game_scenario_with_phase(
-			schedule,
-			/* sign up */
-			|| {
-				assert_ok!(exec_participant_tx(
-					NOT_FUNDED_ACCOUNT,
-					2, // participant nonce
-					Call::sign_up_with_account {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: None
-					}
-				));
-			},
-			/* report_ */
-			|| {
-				let empty_full_report = vec![vec![].try_into().unwrap()].try_into().unwrap();
-				assert_ok!(exec_participant_tx(
-					NOT_FUNDED_ACCOUNT,
-					3, // participant nonce
-					Call::report { full_report: empty_full_report }
-				));
-			},
-		);
-
-		// At the end, we might offboard that user, if we want:
-		assert_ok!(exec_participant_tx(NOT_FUNDED_ACCOUNT, 4, Call::offboard {}));
-	});
-}
-
-#[test]
-fn test_non_invited_player_scenario_dont_pay_fees() {
+fn test_player_scenario_dont_pay_fees() {
 	new_test_ext().execute_with(|| {
 		frame_system::Pallet::<Test>::inc_sufficients(&NOT_FUNDED_ACCOUNT);
 
@@ -2266,12 +1920,9 @@ fn test_non_invited_player_scenario_dont_pay_fees() {
 		run_game_scenario_with_phase(
 			schedule,
 			|| {
-				// We don't use a transaction extension, because we want to be able to pay.
-				assert_ok!(Game::sign_up_with_account(
-					RuntimeOrigin::signed(NOT_FUNDED_ACCOUNT),
-					DEFAULT_IDENTIFIER_KEY,
-					None,
-				));
+				// The lite person signs the account up with a lite alias origin, which this mock
+				// has no transaction extension for.
+				assert_ok!(sign_up_with_lite_invite(NOT_FUNDED_ACCOUNT));
 			},
 			|| {
 				let empty_full_report = vec![vec![].try_into().unwrap()].try_into().unwrap();
@@ -2324,15 +1975,6 @@ fn test_non_invited_player_scenario_dont_pay_fees() {
 #[test]
 fn sufficient_scenario_1_offboarded() {
 	new_test_ext().execute_with(|| {
-		// Suppose we have an "inviter" with invites
-		const INVITER: AccountId32 = ALICE;
-		let ticket = 12345u64;
-		let signature = TestSignature(ticket, NOT_FUNDED_ACCOUNT.encode());
-
-		// Give 1 invite
-		assert_ok!(Game::grant_invites(RuntimeOrigin::root(), INVITER, 1));
-		assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(INVITER), ticket));
-
 		// Run a first game
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 10,
@@ -2344,26 +1986,14 @@ fn sufficient_scenario_1_offboarded() {
 			schedule,
 			/* sign up */
 			|| {
-				assert_ok!(exec_invited_tx(
-					NOT_FUNDED_ACCOUNT,
-					GameAsInvitedData {
-						nonce: 0,
-						inviter: INVITER,
-						ticket,
-						signature: signature.clone()
-					},
-					Call::sign_up_with_invite {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: None
-					}
-				));
+				assert_ok!(sign_up_with_lite_invite(NOT_FUNDED_ACCOUNT));
 			},
 			/* report_ */
 			|| {
 				let empty_full_report = vec![vec![].try_into().unwrap()].try_into().unwrap();
 				assert_ok!(exec_participant_tx(
 					NOT_FUNDED_ACCOUNT,
-					1, // participant nonce
+					0, // participant nonce
 					Call::report { full_report: empty_full_report }
 				));
 			},
@@ -2373,7 +2003,7 @@ fn sufficient_scenario_1_offboarded() {
 		assert_eq!(frame_system::Account::<Test>::get(NOT_FUNDED_ACCOUNT).sufficients, 1,);
 
 		// At the end, we might offboard that user, if we want:
-		assert_ok!(exec_participant_tx(NOT_FUNDED_ACCOUNT, 2, Call::offboard {}));
+		assert_ok!(exec_participant_tx(NOT_FUNDED_ACCOUNT, 1, Call::offboard {}));
 
 		// Account is no longer sufficient
 		assert_eq!(frame_system::Account::<Test>::get(NOT_FUNDED_ACCOUNT).sufficients, 0,);
@@ -2384,15 +2014,6 @@ fn sufficient_scenario_1_offboarded() {
 #[test]
 fn sufficient_scenario_2_archived() {
 	new_test_ext().execute_with(|| {
-		// Suppose we have an "inviter" with invites
-		const INVITER: AccountId32 = ALICE;
-		let ticket = 12345u64;
-		let signature = TestSignature(ticket, NOT_FUNDED_ACCOUNT.encode());
-
-		// Give 1 invite
-		assert_ok!(Game::grant_invites(RuntimeOrigin::root(), INVITER, 1));
-		assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(INVITER), ticket));
-
 		// Run a first game
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 10,
@@ -2404,19 +2025,7 @@ fn sufficient_scenario_2_archived() {
 			schedule,
 			/* sign up */
 			|| {
-				assert_ok!(exec_invited_tx(
-					NOT_FUNDED_ACCOUNT,
-					GameAsInvitedData {
-						nonce: 0,
-						inviter: INVITER,
-						ticket,
-						signature: signature.clone()
-					},
-					Call::sign_up_with_invite {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: None
-					}
-				));
+				assert_ok!(sign_up_with_lite_invite(NOT_FUNDED_ACCOUNT));
 
 				// Account is sufficient
 				assert_eq!(frame_system::Account::<Test>::get(NOT_FUNDED_ACCOUNT).sufficients, 1);
@@ -2444,47 +2053,6 @@ fn sufficient_scenario_2_archived() {
 	});
 }
 
-#[test]
-fn use_invite_but_already_playing() {
-	new_test_ext().execute_with(|| {
-		// Alice play a game.
-		let alice = AccountOrPerson::Account(ALICE);
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-		run_game_scenario(schedule, &[alice], |_player| {
-			Some(vec![BoundedVec::new()].try_into().unwrap())
-		});
-
-		// Then Alice tries to sign up again with an invite.
-		const INVITER: AccountId32 = ALICE;
-		let ticket = 456_u64;
-		let signature = TestSignature(ticket, ALICE.encode());
-		PendingInvites::<Test>::insert(INVITER, ticket, ());
-		let schedule = GameSchedule::<u32, u128> {
-			game_play_time: 25,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		};
-		assert_ok!(Game::new_game(&schedule));
-		assert_noop!(
-			exec_invited_tx(
-				ALICE,
-				crate::GameAsInvitedData { nonce: 0, inviter: INVITER, ticket, signature },
-				Call::sign_up_with_invite {
-					identifier_key: DEFAULT_IDENTIFIER_KEY,
-					airdrops: None
-				},
-			),
-			InvalidTransaction::Custom(142),
-		);
-	});
-}
-
 // Sign-up must fail when there is conflict betwen existing statement accounts or player accounts
 #[test]
 fn sign_up_fails_if_statement_account_already_used() {
@@ -2505,15 +2073,12 @@ fn sign_up_fails_if_statement_account_already_used() {
 			runtime_origin_for_alias(&alias_1),
 			DEFAULT_IDENTIFIER_KEY,
 			BOB, // statement account
-			AccountAuthority(BOB),
+			StatementSignature(BOB),
 			None,
 		));
 
 		// Now the same AccountId (`BOB`) tries to sign-up as an account player -> must fail
-		assert_noop!(
-			Game::sign_up_with_account(RuntimeOrigin::signed(BOB), DEFAULT_IDENTIFIER_KEY, None),
-			Error::<Test>::StatementAccountAlreadyInUse
-		);
+		assert_noop!(sign_up_with_lite_invite(BOB), Error::<Test>::StatementAccountAlreadyInUse);
 	});
 
 	// Case 2: A second person tries to reuse a statement account that another person has already
@@ -2533,7 +2098,7 @@ fn sign_up_fails_if_statement_account_already_used() {
 			runtime_origin_for_alias(&alias_1),
 			DEFAULT_IDENTIFIER_KEY,
 			BOB,
-			AccountAuthority(BOB),
+			StatementSignature(BOB),
 			None,
 		));
 
@@ -2544,7 +2109,7 @@ fn sign_up_fails_if_statement_account_already_used() {
 				runtime_origin_for_alias(&alias_2),
 				DEFAULT_IDENTIFIER_KEY,
 				BOB,
-				AccountAuthority(BOB),
+				StatementSignature(BOB),
 				None,
 			),
 			Error::<Test>::StatementAccountAlreadyInUse
@@ -2563,11 +2128,7 @@ fn sign_up_fails_if_statement_account_already_used() {
 		assert_ok!(Game::new_game(&schedule));
 
 		// Account-based player (`BOB`) signs up first
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(BOB),
-			DEFAULT_IDENTIFIER_KEY,
-			None
-		));
+		assert_ok!(sign_up_with_lite_invite(BOB));
 
 		// Person now tries to use `BOB` as their statement account -> must fail
 		let alias_1 = [3u8; 32];
@@ -2576,7 +2137,7 @@ fn sign_up_fails_if_statement_account_already_used() {
 				runtime_origin_for_alias(&alias_1),
 				DEFAULT_IDENTIFIER_KEY,
 				BOB,
-				AccountAuthority(BOB),
+				StatementSignature(BOB),
 				None,
 			),
 			Error::<Test>::StatementAccountAlreadyInUse
@@ -2644,7 +2205,7 @@ fn statements_cleared() {
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 20,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 		assert_ok!(Game::new_game(&schedule));
@@ -2652,7 +2213,7 @@ fn statements_cleared() {
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			old_stmt.public().into(),
-			AccountAuthority(old_stmt.public().into()),
+			StatementSignature(old_stmt.public().into()),
 			None,
 		));
 
@@ -2680,7 +2241,7 @@ fn statements_cleared() {
 		let registration_ends = GameTimes::<Test>::registration_end(&schedule);
 		crate::mock::MOCK_UNIX_TIME
 			.with(|t| *t.borrow_mut() = Duration::from_secs(registration_ends as u64 + 1));
-		advance_process_with_on_poll_only(); // registration -> shuffle
+		advance_process(); // registration -> shuffle
 		let game_play_time = GameTimes::<Test>::game_play_time(&schedule);
 		crate::mock::MOCK_UNIX_TIME
 			.with(|t| *t.borrow_mut() = Duration::from_secs(game_play_time as u64 + 1));
@@ -2698,7 +2259,7 @@ fn statements_cleared() {
 		let schedule2 = GameSchedule::<u32, u128> {
 			game_play_time: 40,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 		assert_ok!(Game::new_game(&schedule2));
@@ -2706,7 +2267,7 @@ fn statements_cleared() {
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			new_stmt.public().into(),
-			AccountAuthority(new_stmt.public().into()),
+			StatementSignature(new_stmt.public().into()),
 			None,
 		));
 
@@ -2731,7 +2292,7 @@ fn statements_cleared() {
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 20,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 		assert_ok!(Game::new_game(&schedule));
@@ -2741,7 +2302,7 @@ fn statements_cleared() {
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			stmt_pair.public().into(),
-			AccountAuthority(stmt_pair.public().into()),
+			StatementSignature(stmt_pair.public().into()),
 			None,
 		));
 
@@ -2771,7 +2332,7 @@ fn statements_cleared() {
 		let registration_ends = GameTimes::<Test>::registration_end(&schedule);
 		MOCK_UNIX_TIME
 			.with(|t| *t.borrow_mut() = Duration::from_secs(registration_ends as u64 + 1));
-		advance_process_with_on_poll_only(); // registration -> shuffle
+		advance_process(); // registration -> shuffle
 		advance_process(); // shuffle -> reporting
 
 		// Do NOT report for the alias (absent) -> they are externally recognised, so archiving
@@ -2805,17 +2366,13 @@ fn statements_cleared() {
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 20,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 		assert_ok!(Game::new_game(&schedule));
 
-		// Sign up as a normal account player (no invite)
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(account.clone()),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		// Sign up as an account player.
+		assert_ok!(sign_up_with_lite_invite(account.clone()));
 
 		// Insert statements: two signed by the account's ed25519 key (to be removed),
 		// one by an outsider (to be kept).
@@ -2842,7 +2399,7 @@ fn statements_cleared() {
 		let registration_ends = GameTimes::<Test>::registration_end(&schedule);
 		MOCK_UNIX_TIME
 			.with(|t| *t.borrow_mut() = Duration::from_secs(registration_ends as u64 + 1));
-		advance_process_with_on_poll_only(); // registration -> shuffle
+		advance_process(); // registration -> shuffle
 		advance_process(); // shuffle -> reporting
 
 		// Do NOT report for the account (absent) so it gets archived (score stays 0).
@@ -2911,7 +2468,7 @@ fn offchain_worker_keeps_statements_without_removal_event() {
 		mock_statement_store().add_stmt(stmt.clone());
 
 		// An unrelated event is present, but no `StmtUsageRemoved`, so nothing is removed.
-		Game::deposit_event(Event::GameCancelled { game_index: 0 });
+		Game::deposit_event(Event::GameCancelled { game_index: 0, reason: CancelReason::Manager });
 
 		AllPalletsWithSystem::offchain_worker(System::block_number());
 
@@ -2919,47 +2476,64 @@ fn offchain_worker_keeps_statements_without_removal_event() {
 	});
 }
 
-// Verifies that GroupsSetting::acceptable_player_count()
-// returns the expected value for a variety of edge-cases.
+fn acceptable(full_group_size: u32, player_count: u32) -> bool {
+	GroupsSetting { full_group_size, player_count }.acceptable_player_count::<Test>()
+}
+
+// Every group holds at least `full_group_size - 1` players.
 #[test]
-fn acceptable_player_count_cases() {
-	use crate::types::GroupsSetting;
+fn acceptable_player_count_enforces_full_group_size_minus_one() {
+	// One group of one player.
+	assert!(!acceptable(3, 1));
+	assert!(acceptable(3, 2));
+	assert!(acceptable(3, 3));
+	assert!(acceptable(3, 4));
 
-	assert!(GroupsSetting { max_per_group: 0, player_count: 0 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 0, player_count: 1 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 0, player_count: 10 }.acceptable_player_count::<Test>());
+	// One group of two players.
+	assert!(!acceptable(4, 2));
+	assert!(acceptable(4, 3));
+	assert!(acceptable(4, 4));
+	// Groups of three and two players.
+	assert!(!acceptable(4, 5));
+	assert!(acceptable(4, 6));
 
-	assert!(GroupsSetting { max_per_group: 1, player_count: 0 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 1, player_count: 1 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 1, player_count: 10 }.acceptable_player_count::<Test>());
+	// One group of three players.
+	assert!(!acceptable(5, 3));
+	assert!(acceptable(5, 4));
+	assert!(acceptable(5, 5));
+	// Groups of three and three players.
+	assert!(!acceptable(5, 6));
+	// Groups of four and three players.
+	assert!(!acceptable(5, 7));
+	// Groups of four and four players.
+	assert!(acceptable(5, 8));
+	assert!(acceptable(5, 9));
+	assert!(acceptable(5, 10));
+	// Groups of four, four and three players.
+	assert!(!acceptable(5, 11));
+	assert!(acceptable(5, 12));
+	// Groups of four, four, four and four players.
+	assert!(acceptable(5, 16));
+}
 
-	assert!(!GroupsSetting { max_per_group: 2, player_count: 0 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 2, player_count: 1 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 2, player_count: 10 }.acceptable_player_count::<Test>());
-
-	assert!(!GroupsSetting { max_per_group: 3, player_count: 1 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 3, player_count: 2 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 3, player_count: 3 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 3, player_count: 4 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 3, player_count: 4 }.acceptable_player_count::<Test>());
-
-	assert!(!GroupsSetting { max_per_group: 4, player_count: 2 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 4, player_count: 3 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 4, player_count: 4 }.acceptable_player_count::<Test>());
-	assert!(!GroupsSetting { max_per_group: 4, player_count: 5 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 4, player_count: 6 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 4, player_count: 7 }.acceptable_player_count::<Test>());
-
-	assert!(!GroupsSetting { max_per_group: 5, player_count: 2 }.acceptable_player_count::<Test>());
-	assert!(!GroupsSetting { max_per_group: 5, player_count: 3 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 5, player_count: 4 }.acceptable_player_count::<Test>());
-	assert!(GroupsSetting { max_per_group: 5, player_count: 5 }.acceptable_player_count::<Test>());
-	for i in 6..12 {
-		assert!(
-			!GroupsSetting { max_per_group: 5, player_count: i }.acceptable_player_count::<Test>()
-		);
+// `acceptable_player_count` holds exactly when every dealt group has at least
+// `full_group_size - 1` players. Size 1 covers games scheduled before `MinGroupSize` was raised.
+#[test]
+fn acceptable_player_count_matches_group_members() {
+	for full_group_size in 0..=10 {
+		for player_count in 0..=100 {
+			let groups = GroupsSetting { full_group_size, player_count };
+			let expected = player_count > 0 &&
+				(0..groups.number_of_group()).all(|g| {
+					groups.group_members(g).count() as u32 >= full_group_size.saturating_sub(1)
+				});
+			assert_eq!(
+				acceptable(full_group_size, player_count),
+				expected,
+				"{full_group_size}, {player_count}"
+			);
+		}
 	}
-	assert!(GroupsSetting { max_per_group: 5, player_count: 12 }.acceptable_player_count::<Test>());
 }
 
 mod game_cancellation {
@@ -2968,6 +2542,7 @@ mod game_cancellation {
 	#[test]
 	fn game_cancelled_due_to_player_count_too_low() {
 		new_test_ext().execute_with(|| {
+			// Two players form one group, which is below the minimum of three.
 			// The game is initialised with an airdrop scheduled, so the cancellation should
 			// also cancel the airdrop event via `T::Airdrop::cancel`.
 			let schedule = GameSchedule::<u32, u128> {
@@ -2975,6 +2550,7 @@ mod game_cancellation {
 				rounds: 2,
 				max_group_size: 4,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
@@ -2983,11 +2559,7 @@ mod game_cancellation {
 			assert_eq!(GameHistory::<Test>::get(game_index), Some(schedule.game_play_time));
 
 			// Alice signs up for the game
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(ALICE));
 
 			// Person player (alias + statement account)
 			let alias: Alias = [42u8; 32];
@@ -2996,7 +2568,7 @@ mod game_cancellation {
 				runtime_origin_for_alias(&alias),
 				DEFAULT_IDENTIFIER_KEY,
 				stmt_account.clone(),
-				AccountAuthority(stmt_account.clone()),
+				StatementSignature(stmt_account.clone()),
 				None,
 			));
 
@@ -3017,12 +2589,15 @@ mod game_cancellation {
 				.with(|t| *t.borrow_mut() = Duration::from_secs((registration_ends + 1) as u64));
 
 			// Game should be in cancelling state
-			advance_process_with_on_poll_only();
+			advance_process();
 			assert!(crate::Game::<Test>::get().is_some());
 			assert!(matches!(
 				crate::Game::<Test>::get().unwrap().state,
 				GameState::Cancelling { .. }
 			));
+			System::assert_has_event(
+				Event::GameCancelled { game_index, reason: CancelReason::TooFewPlayers }.into(),
+			);
 
 			// Game should be removed
 			advance_process();
@@ -3077,9 +2652,10 @@ fn offboard_allowed_when_game_in_registration_and_player_not_registered() {
 
 		// Sanity-check: BOB is stored but not registered.
 		let bob_key = AccountOrPerson::Account(BOB);
-		assert!(
-			Players::<Test>::get(&bob_key).is_some_and(|p| !p.registered),
-			"BOB must exist in Players with registered = false"
+		assert_eq!(
+			Players::<Test>::get(&bob_key).map(|p| p.registration),
+			Some(PlayerRegistration::NotRegistered),
+			"BOB must exist in Players and not be registered"
 		);
 
 		// 2. Start a *new* game - still in Registration. ALICE signs up, BOB does *not*.
@@ -3090,11 +2666,7 @@ fn offboard_allowed_when_game_in_registration_and_player_not_registered() {
 			..Default::default()
 		};
 		assert_ok!(Game::new_game(&registering));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
 
 		// 2.a Off-boarding ALICE must fail (already registered).
 		assert_noop!(
@@ -3148,28 +2720,15 @@ fn candidate_and_people_vote_weights_applied() {
 			alias_origin.clone(),
 			DEFAULT_IDENTIFIER_KEY,
 			stmt_acc_person.clone(),
-			AccountAuthority(stmt_acc_person.clone()),
+			StatementSignature(stmt_acc_person.clone()),
 			None,
 		));
 
 		// Candidate & target sign-up normally
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(candidate_account.clone()),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(target_account.clone()),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_with_lite_invite(candidate_account.clone()));
+		assert_ok!(sign_up_with_lite_invite(target_account.clone()));
 
-		// Fast-forward to **Reporting** phase
-		let reg_end = GameTimes::<Test>::registration_end(&schedule);
-		MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs((reg_end + 1) as u64));
-
-		advance_process(); // registration -> shuffle
-		advance_process(); // shuffle -> reporting
+		advance_to_reporting_phase(&schedule);
 
 		// Helper that builds a 1-round FullReport with the desired opinion on `target`.
 		let build_report = |reporter: &AccountOrPerson<AccountId32>, target_is_person: bool| {
@@ -3182,14 +2741,14 @@ fn candidate_and_people_vote_weights_applied() {
 				_ => unreachable!("must be Reporting"),
 			};
 
-			let groups = GroupsSetting { max_per_group: game.max_group_size, player_count };
+			let groups = GroupsSetting { full_group_size: game.max_group_size, player_count };
 			let group_idx = groups.group_index_from_player_index(reporter_idx);
 
 			// Build the partial report in the deterministic `(round, player_index)` order.
 			let mut partial: Vec<Report> = Vec::new();
 			for member_idx in groups.group_members(group_idx) {
 				if member_idx == reporter_idx {
-					continue
+					continue;
 				}
 				let member_player = IndexToPlayer::<Test>::get((0, member_idx)).unwrap();
 				let about_target =
@@ -3257,7 +2816,7 @@ fn recognised_people_are_evenly_distributed() {
 				runtime_origin_for_alias(alias),
 				DEFAULT_IDENTIFIER_KEY,
 				stmt_acc.clone(),
-				AccountAuthority(stmt_acc),
+				StatementSignature(stmt_acc),
 				None,
 			));
 		}
@@ -3265,11 +2824,7 @@ fn recognised_people_are_evenly_distributed() {
 		// ... plus six ordinary candidate accounts.
 		for i in 0..6 {
 			let acc = id_to_account(2_000 + i);
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(acc),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(acc));
 		}
 
 		// 3. Fast-forward to *after* registration so that the shuffle phase completes.
@@ -3281,7 +2836,7 @@ fn recognised_people_are_evenly_distributed() {
 			advance_process(); // run on-poll / on-idle once
 			if let Some(g) = crate::Game::<Test>::get() {
 				if matches!(g.state, GameState::Reporting { .. }) {
-					break
+					break;
 				}
 			} else {
 				panic!("game vanished before Reporting phase");
@@ -3289,7 +2844,7 @@ fn recognised_people_are_evenly_distributed() {
 		}
 
 		// 4. Build the GroupsSetting helper
-		let (player_cnt, max_per_group) = {
+		let (player_cnt, full_group_size) = {
 			let game = crate::Game::<Test>::get().unwrap();
 			let player_count = match game.state {
 				GameState::Reporting { player_count } => player_count,
@@ -3297,7 +2852,7 @@ fn recognised_people_are_evenly_distributed() {
 			};
 			(player_count, game.max_group_size)
 		};
-		let groups = GroupsSetting { max_per_group, player_count: player_cnt };
+		let groups = GroupsSetting { full_group_size, player_count: player_cnt };
 		assert_eq!(groups.number_of_group(), 3, "should be exactly 3 groups for 9 players");
 
 		// 5. For each round ensure the 3 aliases occupy three distinct group indices {0,1,2}.
@@ -3392,7 +2947,7 @@ mod one_group_scenario {
 	fn groups_5_6_scenario() {
 		use crate::types::GroupsSetting;
 
-		let gs = GroupsSetting { max_per_group: 6, player_count: 5 };
+		let gs = GroupsSetting { full_group_size: 6, player_count: 5 };
 		assert_eq!(gs.number_of_group(), 1);
 
 		for idx in 0..5 {
@@ -3406,7 +2961,7 @@ mod one_group_scenario {
 	fn groups_6_6_scenario() {
 		use crate::types::GroupsSetting;
 
-		let gs = GroupsSetting { max_per_group: 6, player_count: 6 };
+		let gs = GroupsSetting { full_group_size: 6, player_count: 6 };
 		assert_eq!(gs.number_of_group(), 1);
 
 		for idx in 0..6 {
@@ -3437,7 +2992,7 @@ fn reach_lose_and_regain_personhood() {
 		let mut schedule = GameSchedule::<u32, u128> {
 			game_play_time: 10,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 		let attend_report: FullReport<Test> = vec![BoundedVec::default()].try_into().unwrap();
@@ -3491,10 +3046,169 @@ fn reach_lose_and_regain_personhood() {
 }
 
 #[test]
+fn offboard_suspends_recognized_player() {
+	new_test_ext().execute_with(|| {
+		// Create the people collection first
+		assert_ok!(Members::create_collection(
+			0,
+			PEOPLE_MEMBER_IDENTIFIER,
+			1,
+			RingMode::Flexible,
+			RingExponent::R2e9,
+			None,
+		));
+
+		let alice = AccountOrPerson::Account(ALICE);
+
+		let mut schedule = GameSchedule::<u32, u128> {
+			game_play_time: 10,
+			rounds: 1,
+			max_group_size: 2,
+			..Default::default()
+		};
+		let attend_report: FullReport<Test> = vec![BoundedVec::default()].try_into().unwrap();
+
+		// Reach personhood and register, so ALICE is `Recognized`.
+		let mut safety = 0;
+		while !Score::reached_personhood(&alice) {
+			run_game_scenario(schedule.clone(), slice::from_ref(&alice), |_p| {
+				Some(attend_report.clone()) // attend
+			});
+			schedule.game_play_time += 10; // ensure times don't overlap
+			safety += 1;
+			assert!(safety < 200, "took too many games to reach personhood");
+		}
+		let (key, sk) = mock_key(1234);
+		let proof = {
+			let mut m = b"pop register using".to_vec();
+			m.extend_from_slice(&ALICE.encode()[..]);
+			Mock::sign(&sk, &m[..]).unwrap()
+		};
+		assert_ok!(Score::register(RuntimeOrigin::signed(ALICE), Some((key, proof))));
+
+		// Offboard while no game is ongoing.
+		assert_ok!(Game::offboard(RuntimeOrigin::signed(ALICE)));
+
+		assert!(!indiv_pallet_score::Participants::<Test>::contains_key(&alice));
+		// The offboard suspended the personhood: the member key is suspended in the people
+		// ring.
+		assert_eq!(
+			indiv_pallet_members::Members::<Test>::get(PEOPLE_MEMBER_IDENTIFIER, key),
+			Some(RingPosition::Suspended)
+		);
+		// The mutation session opened by the offboard is closed again.
+		assert!(
+			indiv_pallet_members::RingsState::<Test>::get(PEOPLE_MEMBER_IDENTIFIER).append_only()
+		);
+	});
+}
+
+#[test]
+fn kickout_suspends_recognized_player() {
+	new_test_ext().execute_with(|| {
+		// Create the people collection first
+		assert_ok!(Members::create_collection(
+			0,
+			PEOPLE_MEMBER_IDENTIFIER,
+			1,
+			RingMode::Flexible,
+			RingExponent::R2e9,
+			None,
+		));
+
+		let player = AccountOrPerson::Account(ALICE);
+
+		// An archived kickable player whose recognition is `Recognized`, backed by a real
+		// person.
+		assert_ok!(indiv_pallet_score::Pallet::<Test>::onboard_for_recognition(&ALICE));
+		let id = People::reserve_new_id();
+		let (key, _sk) = mock_key(1234);
+		assert_ok!(People::recognize_personhood(id, Some(key)));
+		indiv_pallet_score::Participants::<Test>::mutate(&player, |p| {
+			p.as_mut().unwrap().recognition =
+				indiv_pallet_score::Recognition::Recognized { id, newly_recognized: false };
+		});
+		ArchivedPlayers::<Test>::insert(
+			&player,
+			ArchivedPlayer::Kickable { archived_since: 0, first_game: 0 },
+		);
+
+		let kickout_time: u64 = <Test as Config>::NonPlayingKickoutTime::get();
+		System::set_block_number(kickout_time + 1);
+
+		assert_ok!(Game::kickout(RuntimeOrigin::signed(EVE), ALICE));
+
+		assert!(!indiv_pallet_score::Participants::<Test>::contains_key(&player));
+		// The kickout suspended the personhood: the member key is suspended in the people
+		// ring.
+		assert_eq!(
+			indiv_pallet_members::Members::<Test>::get(PEOPLE_MEMBER_IDENTIFIER, key),
+			Some(RingPosition::Suspended)
+		);
+		// The mutation session opened by the kickout is closed again.
+		assert!(
+			indiv_pallet_members::RingsState::<Test>::get(PEOPLE_MEMBER_IDENTIFIER).append_only()
+		);
+	});
+}
+
+#[test]
+fn offboard_fails_when_suspension_fails() {
+	new_test_ext().execute_with(|| {
+		let alice = AccountOrPerson::Account(ALICE);
+
+		let schedule = GameSchedule::<u32, u128> {
+			game_play_time: 25,
+			rounds: 2,
+			max_group_size: 2,
+			..Default::default()
+		};
+		run_game_scenario(schedule, slice::from_ref(&alice), |_player| {
+			Some(vec![BoundedVec::default(), BoundedVec::default()].try_into().unwrap())
+		});
+
+		// Make ALICE `Recognized` with a personal id that does not belong to any person, so
+		// the suspension on offboard fails.
+		indiv_pallet_score::Participants::<Test>::mutate(&alice, |p| {
+			p.as_mut().unwrap().recognition =
+				indiv_pallet_score::Recognition::Recognized { id: 404, newly_recognized: false };
+		});
+
+		let err = Game::offboard(RuntimeOrigin::signed(ALICE)).unwrap_err();
+		assert_eq!(err.error, indiv_pallet_people::Error::<Test>::NotPerson.into());
+	});
+}
+
+#[test]
+fn kickout_fails_when_suspension_fails() {
+	new_test_ext().execute_with(|| {
+		let player = AccountOrPerson::Account(ALICE);
+
+		// An archived kickable player who is `Recognized` with a personal id that does not
+		// belong to any person, so the suspension on kickout fails.
+		assert_ok!(indiv_pallet_score::Pallet::<Test>::onboard_for_recognition(&ALICE));
+		indiv_pallet_score::Participants::<Test>::mutate(&player, |p| {
+			p.as_mut().unwrap().recognition =
+				indiv_pallet_score::Recognition::Recognized { id: 404, newly_recognized: false };
+		});
+		ArchivedPlayers::<Test>::insert(
+			&player,
+			ArchivedPlayer::Kickable { archived_since: 0, first_game: 0 },
+		);
+
+		let kickout_time: u64 = <Test as Config>::NonPlayingKickoutTime::get();
+		System::set_block_number(kickout_time + 1);
+
+		let err = Game::kickout(RuntimeOrigin::signed(EVE), ALICE).unwrap_err();
+		assert_eq!(err.error, indiv_pallet_people::Error::<Test>::NotPerson.into());
+	});
+}
+
+#[test]
 fn game_cancelled_due_to_shuffle_deadline_missed() {
 	new_test_ext().execute_with(|| {
 		// Set up a game that *would* be acceptable to shuffle (2 players; max_group_size = 3).
-		// With MaxGroupSize = 3, GroupsSetting::acceptable_player_count() is true for 2 players.
+		// With max_group_size = 3, GroupsSetting::acceptable_player_count() is true for 2 players.
 		let schedule = GameSchedule::<u32, u128> {
 			game_play_time: 100,
 			rounds: 2,
@@ -3504,18 +3218,14 @@ fn game_cancelled_due_to_shuffle_deadline_missed() {
 		assert_ok!(Game::new_game(&schedule));
 
 		// Register one account player and one person (alias + statement account).
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
 		let alias: Alias = [77u8; 32];
 		let stmt_account = id_to_account(777);
 		assert_ok!(Game::sign_up_with_alias(
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			stmt_account.clone(),
-			AccountAuthority(stmt_account),
+			StatementSignature(stmt_account),
 			None,
 		));
 
@@ -3531,8 +3241,8 @@ fn game_cancelled_due_to_shuffle_deadline_missed() {
 		let shuffle_deadline = GameTimes::<Test>::shuffle_deadline(&schedule);
 		MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs((reg_end + 1) as u64));
 
-		// One on_poll: Registration -> Shuffle (no shuffle work yet).
-		advance_process_with_on_poll_only();
+		// One step: Registration -> Shuffle (no shuffle work yet).
+		advance_process();
 		assert!(crate::Game::<Test>::get().is_some());
 		assert_eq!(
 			crate::Game::<Test>::get().unwrap().state,
@@ -3542,9 +3252,18 @@ fn game_cancelled_due_to_shuffle_deadline_missed() {
 		// Push time beyond shuffle_deadline so shuffles() cancels immediately.
 		MOCK_UNIX_TIME
 			.with(|t| *t.borrow_mut() = Duration::from_secs((shuffle_deadline + 1) as u64));
-		advance_process_with_on_poll_only();
+		advance_process();
 		assert!(crate::Game::<Test>::get().is_some());
 		assert!(matches!(crate::Game::<Test>::get().unwrap().state, GameState::Cancelling { .. }));
+		// The event names the missed deadline, so an operator can tell this cancellation from one
+		// over too few players.
+		System::assert_has_event(
+			Event::GameCancelled {
+				game_index: GameIndex::<Test>::get(),
+				reason: CancelReason::ShuffleDeadlineMissed,
+			}
+			.into(),
+		);
 
 		// Let the Cancelling phase do its cleanup in the next block.
 		advance_process();
@@ -3566,132 +3285,29 @@ fn game_cancelled_due_to_shuffle_deadline_missed() {
 }
 
 #[test]
-fn credibility_flow_deposit_to_recognized_to_archived() {
-	new_test_ext().execute_with(|| {
-		use deposit::DepositStorage;
-
-		// 1 active member yields a personhood threshold of 1.
-		indiv_pallet_members::ActiveMembers::<Test>::insert(PEOPLE_MEMBER_IDENTIFIER, 1);
-
-		let subject_acc = ALICE;
-		let subject = AccountOrPerson::Account(subject_acc);
-
-		// ─────────────────────────────────────────────────────────────────────────────
-		// Game #1 (deposit -> recognized): a single attendance flips personhood,
-		// which triggers Deposit -> Recognized and drops the deposit.
-		// ─────────────────────────────────────────────────────────────────────────────
-		let g1 = GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 1,
-			..Default::default()
-		};
-
-		run_game_scenario(g1, slice::from_ref(&subject), |_p| {
-			// Empty report in a 1‑member group => "attended"
-			Some(
-				vec![BoundedVec::<Report, <Test as Config>::MaxGroupSize>::default()]
-					.try_into()
-					.unwrap(),
-			)
-		});
-
-		// SCORE says the account reached personhood…
-		assert!(Score::reached_personhood(&subject));
-
-		// …and the pallet updated credibility Deposit -> Recognized.
-		let player = Players::<Test>::get(&subject).expect("player should still be stored");
-		match player.credibility {
-			PlayerCredibility::Recognized => {},
-			other => panic!("expected Recognized after reaching personhood, got {other:?}"),
-		}
-
-		// Deposit must be DROPPED (not active, not burned).
-		let ds = DepositStorage::<Test>::get();
-		assert_eq!(ds.active.len(), 0, "deposit should not remain active");
-		assert_eq!(ds.burned.len(), 0, "deposit should not be burned on recognition");
-		assert_eq!(ds.dropped.len(), 1, "deposit should be dropped when recognized");
-
-		// ─────────────────────────────────────────────────────────────────────────────
-		// Games #2+ (recognized -> archived): be absent until SCORE goes to 0.
-		// Since deposit was dropped already, archive must NOT burn anything.
-		// ─────────────────────────────────────────────────────────────────────────────
-		let mut when = 20u32;
-		while let Some(part) = indiv_pallet_score::Participants::<Test>::get(&subject) {
-			if part.score == 0 {
-				break;
-			}
-			let g = GameSchedule::<u32, u128> {
-				game_play_time: when,
-				rounds: 1,
-				max_group_size: 1,
-				..Default::default()
-			};
-			run_game_scenario(g, slice::from_ref(&subject), |_p| None); // absent
-			when += 10;
-		}
-
-		// Now archived and removed from Players.
-		let archived = ArchivedPlayers::<Test>::get(&subject).expect("must be archived");
-		assert!(
-			matches!(archived, ArchivedPlayer::Kickable { .. }),
-			"internally recognized should be Kickable"
-		);
-		assert!(!Players::<Test>::contains_key(&subject));
-
-		// No *new* burns must have happened (deposit was already dropped).
-		let ds2 = DepositStorage::<Test>::get();
-		assert_eq!(ds2.burned.len(), 0, "no burn on archive after deposit was dropped");
-	});
-}
-
-#[test]
 fn credibility_flow_invited_to_recognized_in_score_to_archived() {
 	new_test_ext().execute_with(|| {
-		use deposit::DepositStorage;
-
 		// 1 active member yields a personhood threshold of 1.
 		indiv_pallet_members::ActiveMembers::<Test>::insert(PEOPLE_MEMBER_IDENTIFIER, 1);
 
-		// INVITER has invites; INVITED will use one.
-		const INVITER: AccountId32 = ALICE;
+		// A lite person invites `invited`.
 		let invited = AccountId32::new(*b"ivtd____________________________");
 		let invited_key = AccountOrPerson::Account(invited.clone());
-		let ticket: u64 = 4242;
-		let signature = TestSignature(ticket, invited.encode());
-
-		// Root grants + inviter registers the ticket.
-		assert_ok!(Game::grant_invites(RuntimeOrigin::root(), INVITER, 1));
-		assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(INVITER), ticket));
 
 		// ─────────────────────────────────────────────────────────────────────────────
 		// Game #1 (invited -> recognized in SCORE): a single attendance flips personhood.
-		// NOTE: PlayerCredibility remains Invited in the current implementation.
 		// ─────────────────────────────────────────────────────────────────────────────
 		let g1 = GameSchedule::<u32, u128> {
 			game_play_time: 10,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 
 		run_game_scenario_with_phase(
 			g1,
 			|| {
-				let nonce = frame_system::Account::<Test>::get(&invited).nonce;
-				assert_ok!(exec_invited_tx(
-					invited.clone(),
-					GameAsInvitedData {
-						nonce,
-						inviter: INVITER,
-						ticket,
-						signature: signature.clone()
-					},
-					Call::sign_up_with_invite {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: None
-					}
-				));
+				assert_ok!(sign_up_with_lite_invite(invited.clone()));
 			},
 			|| {
 				let empty = vec![BoundedVec::<Report, <Test as Config>::MaxGroupSize>::default()]
@@ -3710,15 +3326,8 @@ fn credibility_flow_invited_to_recognized_in_score_to_archived() {
 			.credibility;
 		assert!(matches!(cred_now, PlayerCredibility::Invited));
 
-		// Invited players never create deposits.
-		let ds = DepositStorage::<Test>::get();
-		assert_eq!(ds.active.len(), 0);
-		assert_eq!(ds.burned.len(), 0);
-		assert_eq!(ds.dropped.len(), 0);
-
 		// ─────────────────────────────────────────────────────────────────────────────
-		// Games #2+ (to archive): sign up without an invite (no deposit is required
-		// while not archived), then be absent until SCORE hits 0.
+		// Games #2+ (to archive): be absent until SCORE hits 0.
 		// ─────────────────────────────────────────────────────────────────────────────
 		let mut when = 20u32;
 		while let Some(part) = indiv_pallet_score::Participants::<Test>::get(&invited_key) {
@@ -3728,13 +3337,13 @@ fn credibility_flow_invited_to_recognized_in_score_to_archived() {
 			let g = GameSchedule::<u32, u128> {
 				game_play_time: when,
 				rounds: 1,
-				max_group_size: 1,
+				max_group_size: 2,
 				..Default::default()
 			};
 			run_game_scenario_with_phase(
 				g,
 				|| {
-					// Not archived yet -> sign_up_with_account is free of deposit in this pallet.
+					// Not archived yet -> the account signs up with `sign_up_with_account`.
 					assert_ok!(Game::sign_up_with_account(
 						RuntimeOrigin::signed(invited.clone()),
 						DEFAULT_IDENTIFIER_KEY,
@@ -3752,12 +3361,6 @@ fn credibility_flow_invited_to_recognized_in_score_to_archived() {
 		let archived = ArchivedPlayers::<Test>::get(&invited_key).expect("must be archived");
 		assert!(matches!(archived, ArchivedPlayer::Kickable { .. }));
 		assert!(!Players::<Test>::contains_key(&invited_key));
-
-		// Deposits remain untouched for invited flow.
-		let ds2 = DepositStorage::<Test>::get();
-		assert_eq!(ds2.active.len(), 0);
-		assert_eq!(ds2.burned.len(), 0);
-		assert_eq!(ds2.dropped.len(), 0);
 	});
 }
 
@@ -3779,60 +3382,45 @@ fn vote_weight_tracks_current_recognition_and_drops_when_lost() {
 
 		// Small helper: start a 1-round, 2-per-group game, have `reporter_acc` report
 		// "Person" on `target_acc`, and assert that the `yes_person` tally equals `expected_w`.
-		let assert_vote_weight = |game_time: u32,
-		                          reporter_acc: AccountId32,
-		                          target_acc: AccountId32,
-		                          expected_w: u8| {
-			use core::time::Duration;
+		let assert_vote_weight =
+			|game_time: u32, reporter_acc: AccountId32, target_acc: AccountId32, expected_w: u8| {
+				let schedule = GameSchedule::<u32, u128> {
+					game_play_time: game_time,
+					rounds: 1,
+					max_group_size: 2, // reporter and target in the same group
+					..Default::default()
+				};
 
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: game_time,
-				rounds: 1,
-				max_group_size: 2, // reporter and target in the same group
-				..Default::default()
+				// New game + sign-ups.
+				assert_ok!(Game::new_game(&schedule));
+				assert_ok!(sign_up_account(reporter_acc.clone()));
+				assert_ok!(sign_up_with_lite_invite(target_acc.clone()));
+
+				advance_to_reporting_phase(&schedule);
+
+				// Reporter submits a single opinion (there's exactly one peer in the group).
+				let partial: BoundedVec<Report, <Test as Config>::MaxGroupSize> =
+					vec![Report::Person].try_into().unwrap();
+				let full: FullReport<Test> = vec![partial].try_into().unwrap();
+				assert_ok!(Game::report(RuntimeOrigin::signed(reporter_acc.clone()), full));
+
+				// Check immediate tallies (before PlayerProcess resets them).
+				let info = Players::<Test>::get(AccountOrPerson::Account(target_acc.clone()))
+					.expect("target must be registered");
+				assert_eq!(
+					info.yes_person, expected_w,
+					"reporter should contribute exactly the expected vote weight"
+				);
+
+				// Finish the game so we can start another one.
+				let rep_end = GameTimes::<Test>::reporting_end(&schedule);
+				MOCK_UNIX_TIME
+					.with(|t| *t.borrow_mut() = Duration::from_secs((rep_end + 1) as u64));
+				advance_process(); // reporting -> player process
+				advance_process(); // step1 -> step2
+				advance_process(); // step2 -> step3
+				advance_process(); // step3 -> done
 			};
-
-			// New game + sign-ups.
-			assert_ok!(Game::new_game(&schedule));
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(reporter_acc.clone()),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(target_acc.clone()),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
-
-			// Fast-forward to Reporting.
-			let reg_end = GameTimes::<Test>::registration_end(&schedule);
-			MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs((reg_end + 1) as u64));
-			advance_process(); // registration -> shuffle
-			advance_process(); // shuffle -> reporting
-
-			// Reporter submits a single opinion (there's exactly one peer in the group).
-			let partial: BoundedVec<Report, <Test as Config>::MaxGroupSize> =
-				vec![Report::Person].try_into().unwrap();
-			let full: FullReport<Test> = vec![partial].try_into().unwrap();
-			assert_ok!(Game::report(RuntimeOrigin::signed(reporter_acc.clone()), full));
-
-			// Check immediate tallies (before PlayerProcess resets them).
-			let info = Players::<Test>::get(AccountOrPerson::Account(target_acc.clone()))
-				.expect("target must be registered");
-			assert_eq!(
-				info.yes_person, expected_w,
-				"reporter should contribute exactly the expected vote weight"
-			);
-
-			// Finish the game so we can start another one.
-			let rep_end = GameTimes::<Test>::reporting_end(&schedule);
-			MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs((rep_end + 1) as u64));
-			advance_process(); // reporting -> player process
-			advance_process(); // step1 -> step2
-			advance_process(); // step2 -> step3
-			advance_process(); // step3 -> done
-		};
 
 		// ─────────────────────────────────────────────────────────────────────────────
 		// Scenario 1: NOT recognized => candidate weight.
@@ -3856,7 +3444,7 @@ fn vote_weight_tracks_current_recognition_and_drops_when_lost() {
 		let mut sched = GameSchedule::<u32, u128> {
 			game_play_time: t,
 			rounds: 1,
-			max_group_size: 1, // single-player "group" => empty report is valid attendance
+			max_group_size: 2, // single-player "group" => empty report is valid attendance
 			..Default::default()
 		};
 		let empty_full_report: FullReport<Test> =
@@ -3922,14 +3510,14 @@ fn vote_weight_tracks_current_recognition_and_drops_when_lost() {
 		let down1 = GameSchedule::<u32, u128> {
 			game_play_time: 1_100,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 		run_game_scenario(down1, slice::from_ref(&reporter), |_p| None); // 1st absence
 		let down2 = GameSchedule::<u32, u128> {
 			game_play_time: 1_110,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 		run_game_scenario(down2, slice::from_ref(&reporter), |_p| None); // 2nd absence → suspended
@@ -3983,27 +3571,14 @@ fn statement_allowance_for_account_players() {
 		assert_ok!(Game::new_game(&schedule1));
 
 		// Player 1 (ALICE) signs up - allowance should increase
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
 		assert_eq!(get_allowance(ALICE), expected_allowance);
 
 		// Player 2 (BOB) signs up - allowance should increase
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(BOB),
-			DEFAULT_IDENTIFIER_KEY,
-			None
-		));
+		assert_ok!(sign_up_with_lite_invite(BOB));
 		assert_eq!(get_allowance(BOB), expected_allowance);
 
-		// Move to reporting phase
-		let registration_ends = GameTimes::<Test>::registration_end(&schedule1);
-		MOCK_UNIX_TIME
-			.with(|t| *t.borrow_mut() = Duration::from_secs((registration_ends + 1) as u64));
-		advance_process(); // registration -> shuffle
-		advance_process(); // shuffle -> reporting
+		advance_to_reporting_phase(&schedule1);
 
 		// ALICE does NOT report (will be absent)
 		// BOB reports (will attend)
@@ -4052,7 +3627,7 @@ fn statement_allowance_for_account_players() {
 		let schedule2 = GameSchedule::<u32, u128> {
 			game_play_time: 25,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 
@@ -4070,12 +3645,7 @@ fn statement_allowance_for_account_players() {
 			"BOB allowance should not double after signing up for game 2"
 		);
 
-		// Move to reporting phase
-		let registration_ends2 = GameTimes::<Test>::registration_end(&schedule2);
-		MOCK_UNIX_TIME
-			.with(|t| *t.borrow_mut() = Duration::from_secs((registration_ends2 + 1) as u64));
-		advance_process(); // registration -> shuffle
-		advance_process(); // shuffle -> reporting
+		advance_to_reporting_phase(&schedule2);
 
 		// BOB does NOT report this time (will be absent and eventually archived)
 		// Finish game 2
@@ -4101,7 +3671,7 @@ fn statement_allowance_for_account_players() {
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: game_time,
 				rounds: 1,
-				max_group_size: 1,
+				max_group_size: 2,
 				..Default::default()
 			};
 
@@ -4139,15 +3709,6 @@ fn statement_allowance_for_alias_players() {
 				.try_into()
 				.unwrap();
 
-		let advance_to_reporting = |schedule: &GameSchedule<u32, u128>| {
-			let registration_ends = GameTimes::<Test>::registration_end(schedule);
-			MOCK_UNIX_TIME.with(|t| {
-				*t.borrow_mut() = Duration::from_secs((registration_ends + 1) as u64);
-			});
-			advance_process(); // registration -> shuffle
-			advance_process(); // shuffle -> reporting
-		};
-
 		let finish_game = |schedule: &GameSchedule<u32, u128>| {
 			let report_ends = GameTimes::<Test>::reporting_end(schedule);
 			MOCK_UNIX_TIME
@@ -4168,7 +3729,7 @@ fn statement_allowance_for_alias_players() {
 		let schedule1 = GameSchedule::<u32, u128> {
 			game_play_time: 10,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 
@@ -4177,13 +3738,13 @@ fn statement_allowance_for_alias_players() {
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			stmt_account_1.clone(),
-			AccountAuthority(stmt_account_1.clone()),
+			StatementSignature(stmt_account_1.clone()),
 			None,
 		));
 		assert_eq!(get_allowance(&stmt_account_1), expected_allowance);
 		assert_eq!(get_allowance(&stmt_account_2), zero_allowance);
 
-		advance_to_reporting(&schedule1);
+		advance_to_reporting_phase(&schedule1);
 		assert_ok!(Game::report(runtime_origin_for_alias(&alias), empty_report.clone()));
 		finish_game(&schedule1);
 
@@ -4196,7 +3757,7 @@ fn statement_allowance_for_alias_players() {
 		let schedule2 = GameSchedule::<u32, u128> {
 			game_play_time: 25,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 
@@ -4205,12 +3766,12 @@ fn statement_allowance_for_alias_players() {
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			stmt_account_1.clone(),
-			AccountAuthority(stmt_account_1.clone()),
+			StatementSignature(stmt_account_1.clone()),
 			None,
 		));
 		assert_eq!(get_allowance(&stmt_account_1), expected_allowance);
 
-		advance_to_reporting(&schedule2);
+		advance_to_reporting_phase(&schedule2);
 		assert_ok!(Game::report(runtime_origin_for_alias(&alias), empty_report.clone()));
 		finish_game(&schedule2);
 
@@ -4223,7 +3784,7 @@ fn statement_allowance_for_alias_players() {
 		let schedule3 = GameSchedule::<u32, u128> {
 			game_play_time: 40,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 
@@ -4232,13 +3793,13 @@ fn statement_allowance_for_alias_players() {
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			stmt_account_2.clone(),
-			AccountAuthority(stmt_account_2.clone()),
+			StatementSignature(stmt_account_2.clone()),
 			None,
 		));
 		assert_eq!(get_allowance(&stmt_account_1), zero_allowance);
 		assert_eq!(get_allowance(&stmt_account_2), expected_allowance);
 
-		advance_to_reporting(&schedule3);
+		advance_to_reporting_phase(&schedule3);
 		assert_ok!(Game::report(runtime_origin_for_alias(&alias), empty_report.clone()));
 		finish_game(&schedule3);
 
@@ -4251,7 +3812,7 @@ fn statement_allowance_for_alias_players() {
 		let schedule4 = GameSchedule::<u32, u128> {
 			game_play_time: 55,
 			rounds: 1,
-			max_group_size: 1,
+			max_group_size: 2,
 			..Default::default()
 		};
 
@@ -4260,12 +3821,12 @@ fn statement_allowance_for_alias_players() {
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			stmt_account_2.clone(),
-			AccountAuthority(stmt_account_2.clone()),
+			StatementSignature(stmt_account_2.clone()),
 			None,
 		));
 		assert_eq!(get_allowance(&stmt_account_2), expected_allowance);
 
-		advance_to_reporting(&schedule4);
+		advance_to_reporting_phase(&schedule4);
 		// No report => absent.
 		finish_game(&schedule4);
 
@@ -4291,7 +3852,7 @@ fn build_report_with_opinion(
 		GameState::Reporting { player_count } => player_count,
 		_ => panic!("game must be in Reporting state"),
 	};
-	let groups = GroupsSetting { max_per_group: game.max_group_size, player_count };
+	let groups = GroupsSetting { full_group_size: game.max_group_size, player_count };
 	let mut full = Vec::new();
 	for round in 0..game.rounds {
 		let reporter_idx = reporter_indices[round as usize];
@@ -4309,13 +3870,16 @@ fn build_report_with_opinion(
 	full.try_into().expect("fits MaxRounds")
 }
 
-/// Advance through registration and the full shuffle phase, stopping in Reporting.
+/// Advance through registration and the full shuffle phase to the start of the game.
 fn advance_to_reporting_phase(schedule: &GameSchedule<u32, u128>) {
 	let reg_end = GameTimes::<Test>::registration_end(schedule);
 	MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs((reg_end + 1) as u64));
 	advance_process(); // registration -> shuffle
 	advance_process(); // shuffle -> reporting (steps 1-4)
 	assert!(matches!(crate::Game::<Test>::get().unwrap().state, GameState::Reporting { .. }));
+	// Reports are accepted from the start of the game.
+	let game_play_time = GameTimes::<Test>::game_play_time(schedule);
+	MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs(game_play_time.into()));
 }
 
 #[test]
@@ -4328,16 +3892,8 @@ fn early_enactment_attended_when_group_saturates_yes() {
 			..Default::default()
 		};
 		assert_ok!(Game::new_game(&schedule));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(BOB),
-			DEFAULT_IDENTIFIER_KEY,
-			None
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
+		assert_ok!(sign_up_with_lite_invite(BOB));
 		advance_to_reporting_phase(&schedule);
 
 		// Each player has exactly one co-player in the single round.
@@ -4371,11 +3927,7 @@ fn early_enactment_not_attended_without_own_report() {
 		};
 		assert_ok!(Game::new_game(&schedule));
 		for acc in [ALICE, BOB, CHARLIE] {
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(acc),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(acc));
 		}
 		advance_to_reporting_phase(&schedule);
 
@@ -4419,11 +3971,7 @@ fn early_enactment_pending_with_partial_votes() {
 		};
 		assert_ok!(Game::new_game(&schedule));
 		for acc in [ALICE, BOB, CHARLIE, DAVE] {
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(acc),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(acc));
 		}
 		advance_to_reporting_phase(&schedule);
 
@@ -4467,7 +4015,7 @@ fn pending_attendance_counts_registered_only() {
 		for acc in [ALICE, BOB, CHARLIE] {
 			let p = Players::<Test>::get(AccountOrPerson::Account(acc))
 				.expect("player still in Players after game 1");
-			assert!(!p.registered);
+			assert_eq!(p.registration, PlayerRegistration::NotRegistered);
 		}
 
 		// Game 2: only DAVE and EVE sign up. The three non-registered players linger
@@ -4479,16 +4027,8 @@ fn pending_attendance_counts_registered_only() {
 			..Default::default()
 		};
 		assert_ok!(Game::new_game(&schedule2));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(DAVE),
-			DEFAULT_IDENTIFIER_KEY,
-			None
-		));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(EVE),
-			DEFAULT_IDENTIFIER_KEY,
-			None
-		));
+		assert_ok!(sign_up_with_lite_invite(DAVE));
+		assert_ok!(sign_up_with_lite_invite(EVE));
 		advance_to_reporting_phase(&schedule2);
 
 		assert_eq!(crate::Game::<Test>::get().unwrap().pending_attendance, 2);
@@ -4505,16 +4045,8 @@ fn reporting_ends_early_when_all_attendance_determined() {
 			..Default::default()
 		};
 		assert_ok!(Game::new_game(&schedule));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(BOB),
-			DEFAULT_IDENTIFIER_KEY,
-			None
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
+		assert_ok!(sign_up_with_lite_invite(BOB));
 		advance_to_reporting_phase(&schedule);
 
 		let report_ends = GameTimes::<Test>::reporting_end(&schedule);
@@ -4558,48 +4090,421 @@ fn reporting_ends_early_when_all_attendance_determined() {
 	});
 }
 
+/// Runs `setup` and commits its storage, as the blocks before a step do.
+///
+/// A `clear` with a limit removes every uncommitted entry in one pass. The limit therefore only
+/// applies to committed entries.
+fn committed_ext(setup: impl FnOnce()) -> sp_io::TestExternalities {
+	let mut ext = new_test_ext();
+	ext.execute_with(setup);
+	ext.commit_all().expect("the test storage commits");
+	ext
+}
+
+/// Puts game 0 in step 2 of the player process, with `index_entries` entries in `IndexToPlayer`
+/// and `player_entries` entries in `PlayerToIndex`.
+fn put_step2_game(index_entries: u32, player_entries: u32) {
+	// Matches `mock::Test`'s `Config::MaxRounds = ConstUint<10>`.
+	let rounds = 10u8;
+	let player = |i: u32| {
+		let mut alias = [0u8; 32];
+		let i_bytes = i.to_le_bytes();
+		alias[..i_bytes.len()].copy_from_slice(&i_bytes);
+		AccountOrPerson::<AccountId32>::Person(alias)
+	};
+	for i in 0..index_entries {
+		IndexToPlayer::<Test>::insert((0u8, i), player(i));
+	}
+	for i in 0..player_entries {
+		let indices = BoundedVec::try_from(vec![i; rounds as usize]).expect("rounds within bound");
+		PlayerToIndex::<Test>::insert(player(i), indices);
+	}
+
+	crate::Game::<Test>::put(GameInfo {
+		index: 0,
+		registration_ends: 0,
+		shuffle_deadline: 0,
+		game_date: 0,
+		report_ends: 0,
+		state: GameState::PlayerProcess { step: PlayerProcessStep::Step2ClearIndices },
+		max_group_size: <Test as Config>::MaxGroupSize::get(),
+		rounds,
+		pending_attendance: 0,
+		airdrops_scheduled: 0,
+		tenure_claim_opens: 0,
+	});
+}
+
+/// The weight of a step 2 call that clears `chunks` chunks.
+fn step2_weight(chunks: u64) -> Weight {
+	<MockWeightInfo as WeightInfo>::player_process_step2().saturating_add(
+		<MockWeightInfo as WeightInfo>::player_process_step2_inner_loop().saturating_mul(chunks),
+	)
+}
+
+/// Step 2 charges its base weight once. A chunk after the first costs the chunk weight only.
 #[test]
 fn player_process_step2_uses_marginal_weight_for_follow_up_chunks() {
-	new_test_ext().execute_with(|| {
-		// Matches `mock::Test`'s `Config::MaxRounds = ConstUint<10>`.
-		let rounds = 10u8;
-		for i in 0..(PLAYER_PROCESS_STEP2_CHUNK + 1) {
-			let mut alias = [0u8; 32];
-			let i_bytes = i.to_le_bytes();
-			alias[..i_bytes.len()].copy_from_slice(&i_bytes);
-			let account_or_person = AccountOrPerson::Person(alias);
-
-			let indices =
-				BoundedVec::try_from(vec![i; rounds as usize]).expect("rounds within bound");
-			PlayerToIndex::<Test>::insert(&account_or_person, indices);
-			IndexToPlayer::<Test>::insert((0u8, i), &account_or_person);
-		}
-
-		crate::Game::<Test>::put(GameInfo {
-			index: 0,
-			registration_ends: 0,
-			shuffle_deadline: 0,
-			game_date: 0,
-			report_ends: 0,
-			state: GameState::PlayerProcess { step: PlayerProcessStep::Step2ClearIndices },
-			max_group_size: <Test as Config>::MaxGroupSize::get(),
-			rounds,
-			pending_attendance: 0,
-			airdrops_scheduled: 0,
-		});
-
-		let first_chunk_weight = <MockWeightInfo as WeightInfo>::player_process_step2();
-		let marginal_chunk_weight =
-			<MockWeightInfo as WeightInfo>::player_process_step2_inner_loop();
-		let mut meter =
-			WeightMeter::with_limit(first_chunk_weight.saturating_add(marginal_chunk_weight));
+	// One entry more than a chunk holds needs a second chunk.
+	let entries = PLAYER_PROCESS_STEP2_CHUNK + 1;
+	committed_ext(|| put_step2_game(entries, entries)).execute_with(|| {
+		let mut meter = WeightMeter::with_limit(step2_weight(2));
 
 		Game::player_process_step2(&mut meter);
 
 		assert!(crate::Game::<Test>::get().is_none());
 		assert_eq!(IndexToPlayer::<Test>::iter().count(), 0);
 		assert_eq!(PlayerToIndex::<Test>::iter().count(), 0);
+		assert_eq!(meter.consumed(), step2_weight(2));
 	});
+}
+
+/// Step 2 clears every chunk of each index map that its weight covers.
+///
+/// The test commits the entries before the step. A `clear` with a limit removes every uncommitted
+/// entry in one pass, so the limit only applies to committed entries.
+#[test]
+fn player_process_step2_clears_every_chunk_its_weight_covers() {
+	let entries = 3 * PLAYER_PROCESS_STEP2_CHUNK;
+	committed_ext(|| put_step2_game(entries, entries)).execute_with(|| {
+		// The meter covers 10 chunks. The entries need 3.
+		let mut meter = WeightMeter::with_limit(step2_weight(10));
+
+		Game::player_process_step2(&mut meter);
+
+		assert_eq!(IndexToPlayer::<Test>::iter().count(), 0, "`IndexToPlayer` entries left");
+		assert_eq!(PlayerToIndex::<Test>::iter().count(), 0, "`PlayerToIndex` entries left");
+		assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+	});
+}
+
+/// Step 2 charges the chunks of the longest map and refunds the rest of its budget.
+#[test]
+fn player_process_step2_charges_the_chunks_it_clears() {
+	// 250 entries need 3 chunks. The shorter map does not add to the charge. Each map is the
+	// longer map in one case.
+	for (index_entries, player_entries) in [(250, 30), (30, 250)] {
+		committed_ext(|| put_step2_game(index_entries, player_entries)).execute_with(|| {
+			let mut meter = WeightMeter::with_limit(step2_weight(10));
+
+			Game::player_process_step2(&mut meter);
+
+			assert_eq!(meter.consumed(), step2_weight(3));
+			assert_eq!(IndexToPlayer::<Test>::iter().count(), 0);
+			assert_eq!(PlayerToIndex::<Test>::iter().count(), 0);
+			assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+		});
+	}
+}
+
+/// The game continues while one map still holds entries, also when the other map is empty.
+#[test]
+fn player_process_step2_stops_at_the_chunks_its_weight_covers() {
+	let mut ext = committed_ext(|| put_step2_game(300, 30));
+	ext.execute_with(|| {
+		let mut meter = WeightMeter::with_limit(step2_weight(2));
+
+		Game::player_process_step2(&mut meter);
+
+		assert_eq!(meter.consumed(), step2_weight(2));
+		assert_eq!(IndexToPlayer::<Test>::iter().count(), 100);
+		assert_eq!(PlayerToIndex::<Test>::iter().count(), 0);
+		assert_eq!(
+			crate::Game::<Test>::get().expect("the game continues").state,
+			GameState::PlayerProcess { step: PlayerProcessStep::Step2ClearIndices }
+		);
+	});
+	// The next call runs in a later block.
+	ext.commit_all().expect("the test storage commits");
+
+	ext.execute_with(|| {
+		let mut meter = WeightMeter::with_limit(step2_weight(10));
+
+		Game::player_process_step2(&mut meter);
+
+		assert_eq!(meter.consumed(), step2_weight(1));
+		assert_eq!(IndexToPlayer::<Test>::iter().count(), 0);
+		assert_eq!(PlayerToIndex::<Test>::iter().count(), 0);
+		assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+	});
+}
+
+/// A second step 2 call in a block walks the keys that the first call removed. It charges the
+/// walk, clears nothing more and does not end the game.
+#[test]
+fn player_process_step2_makes_no_progress_in_a_second_call_of_a_block() {
+	let mut ext = committed_ext(|| put_step2_game(300, 30));
+	ext.execute_with(|| {
+		for _ in 0..2 {
+			let mut meter = WeightMeter::with_limit(step2_weight(2));
+
+			Game::player_process_step2(&mut meter);
+
+			assert_eq!(meter.consumed(), step2_weight(2));
+			assert_eq!(IndexToPlayer::<Test>::iter().count(), 100);
+			assert_eq!(PlayerToIndex::<Test>::iter().count(), 0);
+			assert!(crate::Game::<Test>::get().is_some(), "the game continues");
+		}
+	});
+	// The next call runs in a later block.
+	ext.commit_all().expect("the test storage commits");
+
+	ext.execute_with(|| {
+		let mut meter = WeightMeter::with_limit(step2_weight(2));
+
+		Game::player_process_step2(&mut meter);
+
+		assert_eq!(meter.consumed(), step2_weight(1));
+		assert_eq!(IndexToPlayer::<Test>::iter().count(), 0);
+		assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+	});
+}
+
+/// Step 2 ends the game in the call that clears the last entries, also when the entries use the
+/// whole limit.
+#[test]
+fn player_process_step2_ends_the_game_when_the_entries_fill_its_chunks() {
+	committed_ext(|| put_step2_game(200, 200)).execute_with(|| {
+		let mut meter = WeightMeter::with_limit(step2_weight(2));
+
+		Game::player_process_step2(&mut meter);
+
+		assert_eq!(meter.consumed(), step2_weight(2));
+		assert_eq!(IndexToPlayer::<Test>::iter().count(), 0);
+		assert_eq!(PlayerToIndex::<Test>::iter().count(), 0);
+		assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+	});
+}
+
+#[test]
+fn player_process_step2_clears_nothing_below_the_weight_of_one_chunk() {
+	// One unit short of a chunk, in either weight component.
+	for shortfall in [Weight::from_parts(1, 0), Weight::from_parts(0, 1)] {
+		committed_ext(|| put_step2_game(100, 100)).execute_with(|| {
+			let mut meter = WeightMeter::with_limit(step2_weight(1).saturating_sub(shortfall));
+
+			Game::player_process_step2(&mut meter);
+
+			assert_eq!(meter.consumed(), step2_weight(0));
+			assert_eq!(IndexToPlayer::<Test>::iter().count(), 100);
+			assert_eq!(PlayerToIndex::<Test>::iter().count(), 100);
+			assert!(crate::Game::<Test>::get().is_some(), "the game continues");
+		});
+	}
+}
+
+#[test]
+fn player_process_step2_charges_one_chunk_for_empty_maps() {
+	committed_ext(|| put_step2_game(0, 0)).execute_with(|| {
+		let mut meter = WeightMeter::with_limit(step2_weight(10));
+
+		Game::player_process_step2(&mut meter);
+
+		assert_eq!(meter.consumed(), step2_weight(1));
+		assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+	});
+}
+
+#[test]
+fn affordable_chunks_follow_the_scarcer_weight_component() {
+	let chunk_weight = Weight::from_parts(100, 10);
+	let mut meter = WeightMeter::with_limit(Weight::from_parts(1_000, 70));
+	// The ref time covers 10 chunks. The proof size covers 7.
+	assert_eq!(Game::affordable_chunks(&meter, chunk_weight), 7);
+
+	// The consumed weight is not available: 45 of proof size cover 4 chunks.
+	meter.consume(Weight::from_parts(0, 25));
+	assert_eq!(Game::affordable_chunks(&meter, chunk_weight), 4);
+
+	// A component that a chunk does not use does not bound the count.
+	assert_eq!(Game::affordable_chunks(&meter, Weight::from_parts(100, 0)), 10);
+	assert_eq!(Game::affordable_chunks(&meter, Weight::from_parts(1_001, 0)), 0);
+}
+
+#[test]
+fn affordable_chunks_stop_at_the_operation_bound() {
+	let chunk_weight = Weight::from_parts(1, 1);
+	let bound = u64::from(OP_UPPER_BOUND);
+	let below = WeightMeter::with_limit(Weight::from_parts(bound - 1, bound - 1));
+	assert_eq!(Game::affordable_chunks(&below, chunk_weight), OP_UPPER_BOUND - 1);
+	let above = WeightMeter::with_limit(Weight::from_parts(bound + 1, bound + 1));
+	assert_eq!(Game::affordable_chunks(&above, chunk_weight), OP_UPPER_BOUND);
+	// A count that does not fit `u32`.
+	assert_eq!(Game::affordable_chunks(&WeightMeter::new(), chunk_weight), OP_UPPER_BOUND);
+	// A chunk without weight is not bounded by the meter.
+	assert_eq!(
+		Game::affordable_chunks(&WeightMeter::with_limit(Weight::zero()), Weight::zero()),
+		OP_UPPER_BOUND
+	);
+}
+
+#[test]
+fn chunked_clear_charges_the_chunks_it_walks_within_its_limit() {
+	let removal =
+		sp_io::MultiRemovalResults { maybe_cursor: None, backend: 250, unique: 250, loops: 250 };
+
+	assert_eq!(ChunkedClear::from_removals(slice::from_ref(&removal), 100, 3).chunks, 3);
+	assert_eq!(ChunkedClear::from_removals(slice::from_ref(&removal), 100, 4).chunks, 3);
+}
+
+/// An implementation of `clear_game_credits` outside this pallet can walk more keys than the
+/// limit. The overrun panics in debug builds. A release build logs it and charges every chunk
+/// that the clear walked.
+#[test]
+fn chunked_clear_reports_a_walk_past_its_limit() {
+	let removal =
+		sp_io::MultiRemovalResults { maybe_cursor: None, backend: 250, unique: 250, loops: 250 };
+
+	let result =
+		std::panic::catch_unwind(|| ChunkedClear::from_removals(slice::from_ref(&removal), 100, 2));
+
+	#[cfg(debug_assertions)]
+	assert!(result.is_err());
+	#[cfg(not(debug_assertions))]
+	assert_eq!(result.unwrap().chunks, 3);
+}
+
+/// Puts game 0 in the shuffle drain of a cancellation, with `recognized` entries in
+/// `ShuffleRecognized` and `not_recognized` entries in `ShuffleNotRecognized`. The game has no
+/// player.
+fn put_cancelling_game(recognized: u32, not_recognized: u32) {
+	let player = AccountOrPerson::<AccountId32>::Account(ALICE);
+	for i in 0..recognized {
+		let key = sp_io::hashing::blake2_256(&i.to_le_bytes());
+		crate::ShuffleRecognized::<Test>::insert(0u8, key, &player);
+	}
+	for i in 0..not_recognized {
+		let key = sp_io::hashing::blake2_256(&i.to_le_bytes());
+		crate::ShuffleNotRecognized::<Test>::insert(0u8, key, &player);
+	}
+
+	crate::Game::<Test>::put(GameInfo {
+		index: 0,
+		registration_ends: 0,
+		shuffle_deadline: 0,
+		game_date: 0,
+		report_ends: 0,
+		state: GameState::Cancelling { step: CancellingStep::Step1DrainShuffle },
+		max_group_size: <Test as Config>::MaxGroupSize::get(),
+		rounds: 1,
+		pending_attendance: 0,
+		airdrops_scheduled: 0,
+		tenure_claim_opens: 0,
+	});
+}
+
+/// The weight of a cancelling call that clears `chunks` shuffle chunks.
+fn shuffle_drain_weight(chunks: u64) -> Weight {
+	<MockWeightInfo as WeightInfo>::process_cancelling().saturating_add(
+		<MockWeightInfo as WeightInfo>::process_cancelling_step_shuffle().saturating_mul(chunks),
+	)
+}
+
+/// The weight of the player drain iteration that finds no player and ends the cancellation.
+fn last_player_drain_weight() -> Weight {
+	<MockWeightInfo as WeightInfo>::process_cancelling_step_player(1)
+}
+
+/// The cancellation charges the shuffle chunks of the longest map, then drains the players in the
+/// same call.
+#[test]
+fn process_cancelling_charges_the_shuffle_chunks_it_clears() {
+	// 250 entries need 3 chunks. The shorter map does not add to the charge.
+	committed_ext(|| put_cancelling_game(250, 30)).execute_with(|| {
+		let mut meter = WeightMeter::with_limit(
+			shuffle_drain_weight(10).saturating_add(last_player_drain_weight()),
+		);
+
+		Game::process_cancelling(&mut meter);
+
+		assert_eq!(
+			meter.consumed(),
+			shuffle_drain_weight(3).saturating_add(last_player_drain_weight())
+		);
+		assert_eq!(crate::ShuffleRecognized::<Test>::iter().count(), 0);
+		assert_eq!(crate::ShuffleNotRecognized::<Test>::iter().count(), 0);
+		assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+	});
+}
+
+/// The shuffle drain continues while one map still holds entries, also when the other map is
+/// empty.
+#[test]
+fn process_cancelling_stops_at_the_shuffle_chunks_its_weight_covers() {
+	let mut ext = committed_ext(|| put_cancelling_game(30, 300));
+	ext.execute_with(|| {
+		let mut meter = WeightMeter::with_limit(shuffle_drain_weight(2));
+
+		Game::process_cancelling(&mut meter);
+
+		assert_eq!(meter.consumed(), shuffle_drain_weight(2));
+		assert_eq!(crate::ShuffleRecognized::<Test>::iter().count(), 0);
+		assert_eq!(crate::ShuffleNotRecognized::<Test>::iter().count(), 100);
+		assert_eq!(
+			crate::Game::<Test>::get().expect("the game continues").state,
+			GameState::Cancelling { step: CancellingStep::Step1DrainShuffle }
+		);
+	});
+	// The next call runs in a later block.
+	ext.commit_all().expect("the test storage commits");
+
+	ext.execute_with(|| {
+		let mut meter = WeightMeter::with_limit(
+			shuffle_drain_weight(10).saturating_add(last_player_drain_weight()),
+		);
+
+		Game::process_cancelling(&mut meter);
+
+		assert_eq!(
+			meter.consumed(),
+			shuffle_drain_weight(1).saturating_add(last_player_drain_weight())
+		);
+		assert_eq!(crate::ShuffleRecognized::<Test>::iter().count(), 0);
+		assert_eq!(crate::ShuffleNotRecognized::<Test>::iter().count(), 0);
+		assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+	});
+}
+
+/// A call that clears the last shuffle entries and has no weight left stores the player drain as
+/// the next step.
+#[test]
+fn process_cancelling_stores_the_player_drain_when_the_shuffle_drain_ends() {
+	committed_ext(|| put_cancelling_game(250, 30)).execute_with(|| {
+		let mut meter = WeightMeter::with_limit(shuffle_drain_weight(3));
+
+		Game::process_cancelling(&mut meter);
+
+		assert_eq!(meter.consumed(), shuffle_drain_weight(3));
+		assert_eq!(crate::ShuffleRecognized::<Test>::iter().count(), 0);
+		assert_eq!(crate::ShuffleNotRecognized::<Test>::iter().count(), 0);
+		assert_eq!(
+			crate::Game::<Test>::get().expect("the game continues").state,
+			GameState::Cancelling {
+				step: CancellingStep::Step2DrainPlayers { last_iteration: None }
+			}
+		);
+	});
+}
+
+#[test]
+fn process_cancelling_clears_nothing_below_the_weight_of_one_shuffle_chunk() {
+	// One unit short of a chunk, in either weight component.
+	for shortfall in [Weight::from_parts(1, 0), Weight::from_parts(0, 1)] {
+		committed_ext(|| put_cancelling_game(100, 100)).execute_with(|| {
+			let mut meter =
+				WeightMeter::with_limit(shuffle_drain_weight(1).saturating_sub(shortfall));
+
+			Game::process_cancelling(&mut meter);
+
+			assert_eq!(meter.consumed(), shuffle_drain_weight(0));
+			assert_eq!(crate::ShuffleRecognized::<Test>::iter().count(), 100);
+			assert_eq!(crate::ShuffleNotRecognized::<Test>::iter().count(), 100);
+			assert_eq!(
+				crate::Game::<Test>::get().expect("the game continues").state,
+				GameState::Cancelling { step: CancellingStep::Step1DrainShuffle }
+			);
+		});
+	}
 }
 
 #[test]
@@ -4621,14 +4526,10 @@ fn vote_weight_snapshotted_during_shuffle() {
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			stmt_acc.clone(),
-			AccountAuthority(stmt_acc),
+			StatementSignature(stmt_acc),
 			None,
 		));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
 		advance_to_reporting_phase(&schedule);
 
 		let alias_info = Players::<Test>::get(AccountOrPerson::Person(alias)).unwrap();
@@ -4658,19 +4559,11 @@ fn expected_max_vote_weight_is_sum_over_coplayers() {
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			stmt_acc.clone(),
-			AccountAuthority(stmt_acc),
+			StatementSignature(stmt_acc),
 			None,
 		));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(BOB),
-			DEFAULT_IDENTIFIER_KEY,
-			None
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
+		assert_ok!(sign_up_with_lite_invite(BOB));
 		advance_to_reporting_phase(&schedule);
 
 		// 3 players in one group, 2 rounds. Every player's co-players are always
@@ -4724,23 +4617,19 @@ fn expected_max_vote_weight_matches_per_member_oracle_multi_group() {
 				runtime_origin_for_alias(&alias),
 				DEFAULT_IDENTIFIER_KEY,
 				stmt_acc.clone(),
-				AccountAuthority(stmt_acc),
+				StatementSignature(stmt_acc),
 				None,
 			));
 		}
 		// Candidates: account players (snapshot = CandidateVoteWeight).
 		for i in 0..CANDIDATES {
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(id_to_account(i)),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(id_to_account(i)));
 		}
 
 		advance_to_reporting_phase(&schedule);
 
 		// The scenario must span more than one group, otherwise group membership is trivial.
-		let groups = GroupsSetting { max_per_group: max_group_size, player_count };
+		let groups = GroupsSetting { full_group_size: max_group_size, player_count };
 		assert!(groups.number_of_group() >= 2, "test must span multiple groups");
 
 		// Oracle: recompute every player's expected weight from the actual co-players, exactly as
@@ -4791,15 +4680,11 @@ fn reporter_vote_weight_read_from_stored_snapshot() {
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
 			stmt_acc.clone(),
-			AccountAuthority(stmt_acc),
+			StatementSignature(stmt_acc),
 			None,
 		));
 		// Account-based target.
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
 		advance_to_reporting_phase(&schedule);
 
 		let alias_key = AccountOrPerson::Person(alias);
@@ -4859,7 +4744,7 @@ fn expected_max_vote_weight_does_not_truncate() {
 				runtime_origin_for_alias(&alias),
 				DEFAULT_IDENTIFIER_KEY,
 				stmt_acc.clone(),
-				AccountAuthority(stmt_acc),
+				StatementSignature(stmt_acc),
 				None,
 			));
 			aliases.push(alias);
@@ -4896,11 +4781,7 @@ fn report_post_dispatch_refunds_unused_weight() {
 		};
 		assert_ok!(Game::new_game(&schedule));
 		for acc in [ALICE, BOB, CHARLIE, DAVE] {
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(acc),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(acc));
 		}
 		advance_to_reporting_phase(&schedule);
 
@@ -5020,28 +4901,29 @@ mod cancel_game {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: Default::default(),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(ALICE));
 			let game = crate::Game::<Test>::get().expect("game exists");
 			assert!(matches!(game.state, GameState::Registration { .. }));
 
 			assert_ok!(Game::cancel_game(RuntimeOrigin::root()));
 
-			// Game stays in storage with state flipped to `Cancelling`; the
-			// per-player cleanup runs on subsequent blocks via on_poll.
+			// Game stays in storage with state flipped to `Cancelling`. The
+			// per-player cleanup runs on subsequent blocks via `advance_cancelling` steps.
 			let game = crate::Game::<Test>::get().expect("game still in storage");
 			assert!(matches!(game.state, GameState::Cancelling { .. }));
 			let player = AccountOrPerson::<AccountId32>::Account(ALICE);
 			let info = crate::Players::<Test>::get(&player).expect("player record retained");
-			assert!(info.registered, "cleanup happens later, not during the extrinsic");
+			assert!(info.is_registered(), "cleanup happens later, not during the extrinsic");
 			// `GameCancelled` is emitted up-front, when the game is flipped to `Cancelling`.
 			System::assert_has_event(
-				crate::Event::<Test>::GameCancelled { game_index: game.index }.into(),
+				crate::Event::<Test>::GameCancelled {
+					game_index: game.index,
+					reason: CancelReason::Manager,
+				}
+				.into(),
 			);
 		});
 	}
@@ -5055,23 +4937,16 @@ mod cancel_game {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = crate::GameIndex::<Test>::get();
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(BOB),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(ALICE));
+			assert_ok!(sign_up_with_lite_invite(BOB));
 
 			assert_ok!(Game::cancel_game(RuntimeOrigin::root()));
 
-			// `advance_process` runs on_poll to completion (multiple iterations
+			// `advance_process` runs one step to completion (multiple iterations
 			// if needed), driving `process_cancelling` until Game is killed.
 			advance_process();
 
@@ -5082,9 +4957,16 @@ mod cancel_game {
 			);
 			let alice = AccountOrPerson::<AccountId32>::Account(ALICE);
 			let bob = AccountOrPerson::<AccountId32>::Account(BOB);
-			assert!(!crate::Players::<Test>::get(&alice).unwrap().registered);
-			assert!(!crate::Players::<Test>::get(&bob).unwrap().registered);
-			System::assert_has_event(crate::Event::<Test>::GameCancelled { game_index }.into());
+			for who in [&alice, &bob] {
+				assert_eq!(
+					crate::Players::<Test>::get(who).unwrap().registration,
+					PlayerRegistration::NotRegistered
+				);
+			}
+			System::assert_has_event(
+				crate::Event::<Test>::GameCancelled { game_index, reason: CancelReason::Manager }
+					.into(),
+			);
 		});
 	}
 
@@ -5097,28 +4979,18 @@ mod cancel_game {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: Default::default(),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&current));
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(BOB),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(ALICE));
+			assert_ok!(sign_up_with_lite_invite(BOB));
 
-			let durations = <Test as Config>::DefaultPhaseDurations::get();
 			let next = GameSchedule::<u32, u128> {
-				game_play_time: GameTimes::<Test>::player_process_end(&current) +
-					durations.registration +
-					durations.shuffle +
-					durations.post_shuffle_margin,
+				game_play_time: minimal_next_game_play_time(&current),
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: Default::default(),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::schedule_games(RuntimeOrigin::root(), vec![next.clone()]));
 			assert_eq!(GameSchedules::<Test>::get().len(), 1);
@@ -5135,13 +5007,13 @@ mod cancel_game {
 			);
 			assert_eq!(GameSchedules::<Test>::get().len(), 1, "successor must remain queued");
 
-			// With full weight, on_poll can finish the cancellation cleanup and
+			// With full weight, one step can finish the cancellation cleanup and
 			// remove the current game.
 			advance_process();
 			assert!(crate::Game::<Test>::get().is_none(), "cleanup must remove current game");
 			assert_eq!(GameSchedules::<Test>::get().len(), 1, "successor should still be queued");
 
-			// Once the current game is fully gone, the next on_poll may start the
+			// Once the current game is fully gone, the next step may start the
 			// queued successor.
 			advance_process();
 			let game = crate::Game::<Test>::get().expect("queued successor should start");
@@ -5158,6 +5030,7 @@ mod cancel_game {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 
@@ -5191,13 +5064,10 @@ mod cancel_game {
 			rounds: 2,
 			max_group_size: 3,
 			airdrops: Default::default(),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(Game::new_game(&schedule));
-		assert_ok!(Game::sign_up_with_account(
-			RuntimeOrigin::signed(ALICE),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
 	}
 
 	#[test]
@@ -5338,6 +5208,7 @@ mod set_game_phases {
 			rounds: 1,
 			pending_attendance: 0,
 			airdrops_scheduled: 0,
+			tenure_claim_opens: 0,
 		});
 	}
 
@@ -5367,17 +5238,63 @@ mod set_game_phases {
 	}
 
 	#[test]
+	fn shuffle_below_the_floor_is_rejected() {
+		new_test_ext().execute_with(|| {
+			let minimum = <<Test as Config>::MinStepPhaseDuration as Get<u32>>::get();
+			assert!(minimum > 0, "the mock must enforce a floor for this test to mean anything");
+
+			// One second below the floor: the offchain worker could not complete the shuffle
+			// before its deadline, so every game would be cancelled.
+			let too_short = PhaseDurationValues { shuffle: minimum - 1, ..distinct_phases() };
+			assert_noop!(
+				Game::set_game_phases(RuntimeOrigin::root(), too_short),
+				Error::<Test>::PhaseTooShort,
+			);
+			assert!(StoredPhaseDurations::<Test>::get().is_none());
+
+			// Exactly the floor is accepted.
+			let shortest = PhaseDurationValues { shuffle: minimum, ..distinct_phases() };
+			assert_ok!(Game::set_game_phases(RuntimeOrigin::root(), shortest.clone()));
+			assert_eq!(StoredPhaseDurations::<Test>::get(), Some(shortest));
+		});
+	}
+
+	#[test]
+	fn player_process_below_the_floor_is_rejected() {
+		new_test_ext().execute_with(|| {
+			let minimum = <<Test as Config>::MinStepPhaseDuration as Get<u32>>::get();
+			assert!(minimum > 0, "the mock must enforce a floor for this test to mean anything");
+
+			// One second below the floor: `end_reporting` and the processing steps could not
+			// land before the next game's registration is due to start.
+			let too_short =
+				PhaseDurationValues { player_process: minimum - 1, ..distinct_phases() };
+			assert_noop!(
+				Game::set_game_phases(RuntimeOrigin::root(), too_short),
+				Error::<Test>::PhaseTooShort,
+			);
+			assert!(StoredPhaseDurations::<Test>::get().is_none());
+
+			// Exactly the floor is accepted.
+			let shortest = PhaseDurationValues { player_process: minimum, ..distinct_phases() };
+			assert_ok!(Game::set_game_phases(RuntimeOrigin::root(), shortest.clone()));
+			assert_eq!(StoredPhaseDurations::<Test>::get(), Some(shortest));
+		});
+	}
+
+	#[test]
 	fn override_propagates_to_game_scheduling() {
 		new_test_ext().execute_with(|| {
 			// Pick durations that are clearly distinguishable from the
 			// chain-default `GamePhaseDurations` so the assertion below
-			// would fail if `configured_phases()` ignored the override.
+			// would fail if `configured_phases()` ignored the override. Both derived times
+			// differ from the ones the default produces (997 and 1_002).
 			let phases = PhaseDurationValues {
 				registration: 1,
-				shuffle: 1,
-				post_shuffle_margin: 1,
+				shuffle: 3,
+				post_shuffle_margin: 2,
 				reporting: 1,
-				player_process: 1,
+				player_process: 3,
 			};
 			assert_ok!(Game::set_game_phases(RuntimeOrigin::root(), phases));
 
@@ -5391,9 +5308,9 @@ mod set_game_phases {
 
 			let game = GameStorage::<Test>::get().expect("game exists");
 			// With our overrides:
-			//   registration_ends = game_play_time - shuffle - post_shuffle_margin = 998
+			//   registration_ends = game_play_time - shuffle - post_shuffle_margin = 995
 			//   report_ends       = game_play_time + reporting                     = 1001
-			assert_eq!(game.registration_ends, 998);
+			assert_eq!(game.registration_ends, 995);
 			assert_eq!(game.report_ends, 1_001);
 		});
 	}
@@ -5464,12 +5381,9 @@ mod set_game_phases {
 
 mod airdrop {
 	use super::*;
-	use crate::{extension::CustomError, Game as GameStorage};
+	use crate::Game as GameStorage;
 	use codec::{Decode, Encode, MaxEncodedLen};
-	use frame_support::{
-		pallet_prelude::Weight,
-		traits::fungibles::{Inspect, Mutate, MutateHold},
-	};
+	use frame_support::traits::fungibles::{Inspect, Mutate, MutateHold};
 	use indiv_pallet_airdrop::{
 		types::{ActiveEvent, EventInfo, RegistrationEntry, Status},
 		BigEndianU256, Events as AirdropEvents, Registrations as AirdropRegistrations,
@@ -5521,8 +5435,10 @@ mod airdrop {
 		recognition: Recognition,
 		last_attended_game: Option<u32>,
 	) {
-		let reached =
-			matches!(recognition, Recognition::Recognized(_) | Recognition::ExternallyRecognized,);
+		let reached = matches!(
+			recognition,
+			Recognition::Recognized { .. } | Recognition::ExternallyRecognized
+		);
 		indiv_pallet_score::Participants::<Test>::insert(
 			player,
 			Participant {
@@ -5535,6 +5451,28 @@ mod airdrop {
 				has_ever_reached_personhood: false,
 				recognition,
 				last_attended_game,
+				attended_games_while_recognized: 0,
+			},
+		);
+	}
+
+	/// Make `account` a newly recognized player. The player is active so that it signs up with
+	/// `sign_up_with_account`.
+	fn force_newly_recognized(account: AccountId32) {
+		let who = AccountOrPerson::Account(account);
+		force_recognition(who.clone(), Recognition::Recognized { id: 0, newly_recognized: true });
+		Players::<Test>::insert(
+			who,
+			Player {
+				first_game: 0,
+				registration: PlayerRegistration::NotRegistered,
+				sent_report: false,
+				early_attendance_enactment: None,
+				yes_person: 0,
+				no_not_person: 0,
+				expected_max_vote_weight: 0,
+				vote_weight: 0,
+				credibility: PlayerCredibility::Invited,
 			},
 		);
 	}
@@ -5626,6 +5564,7 @@ mod airdrop {
 	) {
 		let event_id = Game::airdrop_event_id(game_index, airdrop_index);
 		let info = EventInfo {
+			product_name: Game::product_name(),
 			prize: test_airdrop_prize(),
 			registration_starts: 0,
 			draw_time: 0,
@@ -5667,6 +5606,7 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			let now = <Test as crate::Config>::UnixTime::now().as_secs();
 			assert_ok!(Game::new_game(&schedule));
@@ -5681,6 +5621,7 @@ mod airdrop {
 			assert_eq!(event.info.end_time, 10 + TEST_AIRDROP_CLAIM_WINDOW);
 			// The schedule call carried the schedule's airdrop prize.
 			assert_eq!(event.info.prize, test_airdrop_prize());
+			assert_eq!(&event.info.product_name[..], b"dim2");
 		});
 	}
 
@@ -5693,6 +5634,7 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			// `now` is set strictly before the game's registration phase starts, so the two
 			// timestamps are distinct and the test can tell them apart.
@@ -5702,7 +5644,7 @@ mod airdrop {
 			let game_registration_start = GameTimes::<Test>::registration_start(&schedule);
 			assert!(now < game_registration_start as u64);
 
-			// Queue the game and let the automation start it: `on_poll`/`on_idle` picks up the
+			// The game is queued and the automation starts it. The `start_game` step picks up the
 			// schedule and calls `new_game` itself.
 			assert_ok!(Game::schedule_games(RuntimeOrigin::root(), vec![schedule.clone()]));
 			advance_process();
@@ -5728,6 +5670,7 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			assert!(crate::Game::<Test>::exists());
@@ -5751,14 +5694,11 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let event_id = Game::airdrop_event_id(GameIndex::<Test>::get(), 0);
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				Some(account_proofs(0)),
-			));
+			assert_ok!(sign_up_with_lite_invite_for_airdrops(ALICE, Some(account_proofs(0))));
 			assert!(Players::<Test>::get(AccountOrPerson::Account(ALICE)).is_some());
 			// No participate happened: nothing in `Registrations` for this event.
 			assert!(AirdropRegistrations::<Test>::iter_prefix(event_id).next().is_none());
@@ -5776,14 +5716,11 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			assert_noop!(
-				Game::sign_up_with_account(
-					RuntimeOrigin::signed(ALICE),
-					DEFAULT_IDENTIFIER_KEY,
-					Some(account_proofs(1)),
-				),
+				sign_up_with_lite_invite_for_airdrops(ALICE, Some(account_proofs(1))),
 				Error::<Test>::InvalidAirdropVrfCount
 			);
 		});
@@ -5799,6 +5736,7 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let event_id = Game::airdrop_event_id(GameIndex::<Test>::get(), 0);
@@ -5817,10 +5755,9 @@ mod airdrop {
 					.into_sign_data(),
 			);
 
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				Some(crate::AirdropVrfs::Account(vec![signature.clone()].try_into().unwrap())),
+			assert_ok!(sign_up_with_lite_invite_for_airdrops(
+				ALICE,
+				Some(crate::AirdropVrfs::Account(vec![signature.clone()].try_into().unwrap()))
 			));
 
 			// The participate dispatch landed: a `Registrations` slot was inserted for ALICE
@@ -5847,6 +5784,7 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let event_id = Game::airdrop_event_id(GameIndex::<Test>::get(), 0);
@@ -5858,7 +5796,7 @@ mod airdrop {
 				runtime_origin_for_alias(&alias),
 				DEFAULT_IDENTIFIER_KEY,
 				stmt_account.clone(),
-				AccountAuthority(stmt_account),
+				StatementSignature(stmt_account),
 				Some(alias_proofs(1)),
 			));
 
@@ -5880,16 +5818,49 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			assert_noop!(
-				Game::sign_up_with_account(
-					RuntimeOrigin::signed(ALICE),
-					DEFAULT_IDENTIFIER_KEY,
-					Some(alias_proofs(1)),
-				),
+				sign_up_with_lite_invite_for_airdrops(ALICE, Some(alias_proofs(1))),
 				Error::<Test>::InvalidAirdropVrfVariantForRecognition,
 			);
+		});
+	}
+
+	#[test]
+	fn sign_up_accepts_both_variants_for_newly_recognized_player() {
+		new_test_ext().execute_with(|| {
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 10,
+				rounds: 2,
+				max_group_size: 3,
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
+			};
+			assert_ok!(Game::new_game(&schedule));
+			let game_index = GameIndex::<Test>::get();
+			open_airdrop_events(game_index, 1);
+			let event_id = Game::airdrop_event_id(game_index, 0);
+			force_newly_recognized(ALICE);
+			force_newly_recognized(BOB);
+
+			assert_ok!(Game::sign_up_with_account(
+				RuntimeOrigin::signed(ALICE),
+				DEFAULT_IDENTIFIER_KEY,
+				Some(alice_airdrop_vrfs(game_index, 1)),
+			));
+			assert_ok!(Game::sign_up_with_account(
+				RuntimeOrigin::signed(BOB),
+				DEFAULT_IDENTIFIER_KEY,
+				Some(alias_proofs(1)),
+			));
+			let entries =
+				AirdropRegistrations::<Test>::iter_prefix_values(event_id).collect::<Vec<_>>();
+			assert_eq!(entries.len(), 2);
+			for account_id in [ALICE, BOB] {
+				assert!(entries.contains(&RegistrationEntry::Account { account_id }));
+			}
 		});
 	}
 
@@ -5901,23 +5872,43 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
-			// Pre-recognized account player: in `Participants` as `Recognized(_)` and in
+			// Pre-recognized account player: in `Participants` as `Recognized { .. }` and in
 			// `ArchivedPlayers` so the sign-up's onboard step is skipped.
-			force_recognition(AccountOrPerson::Account(ALICE), Recognition::Recognized(0));
+			force_recognition(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+			);
 			ArchivedPlayers::<Test>::insert(
 				AccountOrPerson::Account(ALICE),
 				ArchivedPlayer::Unkickable { first_game: 0 },
 			);
 			assert_noop!(
-				Game::sign_up_with_account(
-					RuntimeOrigin::signed(ALICE),
-					DEFAULT_IDENTIFIER_KEY,
-					Some(account_proofs(1)),
-				),
+				sign_up_with_lite_invite_for_airdrops(ALICE, Some(account_proofs(1))),
 				Error::<Test>::InvalidAirdropVrfVariantForRecognition,
 			);
+		});
+	}
+
+	// The airdrop entry is optional, also when the game schedules an airdrop.
+	#[test]
+	fn lite_invite_accepts_no_airdrop_with_a_scheduled_event() {
+		new_test_ext().execute_with(|| {
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 10,
+				rounds: 2,
+				max_group_size: 3,
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
+			};
+			assert_ok!(Game::new_game(&schedule));
+
+			assert_ok!(sign_up_with_lite_invite(ALICE));
+
+			assert!(Players::<Test>::contains_key(AccountOrPerson::Account(ALICE)));
+			assert_eq!(AirdropRegistrations::<Test>::iter().count(), 0);
 		});
 	}
 
@@ -5933,16 +5924,13 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let event_id = Game::airdrop_event_id(GameIndex::<Test>::get(), 0);
 			register_account_pubkey(ALICE, sp_core::sr25519::Public::from([1u8; 32]));
 			assert_noop!(
-				Game::sign_up_with_account(
-					RuntimeOrigin::signed(ALICE),
-					DEFAULT_IDENTIFIER_KEY,
-					Some(account_proofs(1)),
-				),
+				sign_up_with_lite_invite_for_airdrops(ALICE, Some(account_proofs(1))),
 				indiv_pallet_airdrop::Error::<Test>::InvalidVrfProof,
 			);
 			assert!(Players::<Test>::get(AccountOrPerson::Account(ALICE)).is_none());
@@ -5951,168 +5939,14 @@ mod airdrop {
 		});
 	}
 
-	/// `GameAsInvited::validate` runs `validate_register_for_airdrop`, which wraps the airdrop
-	/// participate call in `with_transaction(Rollback(_))`.
-	/// This test verifies it does indeed rollback.
-	///
-	/// Case: InvalidAirdropRegistration
-	#[test]
-	fn extension_validate_airdrop_failure_does_not_change_storage() {
-		new_test_ext().execute_with(|| {
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(1),
-			};
-			assert_ok!(Game::new_game(&schedule));
-
-			// ALICE's sr25519 pubkey is registered so `participate_with_account` reaches the
-			// VRF check and rejects the dummy signature with `InvalidVrfProof` — surfaced by
-			// the extension as `InvalidAirdropRegistration`.
-			register_account_pubkey(ALICE, sp_core::sr25519::Public::from([1u8; 32]));
-
-			let ticket = 42u64;
-			let signature = TestSignature(ticket, ALICE.encode());
-			assert_ok!(Game::grant_invites(RuntimeOrigin::root(), BOB, 1));
-			assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(BOB), ticket));
-
-			let nonce = frame_system::Account::<Test>::get(&ALICE).nonce;
-			let tx_ext = GameAsInvitedData { nonce, inviter: BOB, ticket, signature };
-
-			assert_noop!(
-				exec_invited_tx(
-					ALICE,
-					tx_ext,
-					Call::sign_up_with_invite {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: Some(account_proofs(1)),
-					},
-				),
-				TransactionExecutionError::Validity(
-					InvalidTransaction::Custom(CustomError::InvalidAirdropRegistration as u8)
-						.into(),
-				),
-			);
-		});
-	}
-
-	/// `GameAsInvited::validate` runs `validate_register_for_airdrop`, which wraps the airdrop
-	/// participate call in `with_transaction(Rollback(_))`.
-	/// This test verifies it does indeed rollback.
-	///
-	/// Case: InvalidAirdropVrfVariant
-	#[test]
-	fn extension_validate_wrong_vrf_variant_does_not_change_storage() {
-		new_test_ext().execute_with(|| {
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(1),
-			};
-			assert_ok!(Game::new_game(&schedule));
-
-			let ticket = 43u64;
-			let signature = TestSignature(ticket, ALICE.encode());
-			assert_ok!(Game::grant_invites(RuntimeOrigin::root(), BOB, 1));
-			assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(BOB), ticket));
-
-			let nonce = frame_system::Account::<Test>::get(&ALICE).nonce;
-			let tx_ext = GameAsInvitedData { nonce, inviter: BOB, ticket, signature };
-
-			// Alias proof for a non-recognized account ⇒ `InvalidAirdropVrfVariant`.
-			assert_noop!(
-				exec_invited_tx(
-					ALICE,
-					tx_ext,
-					Call::sign_up_with_invite {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: Some(alias_proofs(1)),
-					},
-				),
-				TransactionExecutionError::Validity(
-					InvalidTransaction::Custom(CustomError::InvalidAirdropVrfVariant as u8).into(),
-				),
-			);
-		});
-	}
-
-	/// `GameAsInvited::validate` runs `validate_register_for_airdrop`, which wraps the airdrop
-	/// participate call in `with_transaction(Rollback(_))`.
-	/// This test verifies it does indeed rollback.
-	///
-	/// Case: Successful
-	#[test]
-	fn extension_validate_success_rolls_back_airdrop_registration() {
-		use frame_support::dispatch::GetDispatchInfo;
-		use sp_runtime::{
-			traits::{Applyable, Checkable},
-			transaction_validity::TransactionSource,
-		};
-
-		new_test_ext().execute_with(|| {
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(2),
-			};
-			assert_ok!(Game::new_game(&schedule));
-			let game_index = GameIndex::<Test>::get();
-			let event_id = Game::airdrop_event_id(game_index, 0);
-			// `participate_with_account` only accepts events in `Status::Registering`; the game
-			// scheduled the events in `Scheduled`, flip them so the inner calls land successfully.
-			open_airdrop_events(game_index, 2);
-
-			let ticket = 44u64;
-			let invite_sig = TestSignature(ticket, ALICE.encode());
-			assert_ok!(Game::grant_invites(RuntimeOrigin::root(), BOB, 1));
-			assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(BOB), ticket));
-
-			let nonce = frame_system::Account::<Test>::get(&ALICE).nonce;
-			let x = mock::Extrinsic::new_signed(
-				Call::sign_up_with_invite {
-					identifier_key: DEFAULT_IDENTIFIER_KEY,
-					airdrops: Some(alice_airdrop_vrfs(game_index, 2)),
-				}
-				.into(),
-				ALICE,
-				AccountAuthority(ALICE),
-				(
-					crate::GameAsInvited::<Test>::new(Some(GameAsInvitedData {
-						nonce,
-						inviter: BOB,
-						ticket,
-						signature: invite_sig,
-					})),
-					indiv_pallet_score::ScoreAsParticipant::<Test>::new(None),
-					mock::DenyNotFundedAccount,
-				),
-			);
-			let info = x.get_dispatch_info();
-			let len = x.encoded_size();
-			let checked =
-				Checkable::check(x, &frame_system::ChainContext::<Test>::default()).unwrap();
-
-			// Run validate.
-			assert_ok!(checked.validate::<Test>(TransactionSource::External, &info, len));
-
-			// `participate_with_account` would insert a `Registrations` entry into each of the
-			// game's events on success; the inner rollback must have reverted all of them.
-			assert!(AirdropRegistrations::<Test>::iter_prefix(event_id).next().is_none());
-			assert!(AirdropRegistrations::<Test>::iter_prefix(Game::airdrop_event_id(
-				game_index, 1
-			))
-			.next()
-			.is_none());
-		});
-	}
-
 	#[test]
 	fn claim_rejects_when_never_attended() {
 		new_test_ext().execute_with(|| {
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), None);
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				None,
+			);
 			assert_noop!(
 				Game::claim_airdrop(RuntimeOrigin::signed(ALICE), 1, 0, id_to_account(99)),
 				Error::<Test>::NotEligibleForAirdrop,
@@ -6125,7 +5959,11 @@ mod airdrop {
 		// Eligibility is `last_attended_game == Some(game_index)`. ALICE attended game 5;
 		// claims for the previous (game 4) and the next (game 6) must both be rejected.
 		new_test_ext().execute_with(|| {
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), Some(5));
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				Some(5),
+			);
 
 			// Previous game.
 			stage_claim_for(4, RegistrationEntry::Account { account_id: ALICE });
@@ -6162,9 +6000,10 @@ mod airdrop {
 	#[test]
 	fn claim_succeeds_after_attended_account_vrf_signup() {
 		// Account-based player who was NOT recognized at game start: they entered the
-		// airdrop draw using the Account VRF variant of `sign_up_with_account`. They later
-		// attended (so `last_attended_game == Some(game_index)`) and registered for personhood
-		// (recognition flipped to `Recognized`); from this point they're eligible to claim.
+		// airdrop draw using the Account VRF variant of `sign_up_with_account_lite_invite`. They
+		// later attended (so `last_attended_game == Some(game_index)`) and registered for
+		// personhood (recognition flipped to `Recognized`); from this point they're eligible to
+		// claim.
 		use sp_core::{crypto::VrfSecret, sr25519, Pair as _};
 
 		new_test_ext().execute_with(|| {
@@ -6173,6 +6012,7 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
@@ -6187,10 +6027,9 @@ mod airdrop {
 				&indiv_pallet_airdrop::vrf::transcript_for_event(&event_id, &pair.public())
 					.into_sign_data(),
 			);
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				Some(crate::AirdropVrfs::Account(vec![signature].try_into().unwrap())),
+			assert_ok!(sign_up_with_lite_invite_for_airdrops(
+				ALICE,
+				Some(crate::AirdropVrfs::Account(vec![signature].try_into().unwrap()))
 			));
 
 			// Player attended the game, then later acquired recognition via
@@ -6198,7 +6037,8 @@ mod airdrop {
 			let who = AccountOrPerson::Account(ALICE);
 			assert_ok!(indiv_pallet_score::Pallet::<Test>::set_attendance(&who, true, game_index));
 			indiv_pallet_score::Participants::<Test>::mutate(&who, |maybe| {
-				maybe.as_mut().unwrap().recognition = Recognition::Recognized(0);
+				maybe.as_mut().unwrap().recognition =
+					Recognition::Recognized { id: 0, newly_recognized: false };
 			});
 
 			// Stage the event as `Claiming` with ALICE as the sole winner, then claim.
@@ -6219,34 +6059,36 @@ mod airdrop {
 	#[test]
 	fn claim_succeeds_after_attended_alias_vrf_signup() {
 		// Account-based player who WAS already recognized at game start: they entered the
-		// airdrop draw using the Alias VRF variant of `sign_up_with_account`. They attended
-		// (so `last_attended_game == Some(game_index)`) and their recognition stayed `Recognized`.
+		// airdrop draw using the Alias VRF variant of `sign_up_with_account_lite_invite`. They
+		// attended (so `last_attended_game == Some(game_index)`) and their recognition stayed
+		// `Recognized`.
 		new_test_ext().execute_with(|| {
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
 			let event_id = Game::airdrop_event_id(game_index, 0);
 			set_event_status(event_id, Status::Registering { total_participants: 0 });
 
-			// Pre-recognized account player: in `Participants` as `Recognized(_)` and in
+			// Pre-recognized account player: in `Participants` as `Recognized { .. }` and in
 			// `ArchivedPlayers` so the sign-up's onboard step is skipped.
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), None);
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				None,
+			);
 			ArchivedPlayers::<Test>::insert(
 				AccountOrPerson::Account(ALICE),
 				ArchivedPlayer::Unkickable { first_game: 0 },
 			);
 
 			// Sign up with the Alias VRF (only valid because the player is recognized).
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				Some(alias_proofs(1)),
-			));
+			assert_ok!(sign_up_with_lite_invite_for_airdrops(ALICE, Some(alias_proofs(1))));
 
 			// Player attended the game; recognition remains `Recognized`.
 			assert_ok!(indiv_pallet_score::Pallet::<Test>::set_attendance(
@@ -6289,7 +6131,11 @@ mod airdrop {
 	#[test]
 	fn claim_forwards_account_registrant() {
 		new_test_ext().execute_with(|| {
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), Some(7));
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				Some(7),
+			);
 			stage_claim_for(7, RegistrationEntry::Account { account_id: ALICE });
 			let beneficiary = id_to_account(123);
 			let prize_amount = test_airdrop_prize().asset_amount;
@@ -6403,6 +6249,7 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 2,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
@@ -6426,10 +6273,9 @@ mod airdrop {
 				&indiv_pallet_airdrop::vrf::transcript_for_event(&event_id, &pair.public())
 					.into_sign_data(),
 			);
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				Some(crate::AirdropVrfs::Account(vec![signature].try_into().unwrap())),
+			assert_ok!(sign_up_with_lite_invite_for_airdrops(
+				ALICE,
+				Some(crate::AirdropVrfs::Account(vec![signature].try_into().unwrap()))
 			));
 
 			// The game is still in Registration and the airdrop has one participant.
@@ -6518,65 +6364,65 @@ mod airdrop {
 	}
 
 	#[test]
-	fn cancel_game_cancels_all_scheduled_airdrops() {
+	fn cancel_game_cancels_the_scheduled_airdrop() {
 		new_test_ext().execute_with(|| {
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(3),
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
-			let game_index = GameIndex::<Test>::get();
-			// The airdrop events are scheduled but not yet started.
-			for airdrop_index in 0..3 {
-				let event_id = Game::airdrop_event_id(game_index, airdrop_index);
-				assert!(matches!(
-					AirdropEvents::<Test>::get(event_id).expect("event scheduled").status,
-					Status::Scheduled,
-				));
-			}
+			let event_id = Game::airdrop_event_id(GameIndex::<Test>::get(), 0);
+			// The airdrop event is scheduled but not yet started.
+			assert!(matches!(
+				AirdropEvents::<Test>::get(event_id).expect("event scheduled").status,
+				Status::Scheduled,
+			));
 			assert_ok!(Game::cancel_game(RuntimeOrigin::root()));
-			// Cancelling not-yet-started events drops every one of them and releases their prize
-			// allocations.
-			for airdrop_index in 0..3 {
-				let event_id = Game::airdrop_event_id(game_index, airdrop_index);
-				assert!(AirdropEvents::<Test>::get(event_id).is_none());
-			}
+			// Cancelling a not-yet-started event drops it and releases its prize allocation.
+			assert!(AirdropEvents::<Test>::get(event_id).is_none());
 		});
 	}
 
 	#[test]
-	fn new_game_schedules_multiple_airdrops_with_per_index_timing() {
+	fn new_game_schedules_the_airdrop_at_its_draw_offset() {
 		new_test_ext().execute_with(|| {
 			System::set_block_number(1);
+			let draw_offset = 86_400;
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(3),
+				airdrops: vec![GameAirdrop {
+					draw_offset,
+					claim_window: TEST_AIRDROP_CLAIM_WINDOW as u32,
+					prize: test_airdrop_prize(),
+				}]
+				.try_into()
+				.expect("one airdrop is within MAX_GAME_AIRDROPS"),
+				tenure_claim_window: 0,
 			};
 			let now = <Test as crate::Config>::UnixTime::now().as_secs();
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
 			let game = GameStorage::<Test>::get().expect("game exists");
-			assert_eq!(game.airdrops_scheduled, 3);
+			assert_eq!(game.airdrops_scheduled, 1);
 
-			for airdrop_index in 0..3u8 {
-				let event_id = Game::airdrop_event_id(game_index, airdrop_index);
-				let event = AirdropEvents::<Test>::get(event_id).expect("event scheduled");
-				// Registration opens immediately, the draw happens at its per-index offset and
-				// the claim window runs from the draw.
-				let draw_time = 10 + airdrop_index as u64 * 86_400;
-				assert_eq!(event.info.registration_starts, now);
-				assert_eq!(event.info.draw_time, draw_time);
-				assert_eq!(event.info.end_time, draw_time + TEST_AIRDROP_CLAIM_WINDOW);
-				assert_eq!(event.info.prize, test_airdrop_prize());
-				System::assert_has_event(
-					crate::Event::<Test>::AirdropScheduled { game_index, airdrop_index, event_id }
-						.into(),
-				);
-			}
+			let event_id = Game::airdrop_event_id(game_index, 0);
+			let event = AirdropEvents::<Test>::get(event_id).expect("event scheduled");
+			// Registration opens immediately, the draw happens at the airdrop's offset and the
+			// claim window runs from the draw.
+			let draw_time = 10 + draw_offset as u64;
+			assert_eq!(event.info.registration_starts, now);
+			assert_eq!(event.info.draw_time, draw_time);
+			assert_eq!(event.info.end_time, draw_time + TEST_AIRDROP_CLAIM_WINDOW);
+			assert_eq!(event.info.prize, test_airdrop_prize());
+			System::assert_has_event(
+				crate::Event::<Test>::AirdropScheduled { game_index, airdrop_index: 0, event_id }
+					.into(),
+			);
 		});
 	}
 
@@ -6588,6 +6434,7 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: Default::default(),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game = GameStorage::<Test>::get().expect("game exists");
@@ -6606,16 +6453,17 @@ mod airdrop {
 		});
 	}
 
-	/// Occupy the event id of airdrop index 1 of the upcoming game so its scheduling fails
-	/// with `DuplicateEventId`, and return that foreign event's id.
-	fn occupy_next_game_airdrop_index_1() -> indiv_pallet_airdrop::types::EventId {
+	/// Occupy the event id of the airdrop of the upcoming game so its scheduling fails with
+	/// `DuplicateEventId`, and return that foreign event's id.
+	fn occupy_next_game_airdrop_event() -> indiv_pallet_airdrop::types::EventId {
 		let next_game_index = GameIndex::<Test>::get() + 1;
-		let occupied = Game::airdrop_event_id(next_game_index, 1);
+		let occupied = Game::airdrop_event_id(next_game_index, 0);
 		AirdropEvents::<Test>::insert(
 			occupied,
 			ActiveEvent {
 				id: occupied,
 				info: EventInfo {
+					product_name: Game::product_name(),
 					prize: test_airdrop_prize(),
 					registration_starts: 0,
 					draw_time: 1,
@@ -6629,71 +6477,83 @@ mod airdrop {
 	}
 
 	#[test]
-	fn schedule_failure_stops_at_first_failing_airdrop() {
+	fn schedule_failure_emits_airdrop_schedule_failed() {
 		new_test_ext().execute_with(|| {
 			System::set_block_number(1);
-			let occupied = occupy_next_game_airdrop_index_1();
+			let occupied = occupy_next_game_airdrop_event();
 
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(3),
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
 
-			// Scheduling stops at the failing index: only the prefix (index 0) is scheduled,
-			// index 2 is not attempted.
+			// The game exists without its airdrop and reports the failure.
 			let game = GameStorage::<Test>::get().expect("game exists");
-			assert_eq!(game.airdrops_scheduled, 1);
-			assert!(AirdropEvents::<Test>::get(Game::airdrop_event_id(game_index, 2)).is_none());
+			assert_eq!(game.airdrops_scheduled, 0);
 			System::assert_has_event(
 				crate::Event::<Test>::AirdropScheduleFailed {
 					game_index,
-					airdrop_index: 1,
+					airdrop_index: 0,
 					error: indiv_pallet_airdrop::Error::<Test>::DuplicateEventId.into(),
 				}
 				.into(),
 			);
 
-			// A sign-up registers into exactly the scheduled prefix; the foreign event occupying
-			// index 1's id is never touched.
+			// A sign-up registers into no event; the foreign event occupying the airdrop's id is
+			// never touched.
+			assert_ok!(sign_up_with_lite_invite_for_airdrops(ALICE, Some(account_proofs(0))));
+			assert!(AirdropRegistrations::<Test>::iter_prefix(occupied).next().is_none());
+		});
+	}
+
+	// An airdrop takes no withdrawal, so the entry of the first sign-up stays in the draw.
+	#[test]
+	fn an_unregistered_player_keeps_their_airdrop_entry() {
+		new_test_ext().execute_with(|| {
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 10,
+				rounds: 2,
+				max_group_size: 3,
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
+			};
+			assert_ok!(Game::new_game(&schedule));
+			let game_index = GameIndex::<Test>::get();
+			let event_id = Game::airdrop_event_id(game_index, 0);
 			open_airdrop_events(game_index, 1);
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				Some(alice_airdrop_vrfs(game_index, 1)),
+			assert_ok!(sign_up_with_lite_invite_for_airdrops(
+				ALICE,
+				Some(alice_airdrop_vrfs(game_index, 1))
 			));
 			let slot = alice_event_slot(game_index, 0);
-			assert!(AirdropRegistrations::<Test>::contains_key(
-				Game::airdrop_event_id(game_index, 0),
-				slot,
-			));
-			assert!(AirdropRegistrations::<Test>::iter_prefix(occupied).next().is_none());
+
+			assert_ok!(Game::unregister(RuntimeOrigin::signed(ALICE)));
+			assert!(AirdropRegistrations::<Test>::contains_key(event_id, slot));
 		});
 	}
 
 	#[test]
 	fn cancellation_only_touches_scheduled_airdrops() {
 		new_test_ext().execute_with(|| {
-			// Same partial-failure setup: index 1's id is occupied by a foreign event, so only
-			// index 0 is scheduled.
-			let occupied = occupy_next_game_airdrop_index_1();
+			// The airdrop's id is occupied by a foreign event, so the game schedules no airdrop.
+			let occupied = occupy_next_game_airdrop_event();
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(3),
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
-			let game_index = GameIndex::<Test>::get();
 
 			assert_ok!(Game::cancel_game(RuntimeOrigin::root()));
 
-			// The scheduled event (index 0) is cancelled and dropped; the foreign event
-			// occupying index 1's id must not be cancelled with it.
-			assert!(AirdropEvents::<Test>::get(Game::airdrop_event_id(game_index, 0)).is_none());
+			// The foreign event occupying the airdrop's id must not be cancelled with the game.
 			assert!(matches!(
 				AirdropEvents::<Test>::get(occupied).expect("foreign event untouched").status,
 				Status::Scheduled,
@@ -6702,13 +6562,14 @@ mod airdrop {
 	}
 
 	#[test]
-	fn shuffle_deadline_cancellation_cancels_all_airdrops() {
+	fn shuffle_deadline_cancellation_cancels_the_airdrop() {
 		new_test_ext().execute_with(|| {
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(2),
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
@@ -6720,98 +6581,35 @@ mod airdrop {
 					GameState::Shuffle { step: ShuffleStep::Step1Insert { last_iteration: None } };
 			});
 			MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs(deadline as u64 + 1));
-			advance_process_with_on_poll_only();
+			advance_process();
 
 			assert!(matches!(
 				GameStorage::<Test>::get().expect("game cancelling").state,
 				GameState::Cancelling { .. },
 			));
-			for airdrop_index in 0..2 {
-				let event_id = Game::airdrop_event_id(game_index, airdrop_index);
-				assert!(AirdropEvents::<Test>::get(event_id).is_none());
-			}
+			assert!(AirdropEvents::<Test>::get(Game::airdrop_event_id(game_index, 0)).is_none());
 		});
 	}
 
 	#[test]
-	fn sign_up_registers_into_every_scheduled_event() {
+	fn sign_up_fails_when_the_scheduled_event_is_not_accepting() {
 		new_test_ext().execute_with(|| {
 			let schedule = GameSchedule::<u32, u128> {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(3),
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
-			open_airdrop_events(game_index, 3);
 
-			// Account path: one VRF per event, each landing at its own per-event slot.
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				Some(alice_airdrop_vrfs(game_index, 3)),
-			));
-
-			// Alias path: one proof per event; the mock member service derives the slot from
-			// the encoded registration entry, so it is the same in every event.
-			let alias: Alias = [0xAA; 32];
-			let stmt_account = id_to_account(0xA11A5);
-			assert_ok!(Game::sign_up_with_alias(
-				runtime_origin_for_alias(&alias),
-				DEFAULT_IDENTIFIER_KEY,
-				stmt_account.clone(),
-				AccountAuthority(stmt_account),
-				Some(alias_proofs(3)),
-			));
-			let alias_entry = RegistrationEntry::<AccountId32>::Alias { alias };
-			let alias_slot = BigEndianU256::from(sp_io::hashing::blake2_256(&alias_entry.encode()));
-
-			for airdrop_index in 0..3 {
-				let event_id = Game::airdrop_event_id(game_index, airdrop_index);
-				assert_eq!(
-					AirdropRegistrations::<Test>::get(
-						event_id,
-						alice_event_slot(game_index, airdrop_index),
-					),
-					Some(RegistrationEntry::Account { account_id: ALICE }),
-				);
-				assert_eq!(
-					AirdropRegistrations::<Test>::get(event_id, alias_slot),
-					Some(alias_entry.clone()),
-				);
-			}
-		});
-	}
-
-	#[test]
-	fn sign_up_fails_when_one_scheduled_event_not_accepting() {
-		new_test_ext().execute_with(|| {
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(3),
-			};
-			assert_ok!(Game::new_game(&schedule));
-			let game_index = GameIndex::<Test>::get();
-			// Open only indices 0 and 2; index 1 stays `Scheduled` and rejects registrations.
-			set_event_status(
-				Game::airdrop_event_id(game_index, 0),
-				Status::Registering { total_participants: 0 },
-			);
-			set_event_status(
-				Game::airdrop_event_id(game_index, 2),
-				Status::Registering { total_participants: 0 },
-			);
-
-			// The whole sign-up fails and leaves no trace, including the registration the
-			// airdrop pallet already wrote into event 0 before failing on event 1.
+			// The event stays `Scheduled`, so it rejects the registration and the whole sign-up
+			// fails.
 			assert_noop!(
-				Game::sign_up_with_account(
-					RuntimeOrigin::signed(ALICE),
-					DEFAULT_IDENTIFIER_KEY,
-					Some(alice_airdrop_vrfs(game_index, 3)),
+				sign_up_with_lite_invite_for_airdrops(
+					ALICE,
+					Some(alice_airdrop_vrfs(game_index, 1))
 				),
 				indiv_pallet_airdrop::Error::<Test>::NotAcceptingRegistrations,
 			);
@@ -6826,24 +6624,19 @@ mod airdrop {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(2),
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
-			open_airdrop_events(game_index, 2);
+			open_airdrop_events(game_index, 1);
 
-			// Entries are bound positionally: swapping the two per-event VRFs must be rejected
-			// when the first entry (bound to event 1) is verified against event 0.
-			let (_public, signature_0) = alice_event_vrf(game_index, 0);
+			// Entries are bound to their event: a VRF bound to the event id of airdrop index 1 must
+			// be rejected when it is verified against the event of index 0.
 			let (_public, signature_1) = alice_event_vrf(game_index, 1);
-			let swapped =
-				crate::AirdropVrfs::Account(vec![signature_1, signature_0].try_into().unwrap());
+			let misbound = crate::AirdropVrfs::Account(vec![signature_1].try_into().unwrap());
 			assert_noop!(
-				Game::sign_up_with_account(
-					RuntimeOrigin::signed(ALICE),
-					DEFAULT_IDENTIFIER_KEY,
-					Some(swapped),
-				),
+				sign_up_with_lite_invite_for_airdrops(ALICE, Some(misbound)),
 				indiv_pallet_airdrop::Error::<Test>::InvalidVrfProof,
 			);
 		});
@@ -6856,19 +6649,16 @@ mod airdrop {
 				game_play_time: 10,
 				rounds: 2,
 				max_group_size: 3,
-				airdrops: test_airdrops(2),
+				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			assert_ok!(Game::new_game(&schedule));
 			let game_index = GameIndex::<Test>::get();
-			open_airdrop_events(game_index, 2);
+			open_airdrop_events(game_index, 1);
 
-			// One entry for two scheduled events: rejected before any verification.
+			// No entry for one scheduled event: rejected before any verification.
 			assert_noop!(
-				Game::sign_up_with_account(
-					RuntimeOrigin::signed(ALICE),
-					DEFAULT_IDENTIFIER_KEY,
-					Some(alice_airdrop_vrfs(game_index, 1)),
-				),
+				sign_up_with_lite_invite_for_airdrops(ALICE, Some(account_proofs(0))),
 				Error::<Test>::InvalidAirdropVrfCount,
 			);
 		});
@@ -6882,6 +6672,7 @@ mod airdrop {
 				rounds: 2,
 				max_group_size: 3,
 				airdrops: test_airdrops(1),
+				tenure_claim_window: 0,
 			};
 			// Game 1: ALICE prepares a VRF for its airdrop event but never signs up; the game
 			// is cancelled and cleaned up.
@@ -6899,19 +6690,17 @@ mod airdrop {
 			assert_ne!(game_index, first_game_index);
 			open_airdrop_events(game_index, 1);
 			assert_noop!(
-				Game::sign_up_with_account(
-					RuntimeOrigin::signed(ALICE),
-					DEFAULT_IDENTIFIER_KEY,
-					Some(crate::AirdropVrfs::Account(vec![stale_signature].try_into().unwrap())),
+				sign_up_with_lite_invite_for_airdrops(
+					ALICE,
+					Some(crate::AirdropVrfs::Account(vec![stale_signature].try_into().unwrap()))
 				),
 				indiv_pallet_airdrop::Error::<Test>::InvalidVrfProof,
 			);
 
 			// A VRF bound to the current game's event goes through.
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				Some(alice_airdrop_vrfs(game_index, 1)),
+			assert_ok!(sign_up_with_lite_invite_for_airdrops(
+				ALICE,
+				Some(alice_airdrop_vrfs(game_index, 1))
 			));
 		});
 	}
@@ -6920,7 +6709,11 @@ mod airdrop {
 	fn claim_airdrop_selects_event_by_index() {
 		new_test_ext().execute_with(|| {
 			let alice_entry = RegistrationEntry::<AccountId32>::Account { account_id: ALICE };
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), Some(5));
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				Some(5),
+			);
 
 			// Index 0: claimable with a winning entry for ALICE.
 			stage_claim_for_index(5, 0, alice_entry.clone());
@@ -6958,7 +6751,11 @@ mod airdrop {
 	fn claim_each_won_airdrop_separately() {
 		new_test_ext().execute_with(|| {
 			let alice_entry = RegistrationEntry::<AccountId32>::Account { account_id: ALICE };
-			force_participant(AccountOrPerson::Account(ALICE), Recognition::Recognized(0), Some(5));
+			force_participant(
+				AccountOrPerson::Account(ALICE),
+				Recognition::Recognized { id: 0, newly_recognized: false },
+				Some(5),
+			);
 			stage_claim_for_index(5, 0, alice_entry.clone());
 			stage_claim_for_index(5, 1, alice_entry.clone());
 
@@ -6988,236 +6785,10 @@ mod airdrop {
 		});
 	}
 
-	#[test]
-	fn extension_validate_accepts_empty_airdrop_when_none_scheduled() {
-		new_test_ext().execute_with(|| {
-			break_airdrop_schedule();
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(1),
-			};
-			assert_ok!(Game::new_game(&schedule));
-			assert_eq!(GameStorage::<Test>::get().expect("game exists").airdrops_scheduled, 0);
-
-			let ticket = 45u64;
-			let signature = TestSignature(ticket, ALICE.encode());
-			assert_ok!(Game::grant_invites(RuntimeOrigin::root(), BOB, 1));
-			assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(BOB), ticket));
-			let nonce = frame_system::Account::<Test>::get(&ALICE).nonce;
-			let tx_ext = GameAsInvitedData { nonce, inviter: BOB, ticket, signature };
-
-			// With no scheduled event the VRF count must be zero; a `Some` carrying zero VRFs is
-			// accepted and the sign-up lands without any registration.
-			assert_ok!(exec_invited_tx(
-				ALICE,
-				tx_ext,
-				Call::sign_up_with_invite {
-					identifier_key: DEFAULT_IDENTIFIER_KEY,
-					airdrops: Some(account_proofs(0)),
-				},
-			));
-			assert!(Players::<Test>::get(AccountOrPerson::Account(ALICE)).is_some());
-			assert_eq!(indiv_pallet_airdrop::Registrations::<Test>::iter().count(), 0);
-		});
-	}
-
-	#[test]
-	fn extension_validate_rejects_airdrop_when_none_scheduled() {
-		new_test_ext().execute_with(|| {
-			break_airdrop_schedule();
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(1),
-			};
-			assert_ok!(Game::new_game(&schedule));
-			assert_eq!(GameStorage::<Test>::get().expect("game exists").airdrops_scheduled, 0);
-
-			let ticket = 45u64;
-			let signature = TestSignature(ticket, ALICE.encode());
-			assert_ok!(Game::grant_invites(RuntimeOrigin::root(), BOB, 1));
-			assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(BOB), ticket));
-			let nonce = frame_system::Account::<Test>::get(&ALICE).nonce;
-			let tx_ext = GameAsInvitedData { nonce, inviter: BOB, ticket, signature };
-
-			// Supplying a VRF for a game that scheduled no event is rejected at validation: the
-			// VRF count (1) does not match the scheduled count (0).
-			assert_noop!(
-				exec_invited_tx(
-					ALICE,
-					tx_ext,
-					Call::sign_up_with_invite {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: Some(account_proofs(1)),
-					},
-				),
-				TransactionExecutionError::Validity(
-					InvalidTransaction::Custom(CustomError::InvalidAirdropVrfCount as u8).into(),
-				),
-			);
-		});
-	}
-
-	#[test]
-	fn extension_validate_accepts_no_airdrop_with_scheduled_events() {
-		new_test_ext().execute_with(|| {
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(2),
-			};
-			assert_ok!(Game::new_game(&schedule));
-
-			let ticket = 46u64;
-			let signature = TestSignature(ticket, ALICE.encode());
-			assert_ok!(Game::grant_invites(RuntimeOrigin::root(), BOB, 1));
-			assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(BOB), ticket));
-			let nonce = frame_system::Account::<Test>::get(&ALICE).nonce;
-			let tx_ext = GameAsInvitedData { nonce, inviter: BOB, ticket, signature };
-
-			assert_ok!(exec_invited_tx(
-				ALICE,
-				tx_ext,
-				Call::sign_up_with_invite {
-					identifier_key: DEFAULT_IDENTIFIER_KEY,
-					airdrops: None
-				},
-			));
-			assert!(Players::<Test>::get(AccountOrPerson::Account(ALICE)).is_some());
-			assert_eq!(indiv_pallet_airdrop::Registrations::<Test>::iter().count(), 0);
-		});
-	}
-
-	#[test]
-	fn extension_validate_rejects_when_one_event_not_accepting() {
-		new_test_ext().execute_with(|| {
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(2),
-			};
-			assert_ok!(Game::new_game(&schedule));
-			let game_index = GameIndex::<Test>::get();
-			// Only the first event accepts registrations; the second stays `Scheduled`.
-			open_airdrop_events(game_index, 1);
-
-			let vrfs = alice_airdrop_vrfs(game_index, 2);
-			let ticket = 47u64;
-			let invite_sig = TestSignature(ticket, ALICE.encode());
-			assert_ok!(Game::grant_invites(RuntimeOrigin::root(), BOB, 1));
-			assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(BOB), ticket));
-			let nonce = frame_system::Account::<Test>::get(&ALICE).nonce;
-			let tx_ext = GameAsInvitedData { nonce, inviter: BOB, ticket, signature: invite_sig };
-
-			// A valid VRF is not enough: the registration must be acceptable by every scheduled
-			// event for the transaction to validate.
-			assert_noop!(
-				exec_invited_tx(
-					ALICE,
-					tx_ext,
-					Call::sign_up_with_invite {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: Some(vrfs),
-					},
-				),
-				TransactionExecutionError::Validity(
-					InvalidTransaction::Custom(CustomError::InvalidAirdropRegistration as u8)
-						.into(),
-				),
-			);
-		});
-	}
-
-	#[test]
-	fn extension_validate_rejects_vrf_count_mismatch() {
-		new_test_ext().execute_with(|| {
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(2),
-			};
-			assert_ok!(Game::new_game(&schedule));
-			let game_index = GameIndex::<Test>::get();
-			open_airdrop_events(game_index, 2);
-
-			let ticket = 48u64;
-			let invite_sig = TestSignature(ticket, ALICE.encode());
-			assert_ok!(Game::grant_invites(RuntimeOrigin::root(), BOB, 1));
-			assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(BOB), ticket));
-			let nonce = frame_system::Account::<Test>::get(&ALICE).nonce;
-			let tx_ext = GameAsInvitedData { nonce, inviter: BOB, ticket, signature: invite_sig };
-
-			// One valid VRF for two scheduled events: rejected with the dedicated custom error
-			// before any verification runs.
-			assert_noop!(
-				exec_invited_tx(
-					ALICE,
-					tx_ext,
-					Call::sign_up_with_invite {
-						identifier_key: DEFAULT_IDENTIFIER_KEY,
-						airdrops: Some(alice_airdrop_vrfs(game_index, 1)),
-					},
-				),
-				TransactionExecutionError::Validity(
-					InvalidTransaction::Custom(CustomError::InvalidAirdropVrfCount as u8).into(),
-				),
-			);
-		});
-	}
-
-	#[test]
-	fn invited_sign_up_registers_into_every_scheduled_event() {
-		new_test_ext().execute_with(|| {
-			let schedule = GameSchedule::<u32, u128> {
-				game_play_time: 10,
-				rounds: 2,
-				max_group_size: 3,
-				airdrops: test_airdrops(2),
-			};
-			assert_ok!(Game::new_game(&schedule));
-			let game_index = GameIndex::<Test>::get();
-			open_airdrop_events(game_index, 2);
-
-			let ticket = 49u64;
-			let invite_sig = TestSignature(ticket, ALICE.encode());
-			assert_ok!(Game::grant_invites(RuntimeOrigin::root(), BOB, 1));
-			assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(BOB), ticket));
-			let nonce = frame_system::Account::<Test>::get(&ALICE).nonce;
-			let tx_ext = GameAsInvitedData { nonce, inviter: BOB, ticket, signature: invite_sig };
-
-			// The full invited transaction (validate then dispatch) lands and registers the
-			// player into every scheduled event.
-			assert_ok!(exec_invited_tx(
-				ALICE,
-				tx_ext,
-				Call::sign_up_with_invite {
-					identifier_key: DEFAULT_IDENTIFIER_KEY,
-					airdrops: Some(alice_airdrop_vrfs(game_index, 2)),
-				},
-			));
-			assert!(Players::<Test>::get(AccountOrPerson::Account(ALICE)).is_some());
-			for airdrop_index in 0..2 {
-				assert_eq!(
-					AirdropRegistrations::<Test>::get(
-						Game::airdrop_event_id(game_index, airdrop_index),
-						alice_event_slot(game_index, airdrop_index),
-					),
-					Some(RegistrationEntry::Account { account_id: ALICE }),
-				);
-			}
-		});
-	}
-
 	// The sign-up calls charge their exact weight up front from the call arguments: the
-	// supplied variant picks the branch (account entries only verify for new players, alias
-	// entries only for recognized ones) and the entry count scales it. No airdrops means the
-	// branch is unknown, so the worst case of both at zero entries is charged.
+	// supplied variant picks the branch (account entries only verify for players that are not
+	// recognized, alias entries only for recognized ones) and the entry count scales it. No
+	// airdrops means the branch is unknown, so the worst case of both at zero entries is charged.
 	#[test]
 	fn sign_up_calls_charge_by_airdrop_variant_and_count() {
 		use frame_support::dispatch::GetDispatchInfo;
@@ -7227,39 +6798,41 @@ mod airdrop {
 		assert_eq!(
 			charged(Call::sign_up_with_account {
 				identifier_key: DEFAULT_IDENTIFIER_KEY,
-				airdrops: Some(account_proofs(2)),
+				airdrops: Some(account_proofs(1)),
 			}),
-			<MockWeightInfo as WeightInfo>::sign_up_with_account_new(2),
+			<MockWeightInfo as WeightInfo>::sign_up_with_account_not_recognized(1),
 		);
 		assert_eq!(
 			charged(Call::sign_up_with_account {
 				identifier_key: DEFAULT_IDENTIFIER_KEY,
-				airdrops: Some(alias_proofs(3)),
+				airdrops: Some(alias_proofs(1)),
 			}),
-			<MockWeightInfo as WeightInfo>::sign_up_with_account_recognized(3),
+			<MockWeightInfo as WeightInfo>::sign_up_with_account_recognized(1),
 		);
 		assert_eq!(
 			charged(Call::sign_up_with_account {
 				identifier_key: DEFAULT_IDENTIFIER_KEY,
 				airdrops: None,
 			}),
-			<MockWeightInfo as WeightInfo>::sign_up_with_account_new(0)
+			<MockWeightInfo as WeightInfo>::sign_up_with_account_not_recognized(0)
 				.max(<MockWeightInfo as WeightInfo>::sign_up_with_account_recognized(0)),
 		);
 
 		assert_eq!(
-			charged(Call::sign_up_with_invite {
+			charged(Call::sign_up_with_account_lite_invite {
+				account: ALICE,
 				identifier_key: DEFAULT_IDENTIFIER_KEY,
-				airdrops: Some(account_proofs(2)),
+				airdrops: Some(account_proofs(1)),
 			}),
-			<MockWeightInfo as WeightInfo>::sign_up_with_invite(2),
+			<MockWeightInfo as WeightInfo>::sign_up_with_account_lite_invite(1),
 		);
 		assert_eq!(
-			charged(Call::sign_up_with_invite {
+			charged(Call::sign_up_with_account_lite_invite {
+				account: ALICE,
 				identifier_key: DEFAULT_IDENTIFIER_KEY,
 				airdrops: None,
 			}),
-			<MockWeightInfo as WeightInfo>::sign_up_with_invite(0),
+			<MockWeightInfo as WeightInfo>::sign_up_with_account_lite_invite(0),
 		);
 
 		let stmt_account = id_to_account(0xA11A5);
@@ -7267,45 +6840,11 @@ mod airdrop {
 			charged(Call::sign_up_with_alias {
 				identifier_key: DEFAULT_IDENTIFIER_KEY,
 				statement_account: stmt_account.clone(),
-				sig: AccountAuthority(stmt_account),
-				airdrops: Some(alias_proofs(2)),
+				sig: StatementSignature(stmt_account),
+				airdrops: Some(alias_proofs(1)),
 			}),
-			<MockWeightInfo as WeightInfo>::sign_up_with_alias(2),
+			<MockWeightInfo as WeightInfo>::sign_up_with_alias(1),
 		);
-	}
-
-	// `GameAsInvited` charges its validation weight from the call's airdrop entry count; a call
-	// that is not `sign_up_with_invite` fails validation before any airdrop work and an unused
-	// extension is free.
-	#[test]
-	fn extension_weight_charges_by_call_airdrop_count() {
-		use sp_runtime::traits::TransactionExtension as _;
-
-		let ticket = 1u64;
-		let ext = crate::GameAsInvited::<Test>::new(Some(GameAsInvitedData {
-			nonce: 0,
-			inviter: BOB,
-			ticket,
-			signature: TestSignature(ticket, ALICE.encode()),
-		}));
-
-		let signup: RuntimeCall = Call::sign_up_with_invite {
-			identifier_key: DEFAULT_IDENTIFIER_KEY,
-			airdrops: Some(account_proofs(2)),
-		}
-		.into();
-		assert_eq!(ext.weight(&signup), <MockWeightInfo as WeightInfo>::as_invited_tx_ext(2));
-
-		let no_airdrops: RuntimeCall =
-			Call::sign_up_with_invite { identifier_key: DEFAULT_IDENTIFIER_KEY, airdrops: None }
-				.into();
-		assert_eq!(ext.weight(&no_airdrops), <MockWeightInfo as WeightInfo>::as_invited_tx_ext(0));
-
-		let other: RuntimeCall = Call::cancel_game {}.into();
-		assert_eq!(ext.weight(&other), <MockWeightInfo as WeightInfo>::as_invited_tx_ext(0));
-
-		let unused = crate::GameAsInvited::<Test>::new(None);
-		assert_eq!(unused.weight(&signup), Weight::zero());
 	}
 
 	#[test]
@@ -7465,287 +7004,74 @@ fn shuffle_step_retrieve_resumes_and_drains_both_phases() {
 	});
 }
 
-/// Verify that the default mock configuration passes all integrity checks,
-/// including the block-fit assertion for the `report` extrinsic.
+/// The mock configuration passes all integrity checks, including the block-fit assertion for
+/// `report`. The test restores the default `MinGroupSize`, which `new_test_ext` lowers.
 #[test]
 fn integrity_test_passes() {
 	new_test_ext().execute_with(|| {
+		MinGroupSize::set(&2);
 		<crate::Pallet<Test> as Hooks<u64>>::integrity_test();
 	});
 }
 
-/// Negative coverage for every reachable failure branch of `GameAsInvited::validate`.
-///
-/// Each test builds an otherwise-valid invited sign-up and perturbs a single precondition so the
-/// extension rejects the transaction with the matching `CustomError`. The airdrop branches
-/// (`InvalidAirdropVrfVariant`, `InvalidAirdropRegistration`) are covered in `mod airdrop`, and
-/// `UnexpectedInvalidity` is a defensive path in the transactional layer that the mock cannot
-/// trigger.
-mod invited_validation {
-	use super::*;
-	use crate::extension::CustomError;
-	use frame_support::dispatch::GetDispatchInfo;
-	use sp_runtime::{
-		traits::{TransactionExtension, TxBaseImplication},
-		transaction_validity::{TransactionSource, TransactionValidityError},
-	};
+#[test]
+#[should_panic(expected = "MinGroupSize must be non-zero")]
+fn integrity_test_rejects_zero_min_group_size() {
+	new_test_ext().execute_with(|| {
+		MinGroupSize::set(&0);
+		<crate::Pallet<Test> as Hooks<u64>>::integrity_test();
+	});
+}
 
-	const TICKET: u64 = 44;
+/// The mock is not a testnet, so it rejects single-player groups.
+#[test]
+#[should_panic(expected = "MinGroupSize must be at least 2 outside a testnet")]
+fn integrity_test_rejects_min_group_size_of_one() {
+	new_test_ext().execute_with(|| {
+		MinGroupSize::set(&1);
+		<crate::Pallet<Test> as Hooks<u64>>::integrity_test();
+	});
+}
 
-	/// A schedule whose game sits in its registration phase at genesis time (`now == 0`), with
-	/// `registration_ends == 8`. No airdrop, so the airdrop validation path is skipped.
-	fn registration_schedule() -> GameSchedule<u32, u128> {
-		GameSchedule::<u32, u128> {
-			game_play_time: 10,
-			rounds: 1,
-			max_group_size: 2,
-			..Default::default()
-		}
-	}
+/// When `MinGroupSize` equals `MaxGroupSize`, no `max_group_size` is valid.
+#[test]
+#[should_panic(expected = "MinGroupSize must be less than MaxGroupSize")]
+fn integrity_test_rejects_min_group_size_at_max() {
+	new_test_ext().execute_with(|| {
+		MinGroupSize::set(&<Test as Config>::MaxGroupSize::get());
+		<crate::Pallet<Test> as Hooks<u64>>::integrity_test();
+	});
+}
 
-	/// Create a game in its registration phase.
-	fn start_registration_game() {
-		assert_ok!(Game::new_game(&registration_schedule()));
-	}
-
-	/// Grant BOB an invite and register a ticket, so `PendingInvites(BOB, TICKET)` exists.
-	fn create_pending_invite() {
-		assert_ok!(Game::grant_invites(RuntimeOrigin::root(), BOB, 1));
-		assert_ok!(Game::set_invite_ticket(RuntimeOrigin::signed(BOB), TICKET));
-	}
-
-	/// The invited-sign-up call ALICE submits.
-	fn sign_up_call() -> Call<Test> {
-		Call::sign_up_with_invite { identifier_key: DEFAULT_IDENTIFIER_KEY, airdrops: None }
-	}
-
-	/// Extension data with a nonce and ticket signature that are valid for ALICE.
-	fn valid_data() -> GameAsInvitedData<Test> {
-		GameAsInvitedData {
-			nonce: frame_system::Account::<Test>::get(&ALICE).nonce,
-			inviter: BOB,
-			ticket: TICKET,
-			signature: TestSignature(TICKET, ALICE.encode()),
-		}
-	}
-
-	fn assert_rejected(result: Result<(), TransactionExecutionError>, error: CustomError) {
-		assert_noop!(
-			result,
-			TransactionExecutionError::Validity(InvalidTransaction::Custom(error as u8).into())
+/// A runtime shipping a shuffle below the floor fails at construction, rather than cancelling
+/// every game it ever runs.
+#[test]
+#[should_panic(expected = "must be at least `MinStepPhaseDuration`")]
+fn integrity_test_rejects_a_shuffle_below_the_floor() {
+	new_test_ext().execute_with(|| {
+		MockShuffleDuration::set(
+			&(<<Test as Config>::MinStepPhaseDuration as Get<u32>>::get() - 1),
 		);
-	}
+		<crate::Pallet<Test> as Hooks<u64>>::integrity_test();
+	});
+}
 
-	// Baseline: the fully valid setup that every negative test perturbs must itself succeed, so
-	// each rejection below is attributable to the single precondition it removes.
-	#[test]
-	fn valid_invited_sign_up_succeeds() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			create_pending_invite();
-			assert_ok!(exec_invited_tx(ALICE, valid_data(), sign_up_call()));
-			assert!(Players::<Test>::contains_key(AccountOrPerson::Account(ALICE)));
-		});
-	}
-
-	#[test]
-	fn origin_not_signed_rejected() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			create_pending_invite();
-
-			// `exec_invited_tx` always signs, so drive `validate` directly with a `None` origin.
-			let call: RuntimeCall = sign_up_call().into();
-			let info = call.get_dispatch_info();
-			let ext = crate::GameAsInvited::<Test>::new(Some(valid_data()));
-			let result = ext.validate(
-				frame_system::RawOrigin::None.into(),
-				&call,
-				&info,
-				0,
-				(),
-				&TxBaseImplication(()),
-				TransactionSource::External,
-			);
-			let expected: TransactionValidityError =
-				InvalidTransaction::Custom(CustomError::OriginNotSigned as u8).into();
-			assert_eq!(result.err(), Some(expected));
-		});
-	}
-
-	#[test]
-	fn call_not_sign_up_with_invite_rejected() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			create_pending_invite();
-
-			// A signed origin with the extension, but a call that is not `sign_up_with_invite`.
-			assert_rejected(
-				exec_invited_tx(ALICE, valid_data(), Call::set_invite_ticket { ticket: 1 }),
-				CustomError::CallNotSignUpWithInvite,
-			);
-		});
-	}
-
-	#[test]
-	fn not_new_player_rejected() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			create_pending_invite();
-
-			// ALICE joins as an account player first, so she is no longer a new player.
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(ALICE),
-				DEFAULT_IDENTIFIER_KEY,
-				None
-			));
-			assert!(Players::<Test>::contains_key(AccountOrPerson::Account(ALICE)));
-
-			assert_rejected(
-				exec_invited_tx(ALICE, valid_data(), sign_up_call()),
-				CustomError::NotNewPlayer,
-			);
-		});
-	}
-
-	#[test]
-	fn no_game_rejected() {
-		new_test_ext().execute_with(|| {
-			// No `new_game`, so `Game::get()` is `None`.
-			assert_rejected(
-				exec_invited_tx(ALICE, valid_data(), sign_up_call()),
-				CustomError::NoGame,
-			);
-		});
-	}
-
-	#[test]
-	fn game_registration_ended_rejected() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			create_pending_invite();
-
-			// Advance time to the registration deadline.
-			let registration_ends = GameTimes::<Test>::registration_end(&registration_schedule());
-			MOCK_UNIX_TIME
-				.with(|t| *t.borrow_mut() = Duration::from_secs(registration_ends as u64));
-
-			assert_rejected(
-				exec_invited_tx(ALICE, valid_data(), sign_up_call()),
-				CustomError::GameRegistrationEnded,
-			);
-		});
-	}
-
-	#[test]
-	fn game_not_in_registration_rejected() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			create_pending_invite();
-
-			// Force the game out of its registration state while keeping `now < registration_ends`
-			// (the only way to reach this branch, since the state machine would otherwise change
-			// state only once the deadline has already passed).
-			crate::Game::<Test>::mutate(|game| {
-				game.as_mut().expect("game exists").state =
-					GameState::Reporting { player_count: 0 };
-			});
-
-			assert_rejected(
-				exec_invited_tx(ALICE, valid_data(), sign_up_call()),
-				CustomError::GameNotInRegistration,
-			);
-		});
-	}
-
-	#[test]
-	fn account_already_used_for_stmt_account_rejected() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			create_pending_invite();
-
-			// Mark ALICE as an existing statement account.
-			crate::StmtAccountToAlias::<Test>::insert(ALICE, [1u8; 32]);
-
-			assert_rejected(
-				exec_invited_tx(ALICE, valid_data(), sign_up_call()),
-				CustomError::AccountAlreadyUsedForStmtAccount,
-			);
-		});
-	}
-
-	#[test]
-	fn cannot_onboard_already_onboarded_rejected() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			create_pending_invite();
-
-			// ALICE is already a score participant, so onboarding for recognition would fail.
-			assert_ok!(indiv_pallet_score::Pallet::<Test>::onboard_for_recognition(&ALICE));
-
-			assert_rejected(
-				exec_invited_tx(ALICE, valid_data(), sign_up_call()),
-				CustomError::CannotOnboardAlreadyOnboarded,
-			);
-		});
-	}
-
-	#[test]
-	fn no_pending_invite_rejected() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			// No `create_pending_invite`, so `PendingInvites(BOB, TICKET)` is absent.
-			assert_rejected(
-				exec_invited_tx(ALICE, valid_data(), sign_up_call()),
-				CustomError::NoPendingInvite,
-			);
-		});
-	}
-
-	#[test]
-	fn invalid_signature_rejected() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			create_pending_invite();
-
-			// A ticket signature over the wrong message (BOB instead of the signer ALICE).
-			let data = GameAsInvitedData {
-				signature: TestSignature(TICKET, BOB.encode()),
-				..valid_data()
-			};
-
-			assert_rejected(
-				exec_invited_tx(ALICE, data, sign_up_call()),
-				CustomError::InvalidSignature,
-			);
-		});
-	}
-
-	#[test]
-	fn stale_nonce_rejected() {
-		new_test_ext().execute_with(|| {
-			start_registration_game();
-			create_pending_invite();
-
-			// `valid_data` captures ALICE's current nonce (0); bumping the account nonce past it
-			// makes the provided nonce stale. This is a raw `InvalidTransaction::Stale`, not a
-			// `CustomError`, since the nonce check delegates to `CheckNonce`.
-			let data = valid_data();
-			frame_system::Account::<Test>::mutate(&ALICE, |account| account.nonce = 1);
-
-			assert_noop!(
-				exec_invited_tx(ALICE, data, sign_up_call()),
-				TransactionExecutionError::Validity(InvalidTransaction::Stale.into())
-			);
-		});
-	}
+/// A runtime shipping a player process below the floor fails at construction.
+#[test]
+#[should_panic(expected = "must be at least `MinStepPhaseDuration`")]
+fn integrity_test_rejects_a_player_process_below_the_floor() {
+	new_test_ext().execute_with(|| {
+		MockPlayerProcessDuration::set(
+			&(<<Test as Config>::MinStepPhaseDuration as Get<u32>>::get() - 1),
+		);
+		<crate::Pallet<Test> as Hooks<u64>>::integrity_test();
+	});
 }
 
 /// A lite person invites themselves, i.e. the account they bound to their alias in the score
-/// context, to play the game without any deposit.
+/// context, to play the game.
 mod sign_up_with_account_lite_invite {
 	use super::*;
-	use deposit::DepositStorage;
 	use frame_support::dispatch::{DispatchResultWithPostInfo, Pays};
 	use sp_runtime::DispatchError;
 	use sp_statement_store::{get_allowance, StatementAllowance};
@@ -7782,10 +7108,10 @@ mod sign_up_with_account_lite_invite {
 	}
 
 	/// A lite person signs their designated account up for free: it is registered for the ongoing
-	/// game with an invited credibility, no deposit is taken, the statement allowance is granted
-	/// once, and the account goes on to attend the game.
+	/// game with an invited credibility, the statement allowance is granted once, and the account
+	/// goes on to attend the game.
 	#[test]
-	fn lite_person_signs_up_without_deposit_and_plays() {
+	fn lite_person_signs_up_and_plays() {
 		new_test_ext().execute_with(|| {
 			System::set_block_number(1);
 			let player = AccountOrPerson::Account(PRODUCT_KEY);
@@ -7806,22 +7132,20 @@ mod sign_up_with_account_lite_invite {
 					);
 					let player_info =
 						Players::<Test>::get(&player).expect("the account is a player");
-					assert!(player_info.registered);
+					assert!(player_info.is_registered());
 					assert!(matches!(player_info.credibility, PlayerCredibility::Invited));
 					assert_eq!(player_info.first_game, game_index);
 					assert!(indiv_pallet_score::Participants::<Test>::contains_key(&player));
 					assert_eq!(get_allowance(PRODUCT_KEY), PlayerStatementLimit::get());
-					assert!(DepositStorage::<Test>::get().active.is_empty());
 				},
 				|| {
 					assert_ok!(Game::report(
 						RuntimeOrigin::signed(PRODUCT_KEY),
-						vec![BoundedVec::new()].try_into().unwrap(),
+						vec![BoundedVec::new()].try_into().unwrap()
 					));
 				},
 			);
 
-			assert!(DepositStorage::<Test>::get().active.is_empty());
 			assert_eq!(get_allowance(PRODUCT_KEY), PlayerStatementLimit::get());
 			assert!(!ArchivedPlayers::<Test>::contains_key(&player));
 			let score = indiv_pallet_score::Participants::<Test>::get(&player)
@@ -7845,11 +7169,7 @@ mod sign_up_with_account_lite_invite {
 			// for lack of players.
 			let schedule = game_schedule(10);
 			assert_ok!(Game::new_game(&schedule));
-			assert_ok!(Game::sign_up_with_account(
-				RuntimeOrigin::signed(BOB),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			));
+			assert_ok!(sign_up_with_lite_invite(BOB));
 			let registration_ends = GameTimes::<Test>::registration_end(&schedule);
 			MOCK_UNIX_TIME
 				.with(|t| *t.borrow_mut() = Duration::from_secs((registration_ends + 1) as u64));
@@ -7860,7 +7180,39 @@ mod sign_up_with_account_lite_invite {
 			advance_process(); // shuffle to report
 			assert_noop!(lite_invite(PRODUCT_KEY), Error::<Test>::NoRegistration);
 			assert!(!Players::<Test>::contains_key(AccountOrPerson::Account(PRODUCT_KEY)));
-			assert!(LiteInvites::<Test>::iter().next().is_none());
+			assert!(!LiteInvites::<Test>::contains_key(LITE_ALIAS));
+		});
+	}
+
+	/// A game that left its registration state accepts no lite invite, also before the
+	/// registration deadline.
+	#[test]
+	fn lite_invite_needs_the_registration_state() {
+		new_test_ext().execute_with(|| {
+			start_game(10);
+			// The game steps leave the registration state only after the deadline, so the test
+			// sets the state.
+			crate::Game::<Test>::mutate(|game| {
+				game.as_mut().expect("a game is ongoing").state =
+					GameState::Reporting { player_count: 0 };
+			});
+
+			assert_noop!(lite_invite(PRODUCT_KEY), Error::<Test>::NoRegistration);
+		});
+	}
+
+	/// The score pallet onboards an account once. An account that is a score participant
+	/// without being a player is therefore not signed up.
+	#[test]
+	fn already_onboarded_account_cannot_be_invited() {
+		new_test_ext().execute_with(|| {
+			start_game(10);
+			assert_ok!(indiv_pallet_score::Pallet::<Test>::onboard_for_recognition(&PRODUCT_KEY));
+
+			assert_noop!(
+				lite_invite(PRODUCT_KEY),
+				indiv_pallet_score::Error::<Test>::AlreadyParticipating
+			);
 		});
 	}
 
@@ -7893,11 +7245,34 @@ mod sign_up_with_account_lite_invite {
 			assert_ok!(lite_invite(PRODUCT_KEY));
 			assert!(!ArchivedPlayers::<Test>::contains_key(&player));
 			let player_info = Players::<Test>::get(&player).expect("the account is a player again");
-			assert!(player_info.registered);
+			assert!(player_info.is_registered());
 			assert!(matches!(player_info.credibility, PlayerCredibility::Invited));
 			assert_eq!(player_info.first_game, next_game);
 			assert_eq!(get_allowance(PRODUCT_KEY), PlayerStatementLimit::get());
-			assert!(DepositStorage::<Test>::get().active.is_empty());
+		});
+	}
+
+	/// An account that unregisters stays a player and cannot sign up again for the game, with a
+	/// lite invite or with `sign_up_with_account`.
+	#[test]
+	fn lite_invited_account_that_unregisters_cannot_sign_up_again() {
+		new_test_ext().execute_with(|| {
+			start_game(10);
+			assert_ok!(lite_invite(PRODUCT_KEY));
+			assert_ok!(Game::unregister(RuntimeOrigin::signed(PRODUCT_KEY)));
+
+			let error = lite_invite(PRODUCT_KEY).expect_err("the account is still a player");
+			assert_eq!(error.error, Error::<Test>::UseInviteButAlreadyPlaying.into());
+
+			assert_noop!(
+				Game::sign_up_with_account(
+					RuntimeOrigin::signed(PRODUCT_KEY),
+					DEFAULT_IDENTIFIER_KEY,
+					None,
+				),
+				Error::<Test>::UnregisteredFromGame
+			);
+			assert_eq!(get_allowance(PRODUCT_KEY), PlayerStatementLimit::get());
 		});
 	}
 
@@ -7912,6 +7287,32 @@ mod sign_up_with_account_lite_invite {
 			let error = lite_invite(PRODUCT_KEY).expect_err("the account is already a player");
 			assert_eq!(error.error, Error::<Test>::UseInviteButAlreadyPlaying.into());
 			assert_eq!(error.post_info.pays_fee, Pays::Yes);
+		});
+	}
+
+	/// An account that attended a game stays an active player. A lite invite for the next game is
+	/// rejected, even though the account has not signed up for that game yet.
+	#[test]
+	fn lite_invite_of_an_active_player_fails_in_the_next_game() {
+		new_test_ext().execute_with(|| {
+			run_game_scenario_with_phase(
+				game_schedule(10),
+				|| {
+					assert_ok!(lite_invite(PRODUCT_KEY));
+				},
+				|| {
+					assert_ok!(Game::report(
+						RuntimeOrigin::signed(PRODUCT_KEY),
+						vec![BoundedVec::new()].try_into().unwrap()
+					));
+				},
+			);
+
+			start_game(25);
+			let player_info = Players::<Test>::get(AccountOrPerson::Account(PRODUCT_KEY))
+				.expect("the account is an active player");
+			assert_eq!(player_info.registration, PlayerRegistration::NotRegistered);
+			assert_noop!(lite_invite(PRODUCT_KEY), Error::<Test>::UseInviteButAlreadyPlaying);
 		});
 	}
 
@@ -7991,6 +7392,1513 @@ mod sign_up_with_account_lite_invite {
 
 			assert!(LiteInvites::<Test>::iter().next().is_none());
 			assert!(Players::<Test>::iter().next().is_none());
+		});
+	}
+}
+
+mod game_steps {
+	use super::*;
+	use frame_support::{
+		dispatch::GetDispatchInfo,
+		storage::{with_transaction, TransactionOutcome},
+		traits::Authorize,
+		weights::WeightMeter,
+	};
+	use indiv_support::{
+		traits::{RingMembersState, RingMutationMode},
+		tx_priority,
+		weight_budget::OcwWeightBudget,
+	};
+	use sp_runtime::{
+		traits::Dispatchable,
+		transaction_validity::{TransactionSource, TransactionValidityError},
+		DispatchError, Weight,
+	};
+
+	/// Game 1 in the given state, with a group of three and one round.
+	fn put_game(state: GameState<AccountId32>, shuffle_deadline: u32) {
+		GameIndex::<Test>::put(1);
+		crate::Game::<Test>::put(GameInfo {
+			index: 1,
+			registration_ends: 100,
+			shuffle_deadline,
+			game_date: 150,
+			report_ends: 300,
+			state,
+			max_group_size: 3,
+			rounds: 1,
+			pending_attendance: 0,
+			airdrops_scheduled: 0,
+			tenure_claim_opens: 0,
+		});
+	}
+
+	fn set_time(secs: u64) {
+		MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs(secs));
+	}
+
+	fn not_due() -> TransactionValidityError {
+		InvalidTransaction::Custom(AuthorizeInvalidity::NotDue as u8).into()
+	}
+
+	fn wrong_game() -> TransactionValidityError {
+		InvalidTransaction::Custom(AuthorizeInvalidity::WrongGame as u8).into()
+	}
+
+	fn not_local() -> TransactionValidityError {
+		InvalidTransaction::Custom(AuthorizeInvalidity::TransactionNotLocal as u8).into()
+	}
+
+	/// A game with one signed-up player, then forced into `state`. Returns the game index.
+	fn one_player_game(max_group_size: u32, state: GameState<AccountId32>) -> GameIdx {
+		let schedule = GameSchedule::<u32, u128> {
+			game_play_time: 1000,
+			rounds: 1,
+			max_group_size,
+			airdrops: Default::default(),
+			tenure_claim_window: 0,
+		};
+		assert_ok!(Game::new_game(&schedule));
+		assert_ok!(sign_up_with_lite_invite(ALICE));
+		crate::Game::<Test>::mutate(|game| game.as_mut().expect("game in storage").state = state);
+		GameIndex::<Test>::get()
+	}
+
+	/// Dispatches the step `call` with the authorized origin and checks its post-dispatch info.
+	/// `expected` is charged and is below the declared weight. No fee is paid.
+	fn assert_step_charges(call: Call<Test>, expected: Weight) {
+		let declared = call.get_dispatch_info().call_weight;
+		let post = RuntimeCall::from(call)
+			.dispatch(frame_system::RawOrigin::Authorized.into())
+			.expect("the step runs");
+		assert_eq!(post.actual_weight, Some(expected));
+		assert!(expected.all_lt(declared), "{expected:?} must be below {declared:?}");
+		assert_eq!(post.pays_fee, Pays::No);
+	}
+
+	/// Dispatches the metered step `call` and checks its refund. `inner` is the step function
+	/// the call wraps. The charge must equal what `inner` meters on the same state plus the
+	/// call's base.
+	fn assert_metered_step_refunds(call: Call<Test>, inner: impl FnOnce(&mut WeightMeter)) {
+		assert_eq!(
+			call.get_dispatch_info().call_weight,
+			OcwWeightBudget::from_normal_max::<Test>().weight()
+		);
+		// The inner step runs on a rolled-back copy of the state. The call below therefore sees
+		// the same state.
+		let mut meter = WeightMeter::new();
+		let _ = with_transaction(|| -> TransactionOutcome<Result<(), DispatchError>> {
+			inner(&mut meter);
+			TransactionOutcome::Rollback(Ok(()))
+		});
+		let inner_cost = meter.consumed();
+		assert!(!inner_cost.is_zero(), "the inner step must meter its work");
+		assert_step_charges(call, inner_cost.saturating_add(MockWeightInfo::game_step_base()));
+	}
+
+	#[test]
+	fn the_offchain_worker_submits_the_due_step_and_nothing_when_idle() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			clear_pool();
+
+			// No game and no schedule: nothing is due.
+			<Game as OffchainWorker<u64>>::offchain_worker(1);
+			assert!(submitted_calls().is_empty());
+
+			// A schedule makes `start_game` due.
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 100,
+				rounds: 1,
+				max_group_size: 3,
+				..Default::default()
+			};
+			assert_ok!(Game::schedule_games(RuntimeOrigin::root(), vec![schedule]));
+			<Game as OffchainWorker<u64>>::offchain_worker(1);
+			assert_eq!(
+				submitted_calls(),
+				vec![RuntimeCall::Game(Call::start_game { discriminator: 1 })]
+			);
+
+			// The submitted step is valid and opens the game.
+			dispatch_next_step();
+			assert_eq!(
+				crate::Game::<Test>::get().unwrap().state,
+				GameState::Registration { next_player_index: 0 }
+			);
+		});
+	}
+
+	#[test]
+	fn the_offchain_worker_waits_for_the_score_session_until_the_shuffle_deadline() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			clear_pool();
+
+			indiv_pallet_members::RingsState::<Test>::insert(
+				PEOPLE_MEMBER_IDENTIFIER,
+				RingMembersState { mode: RingMutationMode::Mutating(u8::MAX) },
+			);
+			assert!(!indiv_pallet_score::Pallet::<Test>::can_start_attendance_report_session());
+			put_game(
+				GameState::Shuffle { step: ShuffleStep::Step4AwaitSession { player_count: 0 } },
+				200,
+			);
+			set_time(150);
+
+			// The step stays due on chain. Only its submission is skipped.
+			<Game as OffchainWorker<u64>>::offchain_worker(1);
+			assert!(submitted_calls().is_empty());
+			assert_eq!(Game::next_step(), Some(NextStep::AdvanceShuffle));
+
+			// Past the shuffle deadline the step is submitted. It cancels the game.
+			set_time(201);
+			<Game as OffchainWorker<u64>>::offchain_worker(1);
+			assert_eq!(
+				submitted_calls(),
+				vec![RuntimeCall::Game(Call::advance_shuffle { game_index: 1, discriminator: 1 })]
+			);
+			dispatch_next_step();
+			assert!(matches!(
+				crate::Game::<Test>::get().unwrap().state,
+				GameState::Cancelling { .. }
+			));
+		});
+	}
+
+	#[test]
+	fn step_is_valid_only_when_due_for_the_current_game() {
+		new_test_ext().execute_with(|| {
+			put_game(GameState::Registration { next_player_index: 0 }, 200);
+			let authorize = |call: Call<Test>| {
+				call.authorize(TransactionSource::Local).expect("the call is authorized")
+			};
+			let end_registration = |game_index, discriminator| Call::<Test>::end_registration {
+				game_index,
+				discriminator,
+			};
+
+			// The registration deadline has not passed.
+			assert_eq!(authorize(end_registration(1, 0)), Err(not_due()));
+
+			set_time(100);
+			// Another game, older or newer.
+			assert_eq!(authorize(end_registration(0, 0)), Err(wrong_game()));
+			assert_eq!(authorize(end_registration(2, 0)), Err(wrong_game()));
+			// Another step of the current game.
+			assert_eq!(
+				authorize(Call::<Test>::advance_shuffle { game_index: 1, discriminator: 0 }),
+				Err(not_due())
+			);
+
+			// The due step is valid from a local source.
+			let (validity, refund) = authorize(end_registration(1, 0)).expect("the step is due");
+			assert_eq!(refund, Weight::zero());
+			assert_eq!(
+				validity.provides,
+				vec![("indiv-pallet-game", (NextStep::EndRegistration as u8, 1u32)).encode()]
+			);
+			assert_eq!(validity.priority, tx_priority::PROTOCOL_LIVENESS);
+			assert!(!validity.propagate);
+			// The discriminator does not change the tag.
+			assert_eq!(authorize(end_registration(1, 7)).unwrap().0.provides, validity.provides);
+
+			// A `start_game` step is tagged with the index the new game takes.
+			crate::Game::<Test>::kill();
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 1000,
+				rounds: 1,
+				max_group_size: 3,
+				..Default::default()
+			};
+			assert_ok!(Game::schedule_games(RuntimeOrigin::root(), vec![schedule]));
+			let (validity, _) =
+				authorize(Call::<Test>::start_game { discriminator: 0 }).expect("the step is due");
+			assert_eq!(
+				validity.provides,
+				vec![("indiv-pallet-game", (NextStep::StartGame as u8, 2u32)).encode()]
+			);
+		});
+	}
+
+	#[test]
+	fn step_from_an_external_source_rejected() {
+		new_test_ext().execute_with(|| {
+			// Game 1 in registration and its deadline has passed, so `end_registration` is due.
+			put_game(GameState::Registration { next_player_index: 0 }, 200);
+			set_time(100);
+			let end_registration =
+				Call::<Test>::end_registration { game_index: 1, discriminator: 0 };
+
+			// The due step is rejected from an external source.
+			assert_eq!(
+				end_registration.authorize(TransactionSource::External),
+				Some(Err(not_local()))
+			);
+
+			// Local and in-block sources are accepted.
+			for source in [TransactionSource::Local, TransactionSource::InBlock] {
+				assert!(end_registration.authorize(source).unwrap().is_ok());
+			}
+		});
+	}
+
+	#[test]
+	fn start_game_is_not_due_with_a_game_or_without_a_schedule() {
+		new_test_ext().execute_with(|| {
+			let start_game = Call::<Test>::start_game { discriminator: 0 };
+			// Nothing scheduled.
+			assert_eq!(start_game.authorize(TransactionSource::Local), Some(Err(not_due())));
+
+			// A schedule, but a game is ongoing.
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 1000,
+				rounds: 1,
+				max_group_size: 3,
+				..Default::default()
+			};
+			assert_ok!(Game::schedule_games(RuntimeOrigin::root(), vec![schedule]));
+			put_game(GameState::Registration { next_player_index: 0 }, 200);
+			assert_eq!(start_game.authorize(TransactionSource::Local), Some(Err(not_due())));
+		});
+	}
+
+	#[test]
+	fn end_reporting_is_due_early_once_no_attendance_is_pending() {
+		new_test_ext().execute_with(|| {
+			let end_reporting = Call::<Test>::end_reporting { game_index: 1, discriminator: 0 };
+			// Before `report_ends`, with one attendance still pending.
+			put_game(GameState::Reporting { player_count: 1 }, 200);
+			crate::Game::<Test>::mutate(|game| game.as_mut().unwrap().pending_attendance = 1);
+			set_time(200);
+			assert_eq!(end_reporting.authorize(TransactionSource::Local), Some(Err(not_due())));
+
+			// No attendance pending, but the game has not started.
+			crate::Game::<Test>::mutate(|game| game.as_mut().unwrap().pending_attendance = 0);
+			set_time(149);
+			assert_eq!(Game::next_step(), None);
+			assert_eq!(end_reporting.authorize(TransactionSource::Local), Some(Err(not_due())));
+
+			// The game has started.
+			set_time(150);
+			assert_eq!(Game::next_step(), Some(NextStep::EndReporting));
+			assert!(end_reporting.authorize(TransactionSource::Local).unwrap().is_ok());
+		});
+	}
+
+	#[test]
+	fn the_offchain_worker_submits_the_shuffle_once_the_session_is_available() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			clear_pool();
+			assert!(indiv_pallet_score::Pallet::<Test>::can_start_attendance_report_session());
+			put_game(
+				GameState::Shuffle { step: ShuffleStep::Step4AwaitSession { player_count: 1 } },
+				200,
+			);
+			set_time(150);
+
+			<Game as OffchainWorker<u64>>::offchain_worker(1);
+			assert_eq!(
+				submitted_calls(),
+				vec![RuntimeCall::Game(Call::advance_shuffle { game_index: 1, discriminator: 1 })]
+			);
+		});
+	}
+
+	#[test]
+	fn the_offchain_worker_waits_for_credit_buffer_space() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			clear_pool();
+			// One player, whose worst case with a group of three and one round is two attestation
+			// credits plus one credit per tenure threshold.
+			let game_index = one_player_game(
+				3,
+				GameState::PlayerProcess {
+					step: PlayerProcessStep::Step1ProcessPlayers {
+						last_iteration: None,
+						player_count: 1,
+					},
+				},
+			);
+			let max_credits = 2 + MaxTenureThresholds::get();
+			// The buffer is one credit short of the worst case.
+			MockCreditCapacity::set(&(max_credits - 1));
+
+			// The step stays due on chain. Only its submission is skipped.
+			<Game as OffchainWorker<u64>>::offchain_worker(1);
+			assert!(submitted_calls().is_empty());
+			assert_eq!(Game::next_step(), Some(NextStep::ProcessPlayers));
+
+			// Submitted by someone else, the step makes no progress and charges its base cost.
+			assert_step_charges(
+				Call::<Test>::process_players { game_index, discriminator: 0 },
+				MockWeightInfo::player_process_step1()
+					.saturating_add(MockWeightInfo::game_step_base()),
+			);
+			assert!(matches!(
+				crate::Game::<Test>::get().unwrap().state,
+				GameState::PlayerProcess {
+					step: PlayerProcessStep::Step1ProcessPlayers { last_iteration: None, .. },
+				}
+			));
+
+			// A committed tree frees the buffer and the step is submitted.
+			MockCreditCapacity::set(&max_credits);
+			<Game as OffchainWorker<u64>>::offchain_worker(1);
+			assert_eq!(
+				submitted_calls(),
+				vec![RuntimeCall::Game(Call::process_players { game_index, discriminator: 1 })]
+			);
+		});
+	}
+
+	#[test]
+	fn advance_shuffle_refunds_the_unused_budget() {
+		new_test_ext().execute_with(|| {
+			let game_index = one_player_game(
+				2,
+				GameState::Shuffle { step: ShuffleStep::Step1Insert { last_iteration: None } },
+			);
+			assert_metered_step_refunds(
+				Call::<Test>::advance_shuffle { game_index, discriminator: 0 },
+				|meter| Game::shuffles(meter, crate::Game::<Test>::get().unwrap()),
+			);
+			assert!(
+				!matches!(
+					crate::Game::<Test>::get().unwrap().state,
+					GameState::Shuffle { step: ShuffleStep::Step1Insert { .. } }
+				),
+				"the shuffle made progress"
+			);
+		});
+	}
+
+	#[test]
+	fn process_players_refunds_the_unused_budget() {
+		new_test_ext().execute_with(|| {
+			// Step 1 with one player, whose attendance the step settles.
+			let game_index = one_player_game(
+				3,
+				GameState::PlayerProcess {
+					step: PlayerProcessStep::Step1ProcessPlayers {
+						last_iteration: None,
+						player_count: 1,
+					},
+				},
+			);
+			assert_ok!(indiv_pallet_score::Pallet::<Test>::start_attendance_report_session());
+			assert_metered_step_refunds(
+				Call::<Test>::process_players { game_index, discriminator: 0 },
+				Game::player_process_step1,
+			);
+			assert_eq!(
+				crate::Game::<Test>::get().unwrap().state,
+				GameState::PlayerProcess { step: PlayerProcessStep::Step2ClearIndices }
+			);
+
+			// Step 2 on the same game, which removes it.
+			assert_metered_step_refunds(
+				Call::<Test>::process_players { game_index, discriminator: 0 },
+				Game::player_process_step2,
+			);
+			assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+		});
+	}
+
+	/// The refund of step 2 leaves the charge for the chunks that the call clears.
+	#[test]
+	fn process_players_charges_the_step2_chunks_it_clears() {
+		// 250 entries need 3 chunks.
+		committed_ext(|| put_step2_game(250, 30)).execute_with(|| {
+			assert_step_charges(
+				Call::<Test>::process_players { game_index: 0, discriminator: 0 },
+				MockWeightInfo::game_step_base().saturating_add(step2_weight(3)),
+			);
+			assert_eq!(IndexToPlayer::<Test>::iter().count(), 0);
+			assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+		});
+	}
+
+	/// The refund of the shuffle drain leaves the charge for the chunks that the call clears.
+	#[test]
+	fn advance_cancelling_charges_the_shuffle_chunks_it_clears() {
+		// 250 entries need 3 chunks.
+		committed_ext(|| put_cancelling_game(250, 30)).execute_with(|| {
+			assert_step_charges(
+				Call::<Test>::advance_cancelling { game_index: 0, discriminator: 0 },
+				MockWeightInfo::game_step_base()
+					.saturating_add(shuffle_drain_weight(3))
+					.saturating_add(last_player_drain_weight()),
+			);
+			assert_eq!(crate::ShuffleRecognized::<Test>::iter().count(), 0);
+			assert!(crate::Game::<Test>::get().is_none(), "the game is removed");
+		});
+	}
+
+	#[test]
+	fn advance_cancelling_refunds_the_unused_budget() {
+		new_test_ext().execute_with(|| {
+			put_game(GameState::Cancelling { step: CancellingStep::Step1DrainShuffle }, 200);
+			let player = AccountOrPerson::<AccountId32>::Account(ALICE);
+			crate::ShuffleRecognized::<Test>::insert(0, [1u8; 32], &player);
+			crate::ShuffleNotRecognized::<Test>::insert(0, [2u8; 32], &player);
+
+			assert_metered_step_refunds(
+				Call::<Test>::advance_cancelling { game_index: 1, discriminator: 0 },
+				Game::process_cancelling,
+			);
+			assert!(crate::Game::<Test>::get().is_none(), "the drained game is removed");
+		});
+	}
+
+	#[test]
+	fn end_registration_charges_the_branch_taken() {
+		new_test_ext().execute_with(|| {
+			// Shuffle branch: a group of two needs one player.
+			let game_index = one_player_game(2, GameState::Registration { next_player_index: 1 });
+			let game = crate::Game::<Test>::get().unwrap();
+			set_time(game.registration_ends.into());
+			assert_step_charges(
+				Call::<Test>::end_registration { game_index, discriminator: 0 },
+				MockWeightInfo::end_registration_shuffle(),
+			);
+			assert_eq!(
+				crate::Game::<Test>::get().unwrap().state,
+				GameState::Shuffle { step: ShuffleStep::Step1Insert { last_iteration: None } }
+			);
+
+			// Cancel branch: nobody signed up for a game without an airdrop. The declared weight
+			// covers one airdrop, so this charge is below it.
+			crate::Game::<Test>::kill();
+			Players::<Test>::remove(AccountOrPerson::<AccountId32>::Account(ALICE));
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 2000,
+				rounds: 1,
+				max_group_size: 2,
+				airdrops: Default::default(),
+				tenure_claim_window: 0,
+			};
+			assert_ok!(Game::new_game(&schedule));
+			let game = crate::Game::<Test>::get().unwrap();
+			assert_eq!(game.airdrops_scheduled, 0);
+			set_time(game.registration_ends.into());
+			assert_step_charges(
+				Call::<Test>::end_registration { game_index: game.index, discriminator: 0 },
+				MockWeightInfo::end_registration_cancel(0),
+			);
+			assert!(matches!(
+				crate::Game::<Test>::get().unwrap().state,
+				GameState::Cancelling { .. }
+			));
+		});
+	}
+}
+
+#[test]
+fn signing_context_constant_is_the_context_the_pallet_verifies() {
+	// The mock's network suffix is `paseo`.
+	let expected = indiv_support::context::build_product_context(
+		crate::PRODUCT_NAME,
+		b"paseo",
+		indiv_support::context::SIGNING,
+	);
+
+	// The published constant is the game's signing context.
+	assert_eq!(crate::Pallet::<Test>::signing_context(), expected);
+	// Signed bytes are that context followed by the message.
+	assert_eq!(
+		crate::Pallet::<Test>::account_signing_payload(b"msg"),
+		[&expected[..], b"msg"].concat()
+	);
+}
+
+/// Every remaining event and error keeps its encoded index.
+mod kept_indices {
+	use super::*;
+
+	// The events checked are the ones next to each removed event, and the last one.
+	#[test]
+	fn events_keep_their_indices() {
+		let index = |event: Event<Test>| event.encode()[0];
+		let alice = AccountOrPerson::Account(ALICE);
+
+		assert_eq!(index(Event::KickedOut { player: alice.clone() }), 6);
+		assert_eq!(index(Event::LiteInvited { player: ALICE }), 10);
+		assert_eq!(index(Event::StmtUsageRemoved { who: [0; 32] }), 13);
+		assert_eq!(
+			index(Event::AirdropScheduled { game_index: 0, airdrop_index: 0, event_id: [0; 32] }),
+			17
+		);
+		assert_eq!(index(Event::Unregistered { who: alice }), 23);
+	}
+
+	// The errors checked are the ones next to each removed error, and the last ones.
+	#[test]
+	fn errors_keep_their_indices() {
+		let index = |error: Error<Test>| error.encode();
+
+		assert_eq!(index(Error::NoArchivedPlayer), vec![12]);
+		assert_eq!(index(Error::NotAccountPlayer), vec![16]);
+		assert_eq!(index(Error::InvalidState), vec![27]);
+		assert_eq!(index(Error::InvalidAirdropVrfVariantForAccount), vec![29]);
+		assert_eq!(index(Error::UnregisteredFromGame), vec![40]);
+		assert_eq!(index(Error::NotActivePlayer), vec![41]);
+	}
+}
+
+mod migration_v3 {
+	use super::*;
+	use crate::migration::v3::{v2, Cursor, MigrateV2ToV3};
+	use deposit::{DepositStorage, MockConsideration};
+	use frame_support::{
+		migrations::{SteppedMigration, SteppedMigrationError},
+		storage::unhashed,
+		traits::{Consideration, GetStorageVersion, StorageVersion},
+		weights::WeightMeter,
+	};
+
+	type Migration = MigrateV2ToV3<Test, MockConsideration, u64>;
+
+	const PERSON: Alias = [9u8; 32];
+	const AVAILABLE_INVITES: u8 = 3;
+	const PENDING_INVITES: u8 = 4;
+
+	fn v2_player(
+		first_game: GameIdx,
+		credibility: v2::PlayerCredibility<MockConsideration>,
+	) -> v2::Player<MockConsideration> {
+		v2::Player {
+			first_game,
+			registration: PlayerRegistration::Registered,
+			sent_report: true,
+			early_attendance_enactment: Some(EarlyAttendanceEnactment {
+				attendance: true,
+				disposition: PlayerDisposition::Keep,
+			}),
+			yes_person: 2,
+			no_not_person: 1,
+			expected_max_vote_weight: 300,
+			vote_weight: 3,
+			credibility,
+		}
+	}
+
+	/// The player that `v2_player(first_game, _)` is in version 3 when it has no play deposit left.
+	fn invited_player(first_game: GameIdx) -> Player {
+		v2_player(first_game, v2::PlayerCredibility::Invited).into_v3().0
+	}
+
+	/// A key of the storage `name` of version 2.
+	fn v2_key(name: &[u8], suffix: u8) -> Vec<u8> {
+		[&v2::storage_prefix_of::<Test>(name)[..], &[suffix; 48][..]].concat()
+	}
+
+	fn v2_keys() -> Vec<Vec<u8>> {
+		(0..AVAILABLE_INVITES)
+			.map(|suffix| v2_key(v2::AVAILABLE_INVITES, suffix))
+			.chain((0..PENDING_INVITES).map(|suffix| v2_key(v2::PENDING_INVITES, suffix)))
+			.chain([v2::storage_prefix_of::<Test>(v2::PLAY_DEPOSIT_AMOUNT).to_vec()])
+			.collect()
+	}
+
+	fn raw_player(who: &AccountOrPerson<AccountId32>) -> Vec<u8> {
+		unhashed::get_raw(&Players::<Test>::hashed_key_for(who)).expect("the player is stored")
+	}
+
+	/// Stores the state of version 2: ALICE and BOB with a play deposit, CHARLIE with an invite,
+	/// a recognized person, the invites and the play deposit amount.
+	fn seed_v2() {
+		StorageVersion::new(2).put::<Game>();
+		for (first_game, account) in [ALICE, BOB].into_iter().enumerate() {
+			let deposit = MockConsideration::new(&account, 2).expect("the mock takes a deposit");
+			v2::Players::<Test, MockConsideration>::insert(
+				AccountOrPerson::Account(account),
+				v2_player(first_game as GameIdx, v2::PlayerCredibility::Deposit(deposit)),
+			);
+		}
+		v2::Players::<Test, MockConsideration>::insert(
+			AccountOrPerson::Account(CHARLIE),
+			v2_player(7, v2::PlayerCredibility::Invited),
+		);
+		v2::Players::<Test, MockConsideration>::insert(
+			AccountOrPerson::Person(PERSON),
+			v2_player(8, v2::PlayerCredibility::Recognized),
+		);
+		for key in v2_keys() {
+			unhashed::put(&key, &5u32);
+		}
+	}
+
+	/// Runs the migration to its end with a meter of `limit` in every block.
+	///
+	/// Returns the number of blocks.
+	fn run_migration(limit: Weight) -> u32 {
+		let mut cursor = None;
+		let mut blocks = 0;
+		loop {
+			blocks += 1;
+			let mut meter = WeightMeter::with_limit(limit);
+			cursor = Migration::step(cursor, &mut meter).expect("a block fits one step");
+			if cursor.is_none() {
+				return blocks;
+			}
+		}
+	}
+
+	fn assert_migrated() {
+		for (first_game, account) in [ALICE, BOB].into_iter().enumerate() {
+			let player = Players::<Test>::get(AccountOrPerson::Account(account))
+				.expect("a player without a deposit decodes");
+			assert_eq!(player.encode(), invited_player(first_game as GameIdx).encode());
+		}
+		let deposits = DepositStorage::<Test>::get();
+		assert!(deposits.active.is_empty());
+		assert!(deposits.burned.is_empty());
+		// The migration visits the players in the order of their hashed keys.
+		let mut dropped = deposits.dropped.into_inner();
+		dropped.sort_by_key(|deposit| deposit.0);
+		assert_eq!(dropped, vec![MockConsideration(0), MockConsideration(1)]);
+		for key in v2_keys() {
+			assert!(!unhashed::exists(&key));
+		}
+		assert_eq!(Game::on_chain_storage_version(), StorageVersion::new(3));
+	}
+
+	#[test]
+	fn migration_releases_the_deposits_and_removes_the_invites() {
+		new_test_ext().execute_with(|| {
+			seed_v2();
+			let charlie = AccountOrPerson::Account(CHARLIE);
+			let person = AccountOrPerson::Person(PERSON);
+			let unchanged = [raw_player(&charlie), raw_player(&person)];
+			#[cfg(feature = "try-runtime")]
+			let state = Migration::pre_upgrade().expect("pre-upgrade passes");
+
+			assert_eq!(run_migration(Weight::MAX), 1);
+
+			#[cfg(feature = "try-runtime")]
+			assert_ok!(Migration::post_upgrade(state));
+			assert_migrated();
+			// The migration does not write a player without a deposit.
+			assert_eq!([raw_player(&charlie), raw_player(&person)], unchanged);
+			assert!(matches!(
+				Players::<Test>::get(&person).expect("the person decodes").credibility,
+				PlayerCredibility::Recognized
+			));
+			assert_eq!(Players::<Test>::iter().count(), 4);
+
+			// A second run changes nothing.
+			let state_root = sp_io::storage::root(sp_runtime::StateVersion::V1);
+			assert_eq!(run_migration(Weight::MAX), 1);
+			assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), state_root);
+		});
+	}
+
+	#[test]
+	fn migration_completes_over_several_blocks() {
+		new_test_ext().execute_with(|| {
+			seed_v2();
+			let player_step = MockWeightInfo::migrate_v3_player_step();
+			let invite_step = MockWeightInfo::migrate_v3_invite_step();
+			assert!(player_step.all_lt(invite_step.saturating_mul(3)));
+			assert!(invite_step.saturating_mul(2).all_lte(player_step));
+
+			// One block fits one player step.
+			let mut meter = WeightMeter::with_limit(player_step);
+			let cursor = Migration::step(None, &mut meter).expect("a block fits one step");
+			let Some(Cursor::Players(Some(first))) = cursor.clone() else {
+				panic!("the first block migrates one player: {cursor:?}");
+			};
+			assert_eq!(meter.consumed(), player_step);
+			let had_deposit = [ALICE, BOB].map(AccountOrPerson::Account).contains(&first);
+			assert_eq!(DepositStorage::<Test>::get().dropped.len(), usize::from(had_deposit));
+			assert_eq!(Game::on_chain_storage_version(), StorageVersion::new(2));
+
+			// 4 players take 4 blocks and the search for a 5th player takes one. One block then
+			// fits two invite steps. The 7 invite keys and the search that ends each of the two
+			// maps are 9 invite steps, which take 5 blocks.
+			let mut blocks = 1;
+			let mut cursor = cursor;
+			while cursor.is_some() {
+				blocks += 1;
+				let mut meter = WeightMeter::with_limit(player_step);
+				cursor = Migration::step(cursor, &mut meter).expect("a block fits one step");
+			}
+			assert_eq!(blocks, 10);
+			assert_migrated();
+		});
+	}
+
+	#[test]
+	fn migration_needs_the_weight_of_one_step() {
+		new_test_ext().execute_with(|| {
+			seed_v2();
+			let player_step = MockWeightInfo::migrate_v3_player_step();
+			let invite_step = MockWeightInfo::migrate_v3_invite_step();
+
+			let mut meter =
+				WeightMeter::with_limit(player_step.saturating_sub(Weight::from_parts(1, 0)));
+			assert_eq!(
+				Migration::step(None, &mut meter),
+				Err(SteppedMigrationError::InsufficientWeight { required: player_step })
+			);
+			let mut meter =
+				WeightMeter::with_limit(invite_step.saturating_sub(Weight::from_parts(0, 1)));
+			assert_eq!(
+				Migration::step(Some(Cursor::PendingInvites), &mut meter),
+				Err(SteppedMigrationError::InsufficientWeight { required: invite_step })
+			);
+			assert_eq!(DepositStorage::<Test>::get().active.len(), 2);
+		});
+	}
+
+	#[test]
+	fn migration_runs_only_from_version_two() {
+		new_test_ext().execute_with(|| {
+			seed_v2();
+			StorageVersion::new(3).put::<Game>();
+
+			assert_eq!(run_migration(Weight::MAX), 1);
+
+			assert_eq!(DepositStorage::<Test>::get().active.len(), 2);
+			for key in v2_keys() {
+				assert!(unhashed::exists(&key));
+			}
+		});
+	}
+
+	#[test]
+	fn migration_removes_the_available_invites_before_the_pending_invites() {
+		new_test_ext().execute_with(|| {
+			seed_v2();
+			let invite_step = MockWeightInfo::migrate_v3_invite_step();
+			let remaining = |name: &[u8], count: u8| {
+				(0..count).filter(|suffix| unhashed::exists(&v2_key(name, *suffix))).count()
+			};
+
+			// One block removes the 3 available invites and finds no 4th one.
+			let mut meter = WeightMeter::with_limit(invite_step.saturating_mul(4));
+			assert_eq!(
+				Migration::step(Some(Cursor::AvailableInvites), &mut meter),
+				Ok(Some(Cursor::PendingInvites))
+			);
+			assert_eq!(remaining(v2::AVAILABLE_INVITES, AVAILABLE_INVITES), 0);
+			assert_eq!(remaining(v2::PENDING_INVITES, PENDING_INVITES), 4);
+
+			// A step that removes pending invites does not search the available invites.
+			unhashed::put(&v2_key(v2::AVAILABLE_INVITES, 0), &5u32);
+			let mut meter = WeightMeter::with_limit(invite_step.saturating_mul(5));
+			assert_eq!(Migration::step(Some(Cursor::PendingInvites), &mut meter), Ok(None));
+			assert_eq!(remaining(v2::AVAILABLE_INVITES, AVAILABLE_INVITES), 1);
+			assert_eq!(remaining(v2::PENDING_INVITES, PENDING_INVITES), 0);
+		});
+	}
+
+	#[cfg(feature = "try-runtime")]
+	#[test]
+	fn pre_upgrade_refuses_a_play_deposit_that_the_migration_cannot_release() {
+		new_test_ext().execute_with(|| {
+			seed_v2();
+
+			assert_ok!(Migration::pre_upgrade());
+			// The check releases no deposit.
+			let deposits = DepositStorage::<Test>::get();
+			assert_eq!(deposits.active.len(), 2);
+			assert!(deposits.dropped.is_empty());
+
+			// The runtime does not know this deposit.
+			v2::Players::<Test, MockConsideration>::insert(
+				AccountOrPerson::Account(DAVE),
+				v2_player(4, v2::PlayerCredibility::Deposit(MockConsideration(77))),
+			);
+			assert!(Migration::pre_upgrade().is_err());
+		});
+	}
+
+	#[cfg(feature = "try-runtime")]
+	#[test]
+	fn pre_upgrade_refuses_a_person_with_a_play_deposit() {
+		new_test_ext().execute_with(|| {
+			seed_v2();
+			let deposit = MockConsideration::new(&DAVE, 2).expect("the mock takes a deposit");
+			v2::Players::<Test, MockConsideration>::insert(
+				AccountOrPerson::Person(PERSON),
+				v2_player(5, v2::PlayerCredibility::Deposit(deposit)),
+			);
+
+			assert!(Migration::pre_upgrade().is_err());
+		});
+	}
+
+	// The migration cannot release a deposit that the runtime does not know. The player must
+	// decode in version 3 nevertheless.
+	#[test]
+	fn migration_migrates_a_player_whose_deposit_is_not_released() {
+		new_test_ext().execute_with(|| {
+			StorageVersion::new(2).put::<Game>();
+			let alice = AccountOrPerson::Account(ALICE);
+			v2::Players::<Test, MockConsideration>::insert(
+				&alice,
+				v2_player(4, v2::PlayerCredibility::Deposit(MockConsideration(77))),
+			);
+			// A person never had a deposit in version 2.
+			let person = AccountOrPerson::Person(PERSON);
+			let deposit = MockConsideration::new(&BOB, 2).expect("the mock takes a deposit");
+			v2::Players::<Test, MockConsideration>::insert(
+				&person,
+				v2_player(5, v2::PlayerCredibility::Deposit(deposit)),
+			);
+
+			run_migration(Weight::MAX);
+
+			let player = Players::<Test>::get(&alice).expect("the player decodes");
+			assert_eq!(player.encode(), invited_player(4).encode());
+			let player = Players::<Test>::get(&person).expect("the person decodes");
+			assert_eq!(player.encode(), invited_player(5).encode());
+			assert_eq!(DepositStorage::<Test>::get().active.len(), 1);
+			assert_eq!(Game::on_chain_storage_version(), StorageVersion::new(3));
+		});
+	}
+}
+
+mod migration_v1 {
+	use super::*;
+	use crate::migration::{v0, MigrateV0ToV1, MIGRATED_TENURE_CLAIM_WINDOW};
+	use frame_support::traits::{GetStorageVersion, OnRuntimeUpgrade, StorageVersion};
+
+	fn v0_schedule(game_play_time: u32) -> v0::GameSchedule<u32, u128> {
+		v0::GameSchedule {
+			game_play_time,
+			rounds: 2,
+			max_group_size: 4,
+			airdrops: test_airdrops(1),
+		}
+	}
+
+	#[test]
+	fn migration_adds_the_tenure_claim_window() {
+		new_test_ext().execute_with(|| {
+			StorageVersion::new(0).put::<crate::Pallet<Test>>();
+			v0::GameSchedules::<Test>::put(BoundedVec::truncate_from(vec![
+				v0_schedule(10_000),
+				v0_schedule(20_000),
+			]));
+			v0::Game::<Test>::put(v0::GameInfo {
+				index: 3,
+				registration_ends: 4_000,
+				shuffle_deadline: 4_500,
+				game_date: 5_000,
+				report_ends: 6_000,
+				state: GameState::Registration { next_player_index: 2 },
+				max_group_size: 4,
+				rounds: 2,
+				pending_attendance: 0,
+				airdrops_scheduled: 1,
+			});
+
+			#[cfg(feature = "try-runtime")]
+			let state = MigrateV0ToV1::<Test>::pre_upgrade().expect("pre-upgrade passes");
+			MigrateV0ToV1::<Test>::on_runtime_upgrade();
+			#[cfg(feature = "try-runtime")]
+			assert_ok!(MigrateV0ToV1::<Test>::post_upgrade(state));
+
+			let schedules = GameSchedules::<Test>::get();
+			assert_eq!(
+				schedules.iter().map(|schedule| schedule.game_play_time).collect::<Vec<_>>(),
+				vec![10_000, 20_000]
+			);
+			assert!(schedules.iter().all(|schedule| {
+				schedule.tenure_claim_window == MIGRATED_TENURE_CLAIM_WINDOW &&
+					schedule.rounds == 2 &&
+					schedule.max_group_size == 4 &&
+					schedule.airdrops == test_airdrops(1)
+			}));
+			let game = crate::Game::<Test>::get().expect("the game survives");
+			assert_eq!(game.index, 3);
+			assert_eq!(game.game_date, 5_000);
+			assert!(matches!(game.state, GameState::Registration { next_player_index: 2 }));
+			assert_eq!(game.airdrops_scheduled, 1);
+			assert_eq!(game.tenure_claim_opens, 5_000 - MIGRATED_TENURE_CLAIM_WINDOW);
+			assert_eq!(crate::Pallet::<Test>::on_chain_storage_version(), 1);
+		});
+	}
+
+	#[test]
+	fn migration_without_a_game_leaves_none() {
+		new_test_ext().execute_with(|| {
+			StorageVersion::new(0).put::<crate::Pallet<Test>>();
+
+			MigrateV0ToV1::<Test>::on_runtime_upgrade();
+
+			assert!(crate::Game::<Test>::get().is_none());
+			assert!(GameSchedules::<Test>::get().is_empty());
+			assert_eq!(crate::Pallet::<Test>::on_chain_storage_version(), 1);
+		});
+	}
+
+	#[test]
+	fn migration_removes_a_game_that_does_not_decode() {
+		new_test_ext().execute_with(|| {
+			StorageVersion::new(0).put::<crate::Pallet<Test>>();
+			frame_support::storage::unhashed::put_raw(
+				&crate::Game::<Test>::hashed_key(),
+				&[0xff, 0xff],
+			);
+
+			MigrateV0ToV1::<Test>::on_runtime_upgrade();
+
+			assert!(!crate::Game::<Test>::exists());
+		});
+	}
+
+	#[test]
+	fn migration_rerun_is_a_no_op() {
+		new_test_ext().execute_with(|| {
+			let schedule = GameSchedule::<u32, u128> {
+				game_play_time: 10_000,
+				rounds: 1,
+				max_group_size: 3,
+				tenure_claim_window: 60,
+				..Default::default()
+			};
+			GameSchedules::<Test>::put(BoundedVec::truncate_from(vec![schedule.clone()]));
+
+			MigrateV0ToV1::<Test>::on_runtime_upgrade();
+
+			assert_eq!(GameSchedules::<Test>::get().into_inner(), vec![schedule]);
+		});
+	}
+}
+
+#[test]
+fn metadata_lists_every_extra_constant() {
+	new_test_ext().execute_with(|| {
+		let names = crate::Pallet::<Test>::pallet_constants_metadata()
+			.into_iter()
+			.map(|constant| constant.name)
+			.collect::<Vec<_>>();
+
+		// FRAME keeps only the last `extra_constants` block, so a second block drops these.
+		for name in [
+			"proof_of_ownership_msg_base",
+			"max_enactments",
+			"max_received_votes",
+			"airdrop_event_id_base",
+			"product_name",
+			"SigningContext",
+		] {
+			assert!(names.contains(&name), "{name} is missing from the metadata");
+		}
+	});
+}
+
+mod unregister {
+	use super::*;
+	use codec::Decode;
+	use frame_support::dispatch::GetDispatchInfo;
+	use indiv_pallet_score::Recognition;
+	use sp_runtime::traits::Dispatchable;
+
+	fn schedule() -> GameSchedule<u32, u128> {
+		GameSchedule { game_play_time: 20, rounds: 1, max_group_size: 2, ..Default::default() }
+	}
+
+	/// The report of a player that is alone in their group.
+	fn report_alone(_: &AccountOrPerson<AccountId32>) -> Option<FullReport<Test>> {
+		Some(vec![BoundedVec::default()].try_into().unwrap())
+	}
+
+	fn recognition(who: &AccountId32) -> Recognition {
+		indiv_pallet_score::Participants::<Test>::get(AccountOrPerson::Account(who.clone()))
+			.expect("the account is a participant")
+			.recognition
+	}
+
+	fn set_time(secs: u64) {
+		MOCK_UNIX_TIME.with(|time| *time.borrow_mut() = Duration::from_secs(secs));
+	}
+
+	fn sign_up(who: &AccountId32) {
+		assert_ok!(sign_up_account(who.clone()));
+	}
+
+	fn is_registered(who: &AccountId32) -> bool {
+		Players::<Test>::get(AccountOrPerson::Account(who.clone()))
+			.is_some_and(|player| player.is_registered())
+	}
+
+	fn registration(who: &AccountId32) -> PlayerRegistration {
+		Players::<Test>::get(AccountOrPerson::Account(who.clone()))
+			.expect("the account is a player")
+			.registration
+	}
+
+	/// The number of registered players the game in registration counts.
+	fn registered_count() -> u32 {
+		match crate::Game::<Test>::get().expect("game exists").state {
+			GameState::Registration { next_player_index } => next_player_index,
+			state => panic!("the game is not in registration: {state:?}"),
+		}
+	}
+
+	#[test]
+	fn a_registered_player_unregisters() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			assert_ok!(Game::new_game(&schedule()));
+			sign_up(&ALICE);
+			sign_up(&BOB);
+			assert_eq!(registered_count(), 2);
+			let alice = AccountOrPerson::Account(ALICE);
+			TenureClaims::<Test>::insert(&alice, 1);
+
+			assert_ok!(Game::unregister(RuntimeOrigin::signed(ALICE)));
+
+			assert_eq!(registration(&ALICE), PlayerRegistration::Unregistered);
+			assert_eq!(registration(&BOB), PlayerRegistration::Registered);
+			assert_eq!(registered_count(), 1);
+			// ALICE keeps her tenure claim.
+			assert_eq!(TenureClaims::<Test>::get(&alice), Some(1));
+			System::assert_has_event(Event::<Test>::Unregistered { who: alice.clone() }.into());
+
+			// ALICE stays a player, onboarded in the score pallet.
+			assert!(Players::<Test>::contains_key(&alice));
+			assert!(indiv_pallet_score::Participants::<Test>::contains_key(&alice));
+		});
+	}
+
+	#[test]
+	fn a_registered_alias_player_unregisters() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Game::new_game(&schedule()));
+			let alias: Alias = [42u8; 32];
+			let stmt_account = id_to_account(999);
+			assert_ok!(Game::sign_up_with_alias(
+				runtime_origin_for_alias(&alias),
+				DEFAULT_IDENTIFIER_KEY,
+				stmt_account.clone(),
+				StatementSignature(stmt_account.clone()),
+				None,
+			));
+			assert_eq!(registered_count(), 1);
+
+			assert_ok!(Game::unregister(runtime_origin_for_alias(&alias)));
+
+			let player = Players::<Test>::get(AccountOrPerson::Person(alias))
+				.expect("the alias stays a player");
+			assert_eq!(player.registration, PlayerRegistration::Unregistered);
+			assert_eq!(registered_count(), 0);
+			// The statement account stays bound to the alias.
+			assert_eq!(AliasToStmtAccount::<Test>::get(alias), Some(stmt_account.clone()));
+
+			// The alias cannot sign up again, with the same statement account or with another.
+			for account in [stmt_account, id_to_account(998)] {
+				assert_noop!(
+					Game::sign_up_with_alias(
+						runtime_origin_for_alias(&alias),
+						DEFAULT_IDENTIFIER_KEY,
+						account.clone(),
+						StatementSignature(account),
+						None,
+					),
+					Error::<Test>::UnregisteredFromGame
+				);
+			}
+		});
+	}
+
+	// An invited account holds no funds. It reaches the call as a participant.
+	#[test]
+	fn a_participant_origin_unregisters() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Game::new_game(&schedule()));
+			assert_ok!(sign_up_with_lite_invite(NOT_FUNDED_ACCOUNT));
+			assert!(is_registered(&NOT_FUNDED_ACCOUNT));
+
+			assert_ok!(exec_participant_tx(NOT_FUNDED_ACCOUNT, 0, Call::unregister {}));
+			assert_eq!(registration(&NOT_FUNDED_ACCOUNT), PlayerRegistration::Unregistered);
+			assert_eq!(registered_count(), 0);
+		});
+	}
+
+	#[test]
+	fn a_player_that_is_not_registered_cannot_unregister() {
+		new_test_ext().execute_with(|| {
+			// BOB plays a game, so he is a player that the next game does not register.
+			let finished = GameSchedule { game_play_time: 10, ..schedule() };
+			run_game_scenario(finished, &[AccountOrPerson::Account(BOB)], |_| {
+				Some(vec![BoundedVec::<Report, _>::default()].try_into().unwrap())
+			});
+			assert!(Players::<Test>::contains_key(AccountOrPerson::Account(BOB)));
+
+			assert_ok!(Game::new_game(&GameSchedule { game_play_time: 50, ..schedule() }));
+			sign_up(&ALICE);
+
+			// BOB did not sign up for this game, and CHARLIE is not a player.
+			assert_noop!(
+				Game::unregister(RuntimeOrigin::signed(BOB)),
+				Error::<Test>::NotRegistered
+			);
+			assert_noop!(
+				Game::unregister(RuntimeOrigin::signed(CHARLIE)),
+				Error::<Test>::NotRegistered
+			);
+			assert_eq!(registered_count(), 1);
+
+			// A player unregisters once.
+			assert_ok!(Game::unregister(RuntimeOrigin::signed(ALICE)));
+			assert_noop!(
+				Game::unregister(RuntimeOrigin::signed(ALICE)),
+				Error::<Test>::NotRegistered
+			);
+			assert_eq!(registered_count(), 0);
+		});
+	}
+
+	#[test]
+	fn an_origin_that_is_no_account_and_no_person_cannot_unregister() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Game::new_game(&schedule()));
+			sign_up(&ALICE);
+
+			for origin in [RuntimeOrigin::root(), RuntimeOrigin::none()] {
+				assert_noop!(
+					Game::unregister(origin),
+					indiv_pallet_score::Error::<Test>::BadOriginNotPersonNotSignedNotAccountParticipant
+				);
+			}
+			assert_eq!(registered_count(), 1);
+		});
+	}
+
+	#[test]
+	fn unregister_closes_when_the_sign_ups_close() {
+		new_test_ext().execute_with(|| {
+			assert_noop!(Game::unregister(RuntimeOrigin::signed(ALICE)), Error::<Test>::NoGame);
+
+			assert_ok!(Game::new_game(&schedule()));
+			sign_up(&ALICE);
+			sign_up(&BOB);
+			let registration_ends = u64::from(GameTimes::<Test>::registration_end(&schedule()));
+
+			set_time(registration_ends - 1);
+			assert_ok!(Game::unregister(RuntimeOrigin::signed(BOB)));
+
+			// The deadline passed. The game stays in registration until the `end_registration`
+			// step runs, and takes no unregister meanwhile.
+			set_time(registration_ends);
+			assert_eq!(registered_count(), 1);
+			assert_noop!(
+				Game::unregister(RuntimeOrigin::signed(ALICE)),
+				Error::<Test>::NoRegistration
+			);
+
+			advance_process();
+			assert!(matches!(
+				crate::Game::<Test>::get().expect("game exists").state,
+				GameState::Shuffle { .. }
+			));
+			assert_noop!(
+				Game::unregister(RuntimeOrigin::signed(ALICE)),
+				Error::<Test>::NoRegistration
+			);
+			assert!(is_registered(&ALICE));
+		});
+	}
+
+	// The clock is before the registration deadline, so only the game state refuses the call.
+	#[test]
+	fn a_cancelling_game_takes_no_unregister() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Game::new_game(&schedule()));
+			sign_up(&ALICE);
+			assert_ok!(Game::cancel_game(RuntimeOrigin::root()));
+
+			assert_noop!(
+				Game::unregister(RuntimeOrigin::signed(ALICE)),
+				Error::<Test>::NoRegistration
+			);
+		});
+	}
+
+	#[test]
+	fn an_unregistered_player_is_left_out_of_the_shuffle_and_counted_absent() {
+		new_test_ext().execute_with(|| {
+			let alice = AccountOrPerson::Account(ALICE);
+			let bob = AccountOrPerson::Account(BOB);
+			let charlie = AccountOrPerson::Account(CHARLIE);
+
+			run_game_scenario_with_phase(
+				schedule(),
+				|| {
+					for who in [ALICE, BOB, CHARLIE] {
+						sign_up(&who);
+					}
+					assert_ok!(Game::unregister(RuntimeOrigin::signed(CHARLIE)));
+				},
+				|| {
+					// The shuffle gives an index to the two registered players only.
+					let game = crate::Game::<Test>::get().expect("game exists");
+					assert_eq!(game.state, GameState::Reporting { player_count: 2 });
+					assert_eq!(game.pending_attendance, 2);
+					assert!(!PlayerToIndex::<Test>::contains_key(&charlie));
+
+					for who in [&alice, &bob] {
+						assert_ok!(Game::report(
+							RuntimeOrigin::signed(who.account().expect("an account").clone()),
+							build_report_with_opinion(who, |_| Report::Person),
+						));
+					}
+				},
+			);
+
+			for who in [&alice, &bob] {
+				let score = indiv_pallet_score::Participants::<Test>::get(who).unwrap();
+				assert_eq!(score.streak.attendance(), 1);
+			}
+
+			// CHARLIE is absent. A new account has a score of zero then, so the game archives it.
+			let score = indiv_pallet_score::Participants::<Test>::get(&charlie).unwrap();
+			assert_eq!(score.streak.absence(), 1);
+			assert!(ArchivedPlayers::<Test>::contains_key(&charlie));
+		});
+	}
+
+	// One player is enough for this game, so the game is cancelled only if the call lowers the
+	// player count.
+	#[test]
+	fn a_game_left_with_too_few_players_is_cancelled() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			assert_ok!(Game::new_game(&schedule()));
+			let game_index = GameIndex::<Test>::get();
+			sign_up(&ALICE);
+			assert_ok!(Game::unregister(RuntimeOrigin::signed(ALICE)));
+
+			set_time(u64::from(GameTimes::<Test>::registration_end(&schedule())) + 1);
+			advance_process();
+
+			System::assert_has_event(
+				Event::GameCancelled { game_index, reason: CancelReason::TooFewPlayers }.into(),
+			);
+		});
+	}
+
+	#[test]
+	fn an_unregistered_player_cannot_sign_up_again() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Game::new_game(&schedule()));
+			sign_up(&ALICE);
+			sign_up(&BOB);
+			assert_ok!(Game::unregister(RuntimeOrigin::signed(ALICE)));
+
+			assert_noop!(
+				Game::sign_up_with_account(
+					RuntimeOrigin::signed(ALICE),
+					DEFAULT_IDENTIFIER_KEY,
+					None
+				),
+				Error::<Test>::UnregisteredFromGame
+			);
+			assert_eq!(registration(&ALICE), PlayerRegistration::Unregistered);
+			assert_eq!(registered_count(), 1);
+		});
+	}
+
+	#[test]
+	fn an_unregistered_player_cannot_offboard_before_the_game_ends() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Game::new_game(&schedule()));
+			sign_up(&ALICE);
+			assert_noop!(
+				Game::offboard(RuntimeOrigin::signed(ALICE)),
+				Error::<Test>::CannotOffboardWhileRegisteredForGame
+			);
+
+			assert_ok!(Game::unregister(RuntimeOrigin::signed(ALICE)));
+			assert_noop!(
+				Game::offboard(RuntimeOrigin::signed(ALICE)),
+				Error::<Test>::UnregisteredFromGame
+			);
+		});
+	}
+
+	#[test]
+	fn a_cancelled_game_lets_an_unregistered_player_offboard() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Game::new_game(&schedule()));
+			sign_up(&ALICE);
+			sign_up(&BOB);
+			assert_ok!(Game::unregister(RuntimeOrigin::signed(ALICE)));
+
+			assert_ok!(Game::cancel_game(RuntimeOrigin::root()));
+			advance_process();
+			assert!(crate::Game::<Test>::get().is_none(), "the cancelled game is removed");
+
+			// The cancellation resets every player, so ALICE is free to leave.
+			assert_eq!(registration(&ALICE), PlayerRegistration::NotRegistered);
+			assert_ok!(Game::offboard(RuntimeOrigin::signed(ALICE)));
+			assert!(!Players::<Test>::contains_key(AccountOrPerson::Account(ALICE)));
+		});
+	}
+
+	#[test]
+	fn a_played_game_resets_a_kept_player_that_unregistered() {
+		new_test_ext().execute_with(|| {
+			let alice = AccountOrPerson::Account(ALICE);
+			let bob = AccountOrPerson::Account(BOB);
+			// BOB plays two games, so his score outlasts one absence and the game keeps him.
+			for game_play_time in [10, 50] {
+				let played = GameSchedule { game_play_time, ..schedule() };
+				run_game_scenario(played, slice::from_ref(&bob), |_| {
+					Some(vec![BoundedVec::<Report, _>::default()].try_into().unwrap())
+				});
+			}
+
+			run_game_scenario_with_phase(
+				GameSchedule { game_play_time: 100, ..schedule() },
+				|| {
+					sign_up(&ALICE);
+					sign_up(&BOB);
+					assert_ok!(Game::unregister(RuntimeOrigin::signed(BOB)));
+				},
+				|| {
+					assert_ok!(Game::report(
+						RuntimeOrigin::signed(ALICE),
+						build_report_with_opinion(&alice, |_| Report::Person),
+					));
+				},
+			);
+			assert!(crate::Game::<Test>::get().is_none(), "the played game is removed");
+
+			// BOB is absent and stays a player. He signs up for the next game.
+			assert_eq!(registration(&BOB), PlayerRegistration::NotRegistered);
+			assert_ok!(Game::new_game(&GameSchedule { game_play_time: 150, ..schedule() }));
+			sign_up(&BOB);
+			assert_eq!(registration(&BOB), PlayerRegistration::Registered);
+		});
+	}
+
+	// An unregister is an absence, so it counts against the absence grace like a missed game.
+	#[test]
+	fn a_recognized_person_that_unregisters_past_the_absence_grace_is_suspended() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Members::create_collection(
+				0,
+				PEOPLE_MEMBER_IDENTIFIER,
+				1,
+				RingMode::Flexible,
+				RingExponent::R2e9,
+				None
+			));
+			let alice = AccountOrPerson::Account(ALICE);
+			let bob = AccountOrPerson::Account(BOB);
+			let mut game = GameSchedule { game_play_time: 10, ..schedule() };
+
+			// The mock has 100,000 active members, so the personhood threshold is 21. ALICE reaches
+			// it with six games attended in a row, then registers as a person.
+			for _ in 0..6 {
+				run_game_scenario(game.clone(), slice::from_ref(&alice), report_alone);
+				game.game_play_time = minimal_next_game_play_time(&game);
+			}
+			assert!(Score::reached_personhood(&alice));
+			let (key, secret) = mock_key(1234);
+			let message = [&b"pop register using"[..], &ALICE.encode()[..]].concat();
+			let proof = Mock::sign(&secret, &message[..]).unwrap();
+			assert_ok!(Score::register(RuntimeOrigin::signed(ALICE), Some((key, proof))));
+			assert!(matches!(recognition(&ALICE), Recognition::Recognized { .. }));
+
+			// The default grace of that population allows one miss in six games. The last six
+			// games of ALICE have no miss.
+			assert_eq!(indiv_pallet_score::AbsenceGraceRatio::<Test>::get(), (1, 6));
+
+			// ALICE signs up for the next two games and unregisters from both. BOB plays them, so
+			// the games are not cancelled.
+			for unregisters in 1..=2 {
+				run_game_scenario_with_phase(
+					game.clone(),
+					|| {
+						sign_up(&ALICE);
+						sign_up(&BOB);
+						assert_ok!(Game::unregister(RuntimeOrigin::signed(ALICE)));
+					},
+					|| {
+						assert_ok!(Game::report(
+							RuntimeOrigin::signed(BOB),
+							build_report_with_opinion(&bob, |_| Report::Person)
+						));
+					},
+				);
+				game.game_play_time = minimal_next_game_play_time(&game);
+
+				// The grace allows the first miss. The second miss suspends ALICE.
+				let suspended = unregisters == 2;
+				assert_eq!(matches!(recognition(&ALICE), Recognition::Suspended(_)), suspended);
+				assert_eq!(Score::reached_personhood(&alice), !suspended);
+				let ring_position =
+					indiv_pallet_members::Members::<Test>::get(PEOPLE_MEMBER_IDENTIFIER, key);
+				assert_eq!(ring_position == Some(RingPosition::Suspended), suspended);
+			}
+		});
+	}
+
+	/// A player as stored before [`PlayerRegistration`], with a flag for the registration.
+	#[derive(Encode)]
+	struct PlayerWithFlag {
+		first_game: GameIdx,
+		registered: bool,
+		sent_report: bool,
+		early_attendance_enactment: Option<EarlyAttendanceEnactment>,
+		yes_person: u8,
+		no_not_person: u8,
+		expected_max_vote_weight: u16,
+		vote_weight: u8,
+		credibility: PlayerCredibility,
+	}
+
+	// No migration translates `Players`, so a player stored with the flag must decode unchanged.
+	#[test]
+	fn a_player_stored_with_the_registered_flag_decodes_unchanged() {
+		for (registered, registration) in
+			[(false, PlayerRegistration::NotRegistered), (true, PlayerRegistration::Registered)]
+		{
+			let stored = PlayerWithFlag {
+				first_game: 7,
+				registered,
+				sent_report: true,
+				early_attendance_enactment: None,
+				yes_person: 2,
+				no_not_person: 1,
+				expected_max_vote_weight: 300,
+				vote_weight: 3,
+				credibility: PlayerCredibility::Invited,
+			}
+			.encode();
+
+			let player = Player::decode(&mut &stored[..]).expect("the stored player decodes");
+			assert_eq!(player.registration, registration);
+			assert_eq!(player.encode(), stored);
+		}
+	}
+
+	#[test]
+	fn unregister_pays_its_fee() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Game::new_game(&schedule()));
+			sign_up(&ALICE);
+
+			let call = crate::Call::<Test>::unregister {};
+			let info = call.get_dispatch_info();
+			assert_eq!(info.pays_fee, Pays::Yes);
+			assert_eq!(info.call_weight, <MockWeightInfo as WeightInfo>::unregister());
+
+			let post = RuntimeCall::from(call)
+				.dispatch(RuntimeOrigin::signed(ALICE))
+				.expect("ALICE is registered");
+			assert_eq!(post.pays_fee, Pays::Yes);
+			assert_eq!(post.actual_weight, None);
 		});
 	}
 }

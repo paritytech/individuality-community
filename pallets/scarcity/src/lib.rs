@@ -17,33 +17,34 @@
 
 //! # Scarcity Pallet
 //!
-//! `pallet-scarcity` defines NFT collections and item definitions, then mints instances using a
-//! coinage-style ownership model: each purse key can hold at most one NFT. The pallet knows
+//! `indiv-pallet-scarcity` defines NFT collections and item definitions, then mints instances using
+//! a coinage-style ownership model: each purse key can hold at most one NFT. The pallet knows
 //! ownership, supply, metadata, and deposits; it knows nothing about what an item means. Item
 //! semantics and access-control policy can live in a higher-level runtime pallet or collection
 //! contract. At this storage layer the collection owner has full control over its definitions,
-//! metadata, and live instances, including force-transfer and force-burn. A runtime must
-//! separately expose Scarcity calls to its chosen contract environment; this crate does not
-//! provide a contract adapter.
+//! metadata, and live instances, including force-transfer and force-burn. A runtime exposes the
+//! pallet to `pallet-revive` contracts through `indiv-precompile-scarcity`.
 //!
 //! Purse keys are coinage-style receiving addresses, not identities: the pallet applies no
-//! destination consent. Any collection owner can mint into — or force-transfer an instance to —
+//! destination consent. Any collection owner can mint into, or force-transfer an instance to,
 //! any empty purse key, and because each key holds at most one NFT, an unsolicited instance
 //! blocks that key from receiving anything else until its holder burns it or transfers it away.
 //! Holders should treat purse keys as disposable, minting to fresh keys they control, and
 //! runtimes or contracts that need receive-consent or long-lived well-known destinations must
 //! enforce that policy above this storage layer.
 //!
-//! The current collection owner backs all collection state with one aggregate consideration
-//! ticket. To transfer that responsibility safely, the owner first nominates a successor and the
-//! successor claims the collection. Claiming atomically creates an equivalent ticket for the
-//! successor, drops the former owner's ticket, and transfers collection authority. This lets the
-//! successor reject an unwanted or unaffordable collection while allowing the runtime to choose
-//! how storage consideration is implemented.
+//! A contract is the exception to the one-NFT rule. [`Config::ContractAccounts`] decides
+//! which accounts are contracts. An instance that arrives at one is stored in [`ContractNfts`],
+//! keyed by the contract, the collection and the instance, so a contract holds any number and an
+//! unsolicited instance blocks nothing. Every other account is a purse key, including a contract
+//! whose constructor still runs (see [`ContractAccounts::is_contract`]). An arriving instance does
+//! not record its sender, so a contract that credits senders records the claimant while the
+//! claimant still holds the instance.
 //!
-//! Footprints count logical records and their encoded payloads rather than exact trie keys and
-//! hash prefixes. A runtime can account for backend overhead in its per-record base price and
-//! calibrate its byte price to the desired storage policy.
+//! One aggregate consideration ticket backs all state of a collection. This keeps an ownership
+//! handoff constant-time without constraining the runtime to fungible balance holds. Ownership
+//! moves by nomination and then claim, so the successor can reject an unwanted or unaffordable
+//! collection.
 //!
 //! Cleanup proceeds from leaves to roots so every call remains bounded. The collection owner
 //! force-burns live instances (or holders burn their own), removes item metadata, deletes empty
@@ -53,27 +54,34 @@
 //!
 //! Collection metadata supplies defaults inherited by every item definition, and item metadata
 //! supplies defaults shared by every instance minted from that definition. A minted instance may
-//! override either scope without affecting other instances. [`Pallet::instance_metadata_of`]
-//! resolves one key in instance, item, then collection order. [`Pallet::item_metadata_of`]
-//! resolves the item and collection scopes, while [`Pallet::collection_metadata_of`] reads only
-//! the collection scope.
+//! override either scope without affecting other instances.
 //!
 //! Keys and values are bounded raw bytes. Numeric metadata is a convention rather than a pallet
 //! type: games should use SCALE-encoded `u128` values when they need a shared numeric convention,
 //! and must decode and validate those bytes themselves.
 //!
 //! Transfers are feeless when authorized through the [`AsScarcity`](extension::AsScarcity)
-//! transaction extension. Their transaction priority is the time since the NFT last moved,
-//! capped by the runtime. Moving an NFT consumes it from the old purse key and places it at the
-//! new one. Each authorization names the permanent instance and its current state nonce. The state
-//! nonce invalidates an authorization whenever that instance moves, including collection-owner
-//! force-transfers away from and back to the same purse. Following Coinage's purse model,
-//! [`AsScarcity`](extension::AsScarcity) replaces the signed origin before ordinary account checks,
-//! so an NFT-only purse does not need a System account. Failed dispatch restores the NFT and
-//! temporarily locks the purse key; after the lock expires, the same signed transaction may be
-//! submitted again if its NFT state is still current. Callers must sign mortal transactions with
-//! an era shorter than [`Config::LockPeriod`] so that retrying is always a fresh signing
-//! decision; see the [replay and mortality rules](extension#replay-and-mortality).
+//! transaction extension. Their transaction priority is the time since the NFT last moved or was
+//! pledged, capped by the runtime. Moving an NFT consumes it from the old purse key and places it
+//! at the new one. Each authorization names the permanent instance and its current state nonce. The
+//! state nonce invalidates an authorization whenever that instance moves, including
+//! collection-owner force-transfers away from and back to the same purse. Following Coinage's purse
+//! model, [`AsScarcity`](extension::AsScarcity) replaces the signed origin before ordinary account
+//! checks, so an NFT-only purse does not need a System account. Failed dispatch restores the NFT at
+//! the next state nonce and locks the purse key, which retires the transaction that failed; see the
+//! [replay rules](extension#replay).
+//!
+//! Each instance carries [`Config::MaximumMoves`] feeless moves, spends one per transfer, and any
+//! paid move refills them, like Coinage's `MaximumAge` for coins. The holder refills it with
+//! [`transfer_by_holder`](Pallet::transfer_by_holder), which the purse key signs and pays for.
+//!
+//! A holder can [`pledge`](Pallet::pledge) an instance to another account until a time it picks,
+//! at most [`Config::MaxPledgeDuration`] ahead. The instance stays at the holder's key. Until that
+//! time the holder cannot move or burn it, and only the pledgee can end the pledge: it seizes the
+//! instance into an empty purse key or a contract with [`Pallet::do_seize`], or it gives it up with
+//! [`Pallet::do_release`]. The holder has no revoke. A fee-less pledge spends a feeless move, and a
+//! seize refills the budget like any paid move. The collection owner's force powers ignore
+//! pledges, and every move clears one.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -100,13 +108,20 @@ pub trait MintWithoutDeposit<AccountId> {
 		metadata: alloc::vec::Vec<(Self::MetadataKey, Self::MetadataValue)>,
 	) -> Result<InstanceId, sp_runtime::DispatchError>;
 
-	/// Weight the implementation spends on runtime hooks its caller cannot see. A caller adds
-	/// this to its own benchmarked weight, and undercharges by whatever the runtime wired
-	/// behind the mint if it does not.
+	/// Weight the implementation spends on runtime hooks its caller cannot see, for a mint
+	/// carrying `pairs` metadata entries. A caller adds this to its own benchmarked weight, and
+	/// undercharges by whatever the runtime wired behind the mint if it does not.
+	///
+	/// `pairs` is needed because the metadata policy runs once per entry, so a caller that mints
+	/// with metadata pays for validation a caller minting without it does not.
 	///
 	/// A caller whose own benchmark mints against a runtime with those hooks wired measures
 	/// them too, so regenerating its weights double-counts this.
-	fn mint_hook_weight() -> frame_support::weights::Weight;
+	fn mint_hook_weight(pairs: u32) -> frame_support::weights::Weight;
+
+	/// Makes `to` the costliest mint destination, for a caller's benchmark.
+	#[cfg(feature = "runtime-benchmarks")]
+	fn set_worst_case_destination(to: &AccountId);
 }
 
 /// Read-only view of a collection for runtime pallets that gate work on collection state
@@ -116,16 +131,16 @@ pub trait InspectCollection<AccountId> {
 	/// collection does not exist.
 	fn collection_owner(collection: CollectionId) -> Option<AccountId>;
 
-	/// The next item index the collection would allocate, or `None` if the collection does not
-	/// exist. Every allocated item index is below it, though deleted ones no longer resolve.
-	fn next_item_index(collection: CollectionId) -> Option<ItemIndex>;
+	/// The next item index the collection would allocate and its current number of item
+	/// definitions, from one backend read, or `None` if the collection does not exist.
+	/// Every allocated item index is below the next index, though deleted ones no longer
+	/// resolve; deletions decrement the count but never the next index.
+	fn item_draw_bounds(collection: CollectionId) -> Option<(ItemIndex, u32)>;
 
 	/// Whether an item definition currently exists in the collection.
-	/// The default assumes allocated indexes remain present, so backends with deletions must
-	/// override it.
-	fn item_exists(collection: CollectionId, item: ItemIndex) -> bool {
-		Self::next_item_index(collection).is_some_and(|next_item| item < next_item)
-	}
+	/// Deleted indexes stay below the next item index forever, so backends must answer
+	/// from their live item set, not from the allocation counter.
+	fn item_exists(collection: CollectionId, item: ItemIndex) -> bool;
 }
 
 /// Notified when a collection is deleted, so runtime pallets can drop cross-pallet state keyed
@@ -155,37 +170,94 @@ impl OnCollectionDeleted for () {
 	}
 }
 
-/// Notified when a mint gives a purse key its first instance, so a runtime can make that key
-/// addressable to its contract environment without this pallet depending on that environment.
+/// Notified when a collection changes owner, so other pallets can drop state the previous owner
+/// authorized without this pallet depending on theirs.
+///
+/// The handler runs inside `claim_collection_ownership` and must not fail. That call charges
+/// [`Self::on_owner_change_weight`], so an under-report undercharges the handover.
+pub trait OnCollectionOwnerChanged {
+	/// Runs after the collection record holds the new owner.
+	fn on_collection_owner_changed(collection: CollectionId);
+
+	/// Worst-case weight of one [`Self::on_collection_owner_changed`], added to
+	/// `claim_collection_ownership`.
+	///
+	/// A benchmark that runs a real handler measures it inside
+	/// `WeightInfo::claim_collection_ownership`, which the annotation adds again. Regenerate
+	/// weights with `OnCollectionOwnerChanged = ()` to avoid the double count.
+	fn on_owner_change_weight() -> frame_support::weights::Weight;
+}
+
+impl OnCollectionOwnerChanged for () {
+	fn on_collection_owner_changed(_collection: CollectionId) {}
+
+	fn on_owner_change_weight() -> frame_support::weights::Weight {
+		frame_support::weights::Weight::zero()
+	}
+}
+
+/// Notified when an instance arrives at a purse key, so a runtime can make that key addressable
+/// to its contract environment without this pallet depending on that environment.
 ///
 /// A purse key needs no `system::Account` entry, so a runtime that registers addresses on
-/// account creation never sees one. The handler runs inside the mint and must not fail; its
-/// weight is added to the call through [`Self::on_mint_weight`], so an under-report undercharges
-/// the mint.
+/// account creation never sees one. The handler runs inside the call that occupies the key and
+/// must not fail; its weight is added through [`Self::on_purse_occupied_weight`], so an
+/// under-report undercharges that call.
 ///
-/// Only mints notify. The fee-less transfer would let a token walk through unbounded fresh keys
-/// at nobody's expense, and `force_transfer` is excluded with it so that the rule stays "mints
-/// notify, moves do not" rather than splitting by which move it was.
+/// Every path that gives a key an instance notifies: mints and both moves. A holder that reached
+/// its key by transfer is otherwise unregistered, and an address derived from an unregistered key
+/// does not resolve back to it, so a caller reading a holder address gets one that names a
+/// different account.
 pub trait OnPurseOccupied<AccountId> {
 	/// Runs after the instance is recorded against `purse`.
 	fn on_purse_occupied(purse: &AccountId);
 
-	/// Worst-case weight of one [`Self::on_purse_occupied`]. Every entry that reaches a mint
-	/// adds it: the extrinsic through its annotation, and callers of
-	/// [`MintWithoutDeposit`](crate::MintWithoutDeposit) through `mint_hook_weight`.
+	/// Worst-case weight of one [`Self::on_purse_occupied`]. Every entry that occupies a key
+	/// adds it: the extrinsic through its annotation, callers of
+	/// [`MintWithoutDeposit`] through `mint_hook_weight`, and a
+	/// precompile calling a pallet entry directly, where no annotation applies. The extrinsics
+	/// and precompile refund it for a contract destination.
 	///
 	/// Benchmarks run against a runtime that wires a real handler measure the handler inside
-	/// `WeightInfo::mint`, which the annotation then adds again. Regenerating weights therefore
-	/// double-counts this unless the benchmark runs with `OnPurseOccupied = ()`.
-	fn on_mint_weight() -> frame_support::weights::Weight;
+	/// `WeightInfo::mint`, `WeightInfo::transfer` and `WeightInfo::force_transfer`, which each
+	/// annotation then adds again. Regenerating weights double-counts all three unless the
+	/// benchmark runs with `OnPurseOccupied = ()`.
+	fn on_purse_occupied_weight() -> frame_support::weights::Weight;
 }
 
 impl<AccountId> OnPurseOccupied<AccountId> for () {
 	fn on_purse_occupied(_purse: &AccountId) {}
 
-	fn on_mint_weight() -> frame_support::weights::Weight {
+	fn on_purse_occupied_weight() -> frame_support::weights::Weight {
 		frame_support::weights::Weight::zero()
 	}
+}
+
+/// Tells the pallet which accounts are contracts, so that a contract can hold more than one
+/// instance.
+///
+/// The pallet asks only when an instance arrives, so a removed contract keeps what it received.
+/// Benchmarks measure the check, so a runtime wires its real implementation for them too.
+pub trait ContractAccounts<AccountId> {
+	/// Whether `account` is a contract.
+	///
+	/// An implementation can answer false while a contract's constructor runs. The address then
+	/// receives as a purse key: one instance at most, and none if it already holds one.
+	fn is_contract(account: &AccountId) -> bool;
+
+	/// Makes [`Self::is_contract`] true for `account`, so that a benchmark takes the contract
+	/// branch.
+	#[cfg(feature = "runtime-benchmarks")]
+	fn set_contract(account: &AccountId);
+}
+
+impl<AccountId> ContractAccounts<AccountId> for () {
+	fn is_contract(_account: &AccountId) -> bool {
+		false
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn set_contract(_account: &AccountId) {}
 }
 
 /// Decides whether a metadata pair may be stored.
@@ -195,7 +267,7 @@ impl<AccountId> OnPurseOccupied<AccountId> for () {
 /// an ERC-721 view where `name` is a `string`, states that rule here rather than at the interface.
 /// Every write reaches one of the three per-scope setters, so this is the only place a rule holds
 /// for all of them at once, including entries carried by `define_item`, `mint` and
-/// [`MintWithoutDeposit`](crate::MintWithoutDeposit).
+/// [`MintWithoutDeposit`].
 pub trait ValidateMetadata<Key, Value> {
 	/// Runs before the pair is stored, on the value being written but not on a removal.
 	fn validate(key: &Key, value: &Value) -> Result<(), sp_runtime::DispatchError>;
@@ -219,6 +291,17 @@ impl<Key, Value> ValidateMetadata<Key, Value> for () {
 }
 
 #[cfg(feature = "runtime-benchmarks")]
+pub trait BenchmarkHelper {
+	/// Moves [`Config::UnixTime`] to `secs` since the UNIX epoch.
+	fn set_unix_time(secs: u64);
+}
+
+#[cfg(feature = "runtime-benchmarks")]
+impl BenchmarkHelper for () {
+	fn set_unix_time(_secs: u64) {}
+}
+
+#[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
 
 #[cfg(test)]
@@ -232,18 +315,27 @@ pub mod migration;
 pub mod runtime_api;
 pub mod weights;
 
+const LOG_TARGET: &str = "runtime::pallet-scarcity";
+
+pub use weights::WeightInfo;
+
 #[frame_support::pallet]
 pub mod pallet {
-	use crate::{weights::WeightInfo, OnCollectionDeleted, OnPurseOccupied, ValidateMetadata};
+	use crate::{
+		weights::WeightInfo, ContractAccounts, OnCollectionDeleted, OnCollectionOwnerChanged,
+		OnPurseOccupied, ValidateMetadata,
+	};
 	#[cfg(any(test, feature = "try-runtime"))]
 	use alloc::collections::BTreeMap;
 	use alloc::vec::Vec;
 	use frame_support::{
+		dispatch::PostDispatchInfo,
 		pallet_prelude::*,
 		traits::{tokens::Balance, Consideration, Footprint, IsSubType, UnixTime},
 		transactional,
 	};
 	use frame_system::pallet_prelude::*;
+	use indiv_support::weight_budget::OcwWeightBudget;
 	#[cfg(any(test, feature = "try-runtime"))]
 	use sp_runtime::TryRuntimeError;
 	use sp_runtime::{
@@ -330,10 +422,19 @@ pub mod pallet {
 		MaxEncodedLen,
 	)]
 	pub enum Transferability {
-		/// The holder may move the instance to another purse key.
+		/// The holder may move the instance to another purse key or contract.
 		Transferable,
-		/// The instance stays with the purse key it was minted into.
+		/// The instance stays with the purse key or contract it was minted into.
 		Soulbound,
+	}
+
+	/// The map that holds a live instance.
+	#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+	pub enum Holding {
+		/// [`NftsByOwner`], which holds at most one instance per key.
+		Purse,
+		/// [`ContractNfts`], which holds any number of instances per contract.
+		Contract,
 	}
 
 	/// Immutable shared definition for every minted copy of an item.
@@ -368,19 +469,68 @@ pub mod pallet {
 	#[derive(
 		Clone, PartialEq, Eq, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo, MaxEncodedLen,
 	)]
-	pub struct Nft {
+	pub struct Nft<AccountId> {
 		pub instance: InstanceId,
 		pub collection: CollectionId,
 		pub item: ItemIndex,
 		/// Unix seconds at mint.
 		pub minted_at: u64,
-		/// Unix seconds; equal to `minted_at` until the first transfer.
-		pub last_moved: u64,
-		/// Monotonic ownership-state revision, incremented by every successful transfer.
+		/// Unix seconds of the last move or pledge, and `minted_at` before the first.
 		///
-		/// Purse-key authorizations bind to this value so moving an instance away and back cannot
-		/// revive an authorization created for its earlier ownership state.
+		/// The [`AsScarcity`](crate::extension::AsScarcity) extension derives rest-time priority
+		/// from it.
+		pub last_moved: u64,
+		/// Monotonic ownership-state revision, incremented by every dispatch made under it.
+		///
+		/// An authorization names the nonce it was signed for, so each nonce authorizes one
+		/// dispatch. An instance moved away and back returns at a later nonce, so no old
+		/// authorization revives.
 		pub state_nonce: u64,
+		/// Feeless moves spent out of [`Config::MaximumMoves`].
+		///
+		/// [`Pallet::transfer`] adds one and a paid move resets it to zero. The
+		/// [`AsScarcity`](crate::extension::AsScarcity) extension authorizes no transfer once the
+		/// two are equal.
+		pub moves: u16,
+		/// The right of another account to take this instance, if one was granted.
+		///
+		/// A pledge has effect only before its `until`. Every move clears it.
+		pub pledge: Option<Pledge<AccountId>>,
+	}
+
+	/// The NFT record as this runtime stores it.
+	pub type NftOf<T> = Nft<<T as frame_system::Config>::AccountId>;
+
+	/// The right of `pledgee` to seize or release an instance, granted by its holder.
+	#[derive(
+		Clone, PartialEq, Eq, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo, MaxEncodedLen,
+	)]
+	pub struct Pledge<AccountId> {
+		/// The only account that can seize or release the instance while the pledge has effect.
+		pub pledgee: AccountId,
+		/// Unix seconds at which the pledge stops having effect. The pledge has effect while the
+		/// current time is below this value.
+		pub until: u64,
+	}
+
+	/// Where a live instance is held.
+	#[frame_support::stored]
+	pub enum Location<AccountId> {
+		/// The purse key holds the instance in [`NftsByOwner`].
+		Purse(AccountId),
+		/// The contract `holder` holds the instance in [`ContractNfts`].
+		///
+		/// A contract's instances are keyed by collection, so a lookup needs it.
+		Contract { holder: AccountId, collection: CollectionId },
+	}
+
+	impl<AccountId> Location<AccountId> {
+		/// The purse key or contract that holds the instance.
+		pub fn holder(&self) -> &AccountId {
+			match self {
+				Self::Purse(holder) | Self::Contract { holder, .. } => holder,
+			}
+		}
 	}
 
 	/// Post-failure backoff lock for an NFT purse key.
@@ -460,13 +610,44 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type NextInstanceId<T> = StorageValue<_, InstanceId, ValueQuery>;
 
-	/// One NFT per owner key — the coinage model.
+	/// One NFT per owner key, as in the coinage model.
 	#[pallet::storage]
-	pub type NftsByOwner<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, Nft>;
+	pub type NftsByOwner<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, NftOf<T>>;
 
-	/// Stable reverse index from instance identifier to its current owner key.
+	/// Stable reverse index from instance identifier to its current holder and collection.
 	#[pallet::storage]
-	pub type Instances<T: Config> = StorageMap<_, Twox64Concat, InstanceId, T::AccountId>;
+	pub type Instances<T: Config> = StorageMap<_, Twox64Concat, InstanceId, Location<T::AccountId>>;
+
+	/// Instances held by contracts, any number per contract, keyed by contract, collection and
+	/// instance.
+	///
+	/// A walk over one collection of a contract reads no instance of another collection. A
+	/// contract can also hold one instance in [`NftsByOwner`], if it received it before it had
+	/// code.
+	#[pallet::storage]
+	pub type ContractNfts<T: Config> = StorageNMap<
+		_,
+		(
+			NMapKey<Blake2_128Concat, T::AccountId>,
+			NMapKey<Twox64Concat, CollectionId>,
+			NMapKey<Twox64Concat, InstanceId>,
+		),
+		NftOf<T>,
+	>;
+
+	/// Number of instances of a collection that a contract holds in [`ContractNfts`].
+	///
+	/// Absent when zero.
+	#[pallet::storage]
+	pub type ContractNftCount<T: Config> = StorageDoubleMap<
+		_,
+		Blake2_128Concat,
+		T::AccountId,
+		Twox64Concat,
+		CollectionId,
+		u32,
+		ValueQuery,
+	>;
 
 	/// Exact per-instance storage deposits, present only for deposit-paying mints.
 	#[pallet::storage]
@@ -498,7 +679,7 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type Locked<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, LockInfo>;
 
-	/// Every instance event names its collection and both purse keys involved.
+	/// Every instance event names its collection and both holders involved.
 	///
 	/// Off-chain consumers reconstruct per-collection views from these events alone, and the
 	/// state a lookup would need is already gone by the time a burn is observed.
@@ -521,28 +702,28 @@ pub mod pallet {
 		ItemDefined { collection: CollectionId, item: ItemIndex },
 		/// An unused item definition was deleted and its deposit released.
 		ItemDeleted { collection: CollectionId, item: ItemIndex },
-		/// An instance was minted into an empty purse key.
+		/// An instance was minted into an empty purse key or a contract.
 		Minted {
 			instance: InstanceId,
 			collection: CollectionId,
 			item: ItemIndex,
 			owner: T::AccountId,
 		},
-		/// A holder moved an instance from one purse key to another.
+		/// A holder moved an instance to another purse key or contract.
 		Transferred {
 			instance: InstanceId,
 			collection: CollectionId,
 			from: T::AccountId,
 			to: T::AccountId,
 		},
-		/// A collection owner forced an instance from one purse key to another.
+		/// A collection owner forced an instance to another purse key or contract.
 		ForceTransferred {
 			instance: InstanceId,
 			collection: CollectionId,
 			from: T::AccountId,
 			to: T::AccountId,
 		},
-		/// An instance was permanently removed from the purse key that held it.
+		/// An instance was permanently removed from the purse key or contract that held it.
 		Burned { instance: InstanceId, collection: CollectionId, owner: T::AccountId },
 		/// A collection-level metadata default was inserted or overwritten.
 		CollectionMetadataSet { collection: CollectionId, key: MetadataKeyOf<T> },
@@ -556,6 +737,29 @@ pub mod pallet {
 		InstanceMetadataSet { instance: InstanceId, key: MetadataKeyOf<T> },
 		/// An instance-level metadata override was removed.
 		InstanceMetadataRemoved { instance: InstanceId, key: MetadataKeyOf<T> },
+		/// A holder gave `pledgee` the right to seize or release an instance until `until`.
+		Pledged {
+			instance: InstanceId,
+			collection: CollectionId,
+			holder: T::AccountId,
+			pledgee: T::AccountId,
+			until: u64,
+		},
+		/// A pledgee gave up its pledge, and the instance stays with its holder.
+		PledgeReleased {
+			instance: InstanceId,
+			collection: CollectionId,
+			holder: T::AccountId,
+			pledgee: T::AccountId,
+		},
+		/// A pledgee moved a pledged instance from its holder to an empty purse key or a contract.
+		Seized {
+			instance: InstanceId,
+			collection: CollectionId,
+			from: T::AccountId,
+			to: T::AccountId,
+			pledgee: T::AccountId,
+		},
 	}
 
 	#[pallet::error]
@@ -600,6 +804,23 @@ pub mod pallet {
 		StateNonceOverflow,
 		/// The item definition binds its instances to the purse key they were minted into.
 		Soulbound,
+		/// The configured per-collection metadata entry limit was reached.
+		TooManyCollectionMetadata,
+		/// The configured per-item metadata entry limit was reached.
+		TooManyItemMetadata,
+		/// The instance carries a pledge with effect, so its holder cannot move or burn it.
+		Pledged,
+		/// The caller holds no pledge with effect on the instance.
+		NotPledgee,
+		/// The instance already carries a pledge with effect.
+		AlreadyPledged,
+		/// A pledge must end in the future and within [`Config::MaxPledgeDuration`].
+		PledgeExpiry,
+		/// An instance cannot be pledged to its own holder.
+		PledgeToSelf,
+		/// A contract holds the instance in [`ContractNfts`], and such an instance cannot be
+		/// pledged.
+		ContractHolding,
 	}
 
 	/// Hold reason available to runtimes which back [`Config::Consideration`] with fungible holds.
@@ -609,8 +830,10 @@ pub mod pallet {
 		StorageDeposit,
 	}
 
-	/// Version 1 added `transferability` to `ItemDefinition`.
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+	/// Version 1 added `transferability` to `ItemDefinition`, version 2 `moves` to `Nft`. Version 3
+	/// changed the `Instances` value from a holder to a `Location`, which names the map and, for a
+	/// contract, the collection. Version 4 added `pledge` to `Nft`.
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(4);
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -618,6 +841,42 @@ pub mod pallet {
 
 	#[pallet::hooks]
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+		/// Check the configuration values a runtime picks.
+		///
+		/// [`Config::MaxInstanceMetadata`] sets the entries a mint carries and a burn removes, and
+		/// the weights of [`Config::MetadataPolicy`], [`Config::OnPurseOccupied`] and
+		/// [`Config::OnCollectionDeleted`] ride on the calls that run them. A runtime that
+		/// overshoots on any of them produces a call that no block can hold.
+		/// [`Config::LockPeriod`] must pace the retries of a failing purse key, and
+		/// [`Config::MaxPledgeDuration`] must admit some pledge.
+		fn integrity_test() {
+			let budget = OcwWeightBudget::from_normal_max::<T>();
+			let pairs = T::MaxInstanceMetadata::get();
+
+			budget.assert_fits(
+				"mint",
+				T::WeightInfo::mint(pairs)
+					.saturating_add(T::OnPurseOccupied::on_purse_occupied_weight())
+					.saturating_add(T::MetadataPolicy::validate_weight(pairs)),
+			);
+			budget.assert_fits("burn", T::WeightInfo::burn(pairs));
+			budget.assert_fits("force_burn", T::WeightInfo::force_burn(pairs));
+			budget.assert_fits(
+				"delete_collection",
+				T::WeightInfo::delete_collection()
+					.saturating_add(T::OnCollectionDeleted::on_delete_weight()),
+			);
+
+			// A zero lock period expires the lock in the block that creates it, so a purse key
+			// that fails dispatch retries in the next block at no cost.
+			assert!(T::LockPeriod::get() > 0, "`LockPeriod` must be greater than zero");
+			// A zero duration leaves no `until` that is both in the future and within the cap.
+			assert!(
+				T::MaxPledgeDuration::get() > 0,
+				"`MaxPledgeDuration` must be greater than zero"
+			);
+		}
+
 		#[cfg(feature = "try-runtime")]
 		fn try_state(_n: BlockNumberFor<T>) -> Result<(), TryRuntimeError> {
 			Self::do_try_state()
@@ -640,7 +899,7 @@ pub mod pallet {
 	pub enum Origin<T: Config> {
 		/// The NFT is removed from storage by `AsScarcity` before dispatch and held by this
 		/// origin.
-		Nft { owner: T::AccountId, nft: Nft },
+		Nft { owner: T::AccountId, nft: NftOf<T> },
 	}
 
 	#[pallet::config]
@@ -665,9 +924,9 @@ pub mod pallet {
 
 		/// Cost mechanism backing one collection's aggregate storage deposit.
 		///
-		/// The input is the exact sum produced by the deposit converters below. Keeping one
-		/// ticket per collection makes ownership handoff constant-time without constraining the
-		/// runtime to fungible balance holds.
+		/// The input is the exact sum produced by the deposit converters below. Each converter
+		/// receives logical records and encoded payload bytes, not trie keys, so it prices trie
+		/// and hash-prefix overhead through its per-record base.
 		type Consideration: Consideration<Self::AccountId, BalanceOf<Self>>;
 
 		/// Price of a collection record.
@@ -681,8 +940,7 @@ pub mod pallet {
 
 		/// Price of one metadata entry.
 		///
-		/// The footprint contains one logical record plus the encoded key and value. Trie-key and
-		/// hash-prefix overhead can be priced through the converter's per-record base.
+		/// The footprint contains one logical record plus the encoded key and value.
 		type MetadataDeposit: Convert<Footprint, BalanceOf<Self>>;
 
 		/// Maximum byte length of one metadata key.
@@ -692,6 +950,18 @@ pub mod pallet {
 		/// Maximum byte length of one metadata value.
 		#[pallet::constant]
 		type MaxValueLen: Get<u32>;
+
+		/// Maximum number of metadata entries stored on one collection.
+		///
+		/// This bounds what one collection query in the metadata runtime API can read.
+		#[pallet::constant]
+		type MaxCollectionMetadata: Get<u32>;
+
+		/// Maximum number of metadata entries stored on one item definition.
+		///
+		/// This bounds what one item query in the metadata runtime API can read.
+		#[pallet::constant]
+		type MaxItemMetadata: Get<u32>;
 
 		/// Maximum number of metadata overrides stored on one live instance.
 		///
@@ -707,9 +977,27 @@ pub mod pallet {
 		#[pallet::constant]
 		type MaxTransferPriority: Get<TransactionPriority>;
 
+		/// Feeless moves one instance gets between paid moves.
+		///
+		/// This bounds the block space one mint buys, since nothing else charges for a feeless
+		/// move.
+		#[pallet::constant]
+		type MaximumMoves: Get<u16>;
+
+		/// Longest a pledge may run, in seconds.
+		///
+		/// The holder cannot revoke a pledge, so this bounds how long a pledgee that never seizes
+		/// or releases keeps the holder from moving or burning the instance.
+		#[pallet::constant]
+		type MaxPledgeDuration: Get<u64>;
+
 		/// Cross-pallet cleanup run when a collection is deleted. Defaults to `()` for runtimes
 		/// with nothing keyed by a collection.
 		type OnCollectionDeleted: crate::OnCollectionDeleted;
+
+		/// Cross-pallet cleanup run when a collection changes owner. Defaults to `()` for
+		/// runtimes with nothing bound to a collection's owner.
+		type OnCollectionOwnerChanged: crate::OnCollectionOwnerChanged;
 
 		/// Cross-pallet registration run when a mint occupies a purse key. Defaults to `()` for
 		/// runtimes where holding an instance implies nothing about the key.
@@ -718,6 +1006,14 @@ pub mod pallet {
 		/// Rule every stored metadata value must satisfy. Defaults to `()` for runtimes that
 		/// read metadata as the opaque bytes this pallet stores.
 		type MetadataPolicy: crate::ValidateMetadata<MetadataKeyOf<Self>, MetadataValueOf<Self>>;
+
+		/// The accounts that can hold more than one instance. Defaults to `()` for runtimes
+		/// without contracts.
+		type ContractAccounts: crate::ContractAccounts<Self::AccountId>;
+
+		/// Helper for benchmarks.
+		#[cfg(feature = "runtime-benchmarks")]
+		type BenchmarkHelper: crate::BenchmarkHelper;
 	}
 
 	#[pallet::call]
@@ -750,17 +1046,17 @@ pub mod pallet {
 			Self::do_define_item(owner, collection, transferability, metadata).map(|_| ())
 		}
 
-		/// Mint an instance of an immutable item definition into an empty purse key.
+		/// Mint an instance of an immutable item definition into an empty purse key or a contract.
 		///
-		/// The destination gives no consent; any empty key is a valid target. See the module
-		/// documentation on purse-key occupancy.
+		/// Any empty purse key or contract is a valid destination, without its consent. See the
+		/// module documentation on purse-key occupancy.
 		///
 		/// `metadata` contains instance-specific overrides. Item metadata remains the shared
 		/// default for every instance minted from the definition.
 		#[pallet::call_index(2)]
 		#[pallet::weight(
 			T::WeightInfo::mint(metadata.len() as u32)
-				.saturating_add(T::OnPurseOccupied::on_mint_weight())
+				.saturating_add(T::OnPurseOccupied::on_purse_occupied_weight())
 				.saturating_add(T::MetadataPolicy::validate_weight(metadata.len() as u32))
 		)]
 		pub fn mint(
@@ -769,57 +1065,74 @@ pub mod pallet {
 			item: ItemIndex,
 			to: T::AccountId,
 			metadata: Vec<(MetadataKeyOf<T>, MetadataValueOf<T>)>,
-		) -> DispatchResult {
+		) -> DispatchResultWithPostInfo {
 			let owner = ensure_signed(origin)?;
-			Self::do_mint(owner, collection, item, to, metadata).map(|_| ())
+			let pairs = metadata.len() as u32;
+			let hook = Self::purse_hook_weight(&to);
+			Self::do_mint(owner, collection, item, to, metadata)?;
+			Ok(Some(
+				T::WeightInfo::mint(pairs)
+					.saturating_add(hook)
+					.saturating_add(T::MetadataPolicy::validate_weight(pairs)),
+			)
+			.into())
 		}
 
 		/// Transfer an NFT held by the `Origin::Nft` purse-key origin.
 		///
-		/// Fails for an instance of a [`Transferability::Soulbound`] definition.
+		/// Fails for an instance of a [`Transferability::Soulbound`] definition and for a pledged
+		/// one.
 		#[pallet::call_index(3)]
-		#[pallet::weight(T::WeightInfo::transfer())]
-		#[pallet::feeless_if(|origin: &OriginFor<T>, _to: &T::AccountId| -> bool {
-			Pallet::<T>::is_nft_origin(origin)
-		})]
+		#[pallet::weight(
+			T::WeightInfo::transfer()
+				.saturating_add(T::OnPurseOccupied::on_purse_occupied_weight())
+		)]
 		pub fn transfer(origin: OriginFor<T>, to: T::AccountId) -> DispatchResultWithPostInfo {
 			let Ok(Origin::Nft { owner, nft }) = origin.into() else {
 				return Err(DispatchError::BadOrigin.into());
 			};
+			let now = T::UnixTime::now().as_secs();
+			ensure!(Self::live_pledge(&nft, now).is_none(), Error::<T>::Pledged);
 			ensure!(to != owner, Error::<T>::SelfTransfer);
-			ensure!(!NftsByOwner::<T>::contains_key(&to), Error::<T>::AddressOccupied);
+			let destination = Self::destination_of(&to)?;
 			Self::ensure_transferable(&nft)?;
+			let hook = Self::purse_hook_weight(&to);
 
 			let from = owner;
 			let state_nonce =
 				nft.state_nonce.checked_add(1).ok_or(Error::<T>::StateNonceOverflow)?;
-			let nft = Nft { last_moved: T::UnixTime::now().as_secs(), state_nonce, ..nft };
-			NftsByOwner::<T>::insert(&to, nft.clone());
-			Instances::<T>::insert(nft.instance, &to);
+			// The extension checked the budget against this state. Only another move of this
+			// instance could spend it since, and that changes the state nonce the authorization
+			// names.
+			let moves = nft.moves.saturating_add(1);
+			let nft = Nft { last_moved: now, state_nonce, moves, pledge: None, ..nft };
+			Self::place(&to, &nft, destination);
 			Self::deposit_event(Event::Transferred {
 				instance: nft.instance,
 				collection: nft.collection,
 				from,
 				to,
 			});
-			Ok(Pays::No.into())
+			Ok(PostDispatchInfo {
+				actual_weight: Some(T::WeightInfo::transfer().saturating_add(hook)),
+				pays_fee: Pays::No,
+			})
 		}
 
 		/// Burn an NFT held by the `Origin::Nft` purse-key origin.
 		///
 		/// Item-definition supply counts minted-ever instances and is deliberately monotonic.
 		/// Item metadata belongs to the definition and remains untouched. Instance metadata is
-		/// removed and its exact deposits are released.
+		/// removed and its exact deposits are released. Fails for a pledged instance.
 		#[pallet::call_index(4)]
 		#[pallet::weight(T::WeightInfo::burn(T::MaxInstanceMetadata::get()))]
-		#[pallet::feeless_if(|origin: &OriginFor<T>| -> bool {
-			Pallet::<T>::is_nft_origin(origin)
-		})]
 		#[transactional]
 		pub fn burn(origin: OriginFor<T>) -> DispatchResultWithPostInfo {
 			let Ok(Origin::Nft { owner, nft }) = origin.into() else {
 				return Err(DispatchError::BadOrigin.into());
 			};
+			let now = T::UnixTime::now().as_secs();
+			ensure!(Self::live_pledge(&nft, now).is_none(), Error::<T>::Pledged);
 			let metadata_count = Self::do_burn(owner, nft)?;
 			Ok((Some(T::WeightInfo::burn(metadata_count)), Pays::No).into())
 		}
@@ -897,7 +1210,10 @@ pub mod pallet {
 		/// previous owner's ticket is dropped. The operation is atomic: failure to establish the
 		/// claimant's consideration leaves ownership and both tickets unchanged.
 		#[pallet::call_index(8)]
-		#[pallet::weight(T::WeightInfo::claim_collection_ownership())]
+		#[pallet::weight(
+			T::WeightInfo::claim_collection_ownership()
+				.saturating_add(T::OnCollectionOwnerChanged::on_owner_change_weight())
+		)]
 		#[transactional]
 		pub fn claim_collection_ownership(
 			origin: OriginFor<T>,
@@ -913,6 +1229,7 @@ pub mod pallet {
 			let old_owner = info.owner.clone();
 			let info = Self::change_collection_owner(info, new_owner.clone())?;
 			Collections::<T>::insert(collection, info);
+			T::OnCollectionOwnerChanged::on_collection_owner_changed(collection);
 			Self::deposit_event(Event::CollectionOwnerChanged { collection, old_owner, new_owner });
 			Ok(())
 		}
@@ -941,7 +1258,7 @@ pub mod pallet {
 		///
 		/// The collection layer intentionally applies no holder-level ACL. When a runtime exposes
 		/// this call to its contract environment, a contract-owned collection can enforce its own
-		/// consent and game rules before calling it.
+		/// consent and game rules before calling it. A pledge on the instance does not stop it.
 		#[pallet::call_index(10)]
 		#[pallet::weight(T::WeightInfo::force_burn(T::MaxInstanceMetadata::get()))]
 		#[transactional]
@@ -993,26 +1310,71 @@ pub mod pallet {
 		/// The collection layer intentionally applies no holder-level ACL. When a runtime exposes
 		/// this call to its contract environment, a contract-owned collection can enforce its own
 		/// consent and game rules before calling it. The move increments the instance state nonce,
-		/// invalidating prior holder authorizations.
+		/// invalidating prior holder authorizations. A pledge on the instance does not stop it,
+		/// and the move clears the pledge.
 		#[pallet::call_index(13)]
-		#[pallet::weight(T::WeightInfo::force_transfer())]
+		#[pallet::weight(
+			T::WeightInfo::force_transfer()
+				.saturating_add(T::OnPurseOccupied::on_purse_occupied_weight())
+		)]
 		#[transactional]
 		pub fn force_transfer(
 			origin: OriginFor<T>,
 			instance: InstanceId,
 			to: T::AccountId,
-		) -> DispatchResult {
+		) -> DispatchResultWithPostInfo {
 			let owner = ensure_signed(origin)?;
-			Self::do_force_transfer(&owner, instance, to)
+			let hook = Self::purse_hook_weight(&to);
+			Self::do_force_transfer(&owner, instance, to)?;
+			Ok(Some(T::WeightInfo::force_transfer().saturating_add(hook)).into())
+		}
+
+		/// Move the instance the signer holds, with the fee paid from the signer's account.
+		///
+		/// The move refills the feeless move budget of [`Config::MaximumMoves`].
+		///
+		/// Fails for an instance of a [`Transferability::Soulbound`] definition and for a pledged
+		/// one.
+		#[pallet::call_index(14)]
+		#[pallet::weight(
+			T::WeightInfo::transfer_by_holder()
+				.saturating_add(T::OnPurseOccupied::on_purse_occupied_weight())
+		)]
+		#[transactional]
+		pub fn transfer_by_holder(
+			origin: OriginFor<T>,
+			instance: InstanceId,
+			to: T::AccountId,
+		) -> DispatchResultWithPostInfo {
+			let holder = ensure_signed(origin)?;
+			let hook = Self::purse_hook_weight(&to);
+			Self::do_transfer_by_holder(&holder, instance, to)?;
+			Ok(Some(T::WeightInfo::transfer_by_holder().saturating_add(hook)).into())
+		}
+
+		/// Pledge the NFT held by the `Origin::Nft` purse-key origin to `to` until `until`.
+		///
+		/// Until `until`, in Unix seconds, the holder cannot move or burn the instance, and only
+		/// `to` can end the pledge, through [`Pallet::do_seize`] or [`Pallet::do_release`]. The
+		/// holder cannot revoke it. The pledge spends a feeless move.
+		#[pallet::call_index(15)]
+		#[pallet::weight(T::WeightInfo::pledge())]
+		pub fn pledge(
+			origin: OriginFor<T>,
+			to: T::AccountId,
+			until: u64,
+		) -> DispatchResultWithPostInfo {
+			let Ok(Origin::Nft { owner, nft }) = origin.into() else {
+				return Err(DispatchError::BadOrigin.into());
+			};
+			// The extension checked the budget against this state, as for `transfer`.
+			let moves = nft.moves.saturating_add(1);
+			Self::do_pledge(owner, Nft { moves, ..nft }, to, until)?;
+			Ok(Pays::No.into())
 		}
 	}
 
 	impl<T: Config> Pallet<T> {
-		fn is_nft_origin(origin: &OriginFor<T>) -> bool {
-			let converted: Result<Origin<T>, OriginFor<T>> = origin.clone().into();
-			matches!(converted, Ok(Origin::Nft { .. }))
-		}
-
 		fn increase_owner_deposit(
 			info: CollectionInfoOf<T>,
 			amount: BalanceOf<T>,
@@ -1180,11 +1542,7 @@ pub mod pallet {
 			instance: InstanceId,
 			key: &MetadataKeyOf<T>,
 		) -> Option<MetadataValueOf<T>> {
-			let owner = Instances::<T>::get(instance)?;
-			let nft = NftsByOwner::<T>::get(owner)?;
-			if nft.instance != instance {
-				return None;
-			}
+			let (_, nft, _) = Self::holding_of(instance)?;
 			InstanceMetadata::<T>::get(instance, key)
 				.map(|entry| entry.value)
 				.or_else(|| Self::item_metadata_of(nft.collection, nft.item, key))
@@ -1230,12 +1588,7 @@ pub mod pallet {
 
 			match query {
 				MetadataQuery::Instance(instance) => {
-					let Some(owner) = Instances::<T>::get(instance) else {
-						return MetadataLayers::default();
-					};
-					let Some(nft) =
-						NftsByOwner::<T>::get(owner).filter(|nft| nft.instance == instance)
-					else {
+					let Some((_, nft, _)) = Self::holding_of(instance) else {
 						return MetadataLayers::default();
 					};
 					MetadataLayers {
@@ -1275,16 +1628,11 @@ pub mod pallet {
 		}
 
 		/// Returns stored metadata layers for a positionally aligned query batch.
-		/// Oversized batches fail explicitly so callers can split them without losing queries.
+		/// The bounded argument enforces the batch ceiling at decode, before any allocation.
 		pub fn metadata_batch(
-			queries: Vec<crate::runtime_api::MetadataQuery>,
-		) -> Result<Vec<crate::runtime_api::MetadataLayers>, crate::runtime_api::BatchError> {
-			if queries.len() > crate::runtime_api::MAX_METADATA_QUERIES as usize {
-				return Err(crate::runtime_api::BatchError::TooLarge {
-					max: crate::runtime_api::MAX_METADATA_QUERIES,
-				});
-			}
-			Ok(queries.into_iter().map(Self::metadata_layers).collect::<Vec<_>>())
+			queries: crate::runtime_api::MetadataQueries,
+		) -> Vec<crate::runtime_api::MetadataLayers> {
+			queries.into_iter().map(Self::metadata_layers).collect::<Vec<_>>()
 		}
 
 		fn metadata_footprint(key: &MetadataKeyOf<T>, value: &MetadataValueOf<T>) -> Footprint {
@@ -1324,6 +1672,10 @@ pub mod pallet {
 					Self::deposit_event(Event::CollectionMetadataSet { collection, key });
 				},
 				(None, Some(value)) => {
+					ensure!(
+						info.metadata_count < T::MaxCollectionMetadata::get(),
+						Error::<T>::TooManyCollectionMetadata
+					);
 					info.metadata_count =
 						info.metadata_count.checked_add(1).ok_or(ArithmeticError::Overflow)?;
 					let deposit =
@@ -1377,6 +1729,10 @@ pub mod pallet {
 					Self::deposit_event(Event::ItemMetadataSet { collection, item, key });
 				},
 				(None, Some(value)) => {
+					ensure!(
+						definition.metadata_count < T::MaxItemMetadata::get(),
+						Error::<T>::TooManyItemMetadata
+					);
 					definition.metadata_count = definition
 						.metadata_count
 						.checked_add(1)
@@ -1414,9 +1770,7 @@ pub mod pallet {
 			value: Option<MetadataValueOf<T>>,
 			with_deposit: bool,
 		) -> DispatchResult {
-			let purse = Instances::<T>::get(instance).ok_or(Error::<T>::UnknownInstance)?;
-			let nft = NftsByOwner::<T>::get(purse).ok_or(Error::<T>::UnknownInstance)?;
-			ensure!(nft.instance == instance, Error::<T>::UnknownInstance);
+			let (_, nft, _) = Self::holding_of(instance).ok_or(Error::<T>::UnknownInstance)?;
 
 			let mut info =
 				Collections::<T>::get(nft.collection).ok_or(Error::<T>::UnknownCollection)?;
@@ -1467,7 +1821,7 @@ pub mod pallet {
 			Ok(())
 		}
 
-		fn do_burn(owner: T::AccountId, nft: Nft) -> Result<u32, DispatchError> {
+		fn do_burn(owner: T::AccountId, nft: NftOf<T>) -> Result<u32, DispatchError> {
 			let instance = nft.instance;
 			let expected_metadata_count = InstanceMetadataCount::<T>::take(instance);
 			let mut actual_metadata_count = 0u32;
@@ -1494,15 +1848,13 @@ pub mod pallet {
 		}
 
 		fn do_force_burn(owner: &T::AccountId, instance: InstanceId) -> Result<u32, DispatchError> {
-			let purse = Instances::<T>::get(instance).ok_or(Error::<T>::UnknownInstance)?;
-			let nft = NftsByOwner::<T>::get(&purse).ok_or(Error::<T>::UnknownInstance)?;
-			ensure!(nft.instance == instance, Error::<T>::UnknownInstance);
+			let (purse, nft, holding) =
+				Self::holding_of(instance).ok_or(Error::<T>::UnknownInstance)?;
 			let info =
 				Collections::<T>::get(nft.collection).ok_or(Error::<T>::UnknownCollection)?;
 			ensure!(info.owner == *owner, Error::<T>::NoPermission);
 
-			NftsByOwner::<T>::remove(&purse);
-			Locked::<T>::remove(&purse);
+			Self::take(&purse, &nft, holding);
 			Self::do_burn(purse, nft)
 		}
 
@@ -1511,38 +1863,177 @@ pub mod pallet {
 			instance: InstanceId,
 			to: T::AccountId,
 		) -> DispatchResult {
-			let from = Instances::<T>::get(instance).ok_or(Error::<T>::UnknownInstance)?;
-			let nft = NftsByOwner::<T>::get(&from).ok_or(Error::<T>::UnknownInstance)?;
-			ensure!(nft.instance == instance, Error::<T>::UnknownInstance);
+			let (from, nft, holding) =
+				Self::holding_of(instance).ok_or(Error::<T>::UnknownInstance)?;
 			let info =
 				Collections::<T>::get(nft.collection).ok_or(Error::<T>::UnknownCollection)?;
 			ensure!(info.owner == *owner, Error::<T>::NoPermission);
 			ensure!(to != from, Error::<T>::SelfTransfer);
-			ensure!(!NftsByOwner::<T>::contains_key(&to), Error::<T>::AddressOccupied);
+			let destination = Self::destination_of(&to)?;
 
-			let state_nonce =
-				nft.state_nonce.checked_add(1).ok_or(Error::<T>::StateNonceOverflow)?;
-			let nft = Nft { last_moved: T::UnixTime::now().as_secs(), state_nonce, ..nft };
 			let collection = nft.collection;
-			NftsByOwner::<T>::remove(&from);
-			Locked::<T>::remove(&from);
-			NftsByOwner::<T>::insert(&to, nft);
-			Instances::<T>::insert(instance, &to);
+			Self::make_paid_move((&from, holding), (&to, destination), nft)?;
 			Self::deposit_event(Event::ForceTransferred { instance, collection, from, to });
 			Ok(())
+		}
+
+		/// Move `nft` from `from` to `to` as a paid move, in the maps each names.
+		///
+		/// The state nonce advances, the feeless move budget refills, and any pledge clears. The
+		/// destination must come from [`Self::destination_of`].
+		fn make_paid_move(
+			(from, holding): (&T::AccountId, Holding),
+			(to, destination): (&T::AccountId, Holding),
+			nft: NftOf<T>,
+		) -> DispatchResult {
+			let state_nonce =
+				nft.state_nonce.checked_add(1).ok_or(Error::<T>::StateNonceOverflow)?;
+			Self::take(from, &nft, holding);
+			let nft = Nft {
+				last_moved: T::UnixTime::now().as_secs(),
+				state_nonce,
+				moves: 0,
+				pledge: None,
+				..nft
+			};
+			Self::place(to, &nft, destination);
+			Ok(())
+		}
+
+		/// The instance `instance` if `holder` holds it, and the map that holds it.
+		///
+		/// Reads [`Instances`] and then the one map that it names.
+		pub(crate) fn nft_held_by(
+			holder: &T::AccountId,
+			instance: InstanceId,
+		) -> Option<(NftOf<T>, Holding)> {
+			let location =
+				Instances::<T>::get(instance).filter(|location| location.holder() == holder)?;
+			Self::nft_at(&location, instance)
+		}
+
+		/// The instance `instance` at `location`, and the map that holds it.
+		fn nft_at(
+			location: &Location<T::AccountId>,
+			instance: InstanceId,
+		) -> Option<(NftOf<T>, Holding)> {
+			match location {
+				Location::Purse(holder) => NftsByOwner::<T>::get(holder)
+					.filter(|nft| nft.instance == instance)
+					.map(|nft| (nft, Holding::Purse)),
+				Location::Contract { holder, collection } =>
+					ContractNfts::<T>::get((holder, collection, instance))
+						.map(|nft| (nft, Holding::Contract)),
+			}
+		}
+
+		/// The holder of the live instance `instance`, the instance and the map that holds it.
+		pub fn holding_of(instance: InstanceId) -> Option<(T::AccountId, NftOf<T>, Holding)> {
+			let location = Instances::<T>::get(instance)?;
+			let Some((nft, holding)) = Self::nft_at(&location, instance) else {
+				log::error!(
+					target: crate::LOG_TARGET,
+					"Instances entry {instance:?} has no matching NftsByOwner or ContractNfts entry"
+				);
+				return None;
+			};
+			Some((location.holder().clone(), nft, holding))
+		}
+
+		/// The map an instance arriving at `to` goes into.
+		///
+		/// Fails with [`Error::AddressOccupied`] when `to` is not a contract and already holds an
+		/// instance.
+		pub(crate) fn destination_of(to: &T::AccountId) -> Result<Holding, DispatchError> {
+			if T::ContractAccounts::is_contract(to) {
+				return Ok(Holding::Contract);
+			}
+			ensure!(!NftsByOwner::<T>::contains_key(to), Error::<T>::AddressOccupied);
+			Ok(Holding::Purse)
+		}
+
+		/// Number of instances of `collection` that `holder` holds in both maps.
+		pub fn balance_of(holder: &T::AccountId, collection: CollectionId) -> u32 {
+			let purse = NftsByOwner::<T>::get(holder).filter(|nft| nft.collection == collection);
+			ContractNftCount::<T>::get(holder, collection)
+				.saturating_add(u32::from(purse.is_some()))
+		}
+
+		/// Store `nft` at `to` in the map [`Self::destination_of`] chose.
+		///
+		/// Cannot fail, so a move that has taken an instance always places it. The contract's
+		/// count saturates, because no contract can hold `u32::MAX` instances of one collection.
+		/// Notifies [`Config::OnPurseOccupied`] for a purse key.
+		fn place(to: &T::AccountId, nft: &NftOf<T>, holding: Holding) {
+			let location = match holding {
+				Holding::Purse => {
+					NftsByOwner::<T>::insert(to, nft);
+					Location::Purse(to.clone())
+				},
+				Holding::Contract => {
+					ContractNftCount::<T>::mutate(to, nft.collection, |count| {
+						*count = count.saturating_add(1)
+					});
+					ContractNfts::<T>::insert((to, nft.collection, nft.instance), nft);
+					Location::Contract { holder: to.clone(), collection: nft.collection }
+				},
+			};
+			Instances::<T>::insert(nft.instance, location);
+			if holding == Holding::Purse {
+				T::OnPurseOccupied::on_purse_occupied(to);
+			}
+		}
+
+		/// Weight of [`Config::OnPurseOccupied`] for an instance that arrives at `to`, or zero for
+		/// a contract, where the hook does not run.
+		pub fn purse_hook_weight(to: &T::AccountId) -> Weight {
+			if T::ContractAccounts::is_contract(to) {
+				Weight::zero()
+			} else {
+				T::OnPurseOccupied::on_purse_occupied_weight()
+			}
+		}
+
+		/// Remove `nft` from `holder` in the map that holds it.
+		///
+		/// Clears the backoff lock of a purse, which keeps every `Locked` entry paired with an NFT.
+		/// A contract cannot sign, so it never has a lock. A missing contract count is logged and
+		/// does not stop the removal, so the collection owner can still force-burn the instance.
+		fn take(holder: &T::AccountId, nft: &NftOf<T>, holding: Holding) {
+			match holding {
+				Holding::Purse => {
+					NftsByOwner::<T>::remove(holder);
+					Locked::<T>::remove(holder);
+				},
+				Holding::Contract => {
+					ContractNftCount::<T>::mutate_exists(holder, nft.collection, |count| {
+						if count.is_none() {
+							log::error!(
+								target: crate::LOG_TARGET,
+								"ContractNftCount of {holder:?} for collection {} is absent for held instance {}",
+								nft.collection,
+								nft.instance
+							);
+						}
+						*count =
+							count.and_then(|count| count.checked_sub(1)).filter(|next| *next > 0);
+					});
+					ContractNfts::<T>::remove((holder, nft.collection, nft.instance));
+				},
+			}
 		}
 
 		/// Transferability of the definition `nft` was minted from.
 		///
 		/// The flag lives on the definition rather than the instance, so every holder-authorized
 		/// move pays one `ItemDefs` read for it.
-		pub fn transferability_of(nft: &Nft) -> Result<Transferability, DispatchError> {
+		pub fn transferability_of(nft: &NftOf<T>) -> Result<Transferability, DispatchError> {
 			ItemDefs::<T>::get(nft.collection, nft.item)
 				.map(|definition| definition.transferability)
 				.ok_or_else(|| Error::<T>::UnknownItem.into())
 		}
 
-		fn ensure_transferable(nft: &Nft) -> DispatchResult {
+		fn ensure_transferable(nft: &NftOf<T>) -> DispatchResult {
 			ensure!(
 				Self::transferability_of(nft)? == Transferability::Transferable,
 				Error::<T>::Soulbound
@@ -1554,37 +2045,156 @@ pub mod pallet {
 		///
 		/// [`Self::transfer`] is the fee-less holder path and needs an `Origin::Nft`, which only
 		/// the [`AsScarcity`](crate::extension::AsScarcity) extension can produce from a
-		/// purse-signed transaction. This entry serves paid callers that have established holder
-		/// consent by other means, such as a contract environment resolving an approval, and
-		/// therefore applies no consent check beyond `holder` currently holding `instance`. The
-		/// rest-time priority machinery guards the fee-less path only, so it does not apply here.
-		///
-		/// Clearing the source lock keeps the `Locked` entry paired with an NFT, matching both
-		/// other move paths.
+		/// purse-signed transaction. This entry serves the paid paths: the signed
+		/// [`Self::transfer_by_holder`] call and contract environments that establish holder
+		/// consent by other means. It applies no consent check beyond `holder` currently holding
+		/// `instance`. The rest-time priority and the feeless move budget guard the fee-less path
+		/// only, so neither applies here. A pledge with effect stops it like the fee-less path.
 		pub fn do_transfer_by_holder(
 			holder: &T::AccountId,
 			instance: InstanceId,
 			to: T::AccountId,
 		) -> DispatchResult {
-			let nft = NftsByOwner::<T>::get(holder).ok_or(Error::<T>::UnknownInstance)?;
-			ensure!(nft.instance == instance, Error::<T>::UnknownInstance);
+			let (nft, holding) =
+				Self::nft_held_by(holder, instance).ok_or(Error::<T>::UnknownInstance)?;
+			let now = T::UnixTime::now().as_secs();
+			ensure!(Self::live_pledge(&nft, now).is_none(), Error::<T>::Pledged);
 			ensure!(to != *holder, Error::<T>::SelfTransfer);
-			ensure!(!NftsByOwner::<T>::contains_key(&to), Error::<T>::AddressOccupied);
+			let destination = Self::destination_of(&to)?;
 			Self::ensure_transferable(&nft)?;
 
-			let state_nonce =
-				nft.state_nonce.checked_add(1).ok_or(Error::<T>::StateNonceOverflow)?;
-			let nft = Nft { last_moved: T::UnixTime::now().as_secs(), state_nonce, ..nft };
 			let collection = nft.collection;
-			NftsByOwner::<T>::remove(holder);
-			Locked::<T>::remove(holder);
-			NftsByOwner::<T>::insert(&to, nft);
-			Instances::<T>::insert(instance, &to);
+			Self::make_paid_move((holder, holding), (&to, destination), nft)?;
 			Self::deposit_event(Event::Transferred {
 				instance,
 				collection,
 				from: holder.clone(),
 				to,
+			});
+			Ok(())
+		}
+
+		/// The pledge on `nft` if it still has effect at `now`, in Unix seconds.
+		///
+		/// A pledge has effect while `now` is below its `until`. An expired pledge stays on the
+		/// record until the next move and has no effect.
+		pub fn live_pledge(nft: &NftOf<T>, now: u64) -> Option<&Pledge<T::AccountId>> {
+			nft.pledge.as_ref().filter(|pledge| pledge.until > now)
+		}
+
+		/// Pledge `nft`, the record the purse key `holder` holds, to `pledgee` until `until` and
+		/// store it under the holder's key.
+		///
+		/// The state nonce advances, so an authorization signed before the pledge does not apply
+		/// after it. `last_moved` restarts the rest time as a move does, so a run of pledges does
+		/// not keep the priority of a rested instance. The move budget is the caller's to spend
+		/// before the call.
+		fn do_pledge(
+			holder: T::AccountId,
+			nft: NftOf<T>,
+			pledgee: T::AccountId,
+			until: u64,
+		) -> DispatchResult {
+			ensure!(pledgee != holder, Error::<T>::PledgeToSelf);
+			Self::ensure_transferable(&nft)?;
+			let now = T::UnixTime::now().as_secs();
+			ensure!(
+				now < until && until <= now.saturating_add(T::MaxPledgeDuration::get()),
+				Error::<T>::PledgeExpiry
+			);
+			ensure!(Self::live_pledge(&nft, now).is_none(), Error::<T>::AlreadyPledged);
+			let state_nonce =
+				nft.state_nonce.checked_add(1).ok_or(Error::<T>::StateNonceOverflow)?;
+
+			let (instance, collection) = (nft.instance, nft.collection);
+			let pledge = Some(Pledge { pledgee: pledgee.clone(), until });
+			NftsByOwner::<T>::insert(&holder, Nft { last_moved: now, state_nonce, pledge, ..nft });
+			Self::deposit_event(Event::Pledged { instance, collection, holder, pledgee, until });
+			Ok(())
+		}
+
+		/// Pledge `instance` on its current holder's authority, for the paid paths.
+		///
+		/// [`Self::pledge`] is the fee-less path and needs an `Origin::Nft`. This entry serves
+		/// contract environments that establish holder consent by other means. It applies no
+		/// consent check beyond `holder` currently holding `instance`, and it spends no feeless
+		/// move, because the caller pays. Fails with [`Error::ContractHolding`] for an instance in
+		/// [`ContractNfts`].
+		pub fn do_pledge_by_holder(
+			holder: &T::AccountId,
+			instance: InstanceId,
+			pledgee: T::AccountId,
+			until: u64,
+		) -> DispatchResult {
+			let (nft, holding) =
+				Self::nft_held_by(holder, instance).ok_or(Error::<T>::UnknownInstance)?;
+			ensure!(holding == Holding::Purse, Error::<T>::ContractHolding);
+			Self::do_pledge(holder.clone(), nft, pledgee, until)
+		}
+
+		/// Resolve `instance` and check that `pledgee` holds a pledge on it with effect now.
+		///
+		/// An instance in [`ContractNfts`] carries no pledge, so it fails with
+		/// [`Error::NotPledgee`].
+		fn pledged_to(
+			pledgee: &T::AccountId,
+			instance: InstanceId,
+		) -> Result<(T::AccountId, NftOf<T>), DispatchError> {
+			let (holder, nft, holding) =
+				Self::holding_of(instance).ok_or(Error::<T>::UnknownInstance)?;
+			ensure!(
+				holding == Holding::Purse &&
+					Self::live_pledge(&nft, T::UnixTime::now().as_secs())
+						.is_some_and(|pledge| pledge.pledgee == *pledgee),
+				Error::<T>::NotPledgee
+			);
+			Ok((holder, nft))
+		}
+
+		/// Move a pledged instance from its holder to `to`, on the pledgee's authority.
+		///
+		/// `to` is an empty purse key or a contract, which can be the pledgee itself. Only the
+		/// account the pledge names can call it, and only while the pledge has effect. It is a
+		/// paid move: the move budget refills and the pledge clears. No runtime call reaches it;
+		/// a contract environment calls it for a pledgee that pays.
+		pub fn do_seize(
+			pledgee: &T::AccountId,
+			instance: InstanceId,
+			to: T::AccountId,
+		) -> DispatchResult {
+			let (holder, nft) = Self::pledged_to(pledgee, instance)?;
+			ensure!(to != holder, Error::<T>::SelfTransfer);
+			let destination = Self::destination_of(&to)?;
+			Self::ensure_transferable(&nft)?;
+
+			let collection = nft.collection;
+			Self::make_paid_move((&holder, Holding::Purse), (&to, destination), nft)?;
+			Self::deposit_event(Event::Seized {
+				instance,
+				collection,
+				from: holder,
+				to,
+				pledgee: pledgee.clone(),
+			});
+			Ok(())
+		}
+
+		/// Drop a pledge on the pledgee's authority. The instance stays with its purse key.
+		///
+		/// Only the account the pledge names can call it, and only while the pledge has effect.
+		/// The state nonce advances, so an authorization the holder signed during the pledge does
+		/// not apply after it. No runtime call reaches it; a contract environment calls it.
+		pub fn do_release(pledgee: &T::AccountId, instance: InstanceId) -> DispatchResult {
+			let (holder, nft) = Self::pledged_to(pledgee, instance)?;
+			let state_nonce =
+				nft.state_nonce.checked_add(1).ok_or(Error::<T>::StateNonceOverflow)?;
+			let collection = nft.collection;
+			NftsByOwner::<T>::insert(&holder, Nft { state_nonce, pledge: None, ..nft });
+			Self::deposit_event(Event::PledgeReleased {
+				instance,
+				collection,
+				holder,
+				pledgee: pledgee.clone(),
 			});
 			Ok(())
 		}
@@ -1636,7 +2246,8 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Mint an instance after enforcing collection ownership and the one-NFT-per-key rule.
+		/// Mint an instance after enforcing collection ownership and that a purse key holds at
+		/// most one instance.
 		pub fn do_mint(
 			owner: T::AccountId,
 			collection: CollectionId,
@@ -1665,7 +2276,7 @@ pub mod pallet {
 				Collections::<T>::get(collection).ok_or(Error::<T>::UnknownCollection)?;
 			let mut definition =
 				ItemDefs::<T>::get(collection, item).ok_or(Error::<T>::UnknownItem)?;
-			ensure!(!NftsByOwner::<T>::contains_key(&to), Error::<T>::AddressOccupied);
+			let destination = Self::destination_of(&to)?;
 
 			let instance = NextInstanceId::<T>::get();
 			let next_instance = instance.checked_add(1).ok_or(Error::<T>::TooManyInstances)?;
@@ -1673,16 +2284,31 @@ pub mod pallet {
 			let next_live_supply =
 				definition.live_supply.checked_add(1).ok_or(Error::<T>::SupplyOverflow)?;
 			let now = T::UnixTime::now().as_secs();
-			let nft =
-				Nft { instance, collection, item, minted_at: now, last_moved: now, state_nonce: 0 };
+			let nft = Nft {
+				instance,
+				collection,
+				item,
+				minted_at: now,
+				last_moved: now,
+				state_nonce: 0,
+				moves: 0,
+				pledge: None,
+			};
 			let instance_deposit = if with_deposit {
 				// Four storage entries back one instance: `NftsByOwner`, the `Instances`
 				// reverse index, `InstanceDeposits`, and `InstanceMetadataCount`. This measures
 				// their logical encoded payload; the runtime's per-record base can price trie
-				// and hash-prefix overhead.
-				let record_size = nft
-					.encoded_size()
-					.saturating_add(to.encoded_size().saturating_mul(2))
+				// and hash-prefix overhead. The deposit does not follow the instance when it
+				// moves, so every entry is priced at its larger shape: the NFT at its largest,
+				// because the holder can grow it with a pledge, the holder entry as a
+				// `ContractNfts` key, and the `Instances` value as a contract location. A
+				// deposit taken before version 4 does not cover the pledge; see
+				// `migration::v4`.
+				let location = Location::Contract { holder: to.clone(), collection };
+				let contract_key = (&to, collection, instance);
+				let record_size = NftOf::<T>::max_encoded_len()
+					.saturating_add(contract_key.encoded_size())
+					.saturating_add(location.encoded_size())
 					.saturating_add(instance.encoded_size().saturating_mul(3))
 					.saturating_add(BalanceOf::<T>::max_encoded_len())
 					.saturating_add(u32::max_encoded_len());
@@ -1699,8 +2325,7 @@ pub mod pallet {
 			let collection_owner = info.owner.clone();
 			Collections::<T>::insert(collection, info);
 			ItemDefs::<T>::insert(collection, item, definition);
-			NftsByOwner::<T>::insert(&to, nft);
-			Instances::<T>::insert(instance, &to);
+			Self::place(&to, &nft, destination);
 			InstanceMetadataCount::<T>::insert(instance, 0);
 			if let Some(deposit) = instance_deposit {
 				InstanceDeposits::<T>::insert(instance, deposit);
@@ -1714,7 +2339,6 @@ pub mod pallet {
 					with_deposit,
 				)?;
 			}
-			T::OnPurseOccupied::on_purse_occupied(&to);
 			Self::deposit_event(Event::Minted { instance, collection, item, owner: to });
 			Ok(instance)
 		}
@@ -1734,8 +2358,15 @@ pub mod pallet {
 			Self::do_mint_inner(collection, item, to, metadata, false)
 		}
 
-		fn mint_hook_weight() -> frame_support::weights::Weight {
-			T::OnPurseOccupied::on_mint_weight()
+		fn mint_hook_weight(pairs: u32) -> frame_support::weights::Weight {
+			T::OnPurseOccupied::on_purse_occupied_weight()
+				.saturating_add(T::MetadataPolicy::validate_weight(pairs))
+		}
+
+		/// A contract, which also writes [`ContractNftCount`].
+		#[cfg(feature = "runtime-benchmarks")]
+		fn set_worst_case_destination(to: &T::AccountId) {
+			T::ContractAccounts::set_contract(to);
 		}
 	}
 
@@ -1744,8 +2375,8 @@ pub mod pallet {
 			Collections::<T>::get(collection).map(|info| info.owner)
 		}
 
-		fn next_item_index(collection: CollectionId) -> Option<ItemIndex> {
-			Collections::<T>::get(collection).map(|info| info.next_item_index)
+		fn item_draw_bounds(collection: CollectionId) -> Option<(ItemIndex, u32)> {
+			Collections::<T>::get(collection).map(|info| (info.next_item_index, info.item_count))
 		}
 
 		fn item_exists(collection: CollectionId, item: ItemIndex) -> bool {
@@ -1810,10 +2441,48 @@ pub mod pallet {
 				if nft.instance >= next_instance {
 					return Err(TryRuntimeError::Other("NFT instance is not below NextInstanceId"));
 				}
-				if Instances::<T>::get(nft.instance) != Some(owner) {
+				if Instances::<T>::get(nft.instance) != Some(Location::Purse(owner.clone())) {
 					return Err(TryRuntimeError::Other(
 						"NftsByOwner entry has no matching Instances entry",
 					));
+				}
+				let definition = ItemDefs::<T>::get(nft.collection, nft.item)
+					.ok_or(TryRuntimeError::Other("NFT has no matching item definition"))?;
+				// An expired pledge stays until the next move, so the checks cover it too.
+				if let Some(pledge) = &nft.pledge {
+					if pledge.pledgee == owner {
+						return Err(TryRuntimeError::Other("NFT is pledged to its own holder"));
+					}
+					if definition.transferability != Transferability::Transferable {
+						return Err(TryRuntimeError::Other("a soulbound NFT carries a pledge"));
+					}
+				}
+				let live = live_by_item.entry((nft.collection, nft.item)).or_default();
+				*live += 1;
+				if *live > u64::from(definition.live_supply) {
+					return Err(TryRuntimeError::Other(
+						"item live supply is below its stored instance count",
+					));
+				}
+			}
+			let mut contract_counts = BTreeMap::<(T::AccountId, CollectionId), u32>::new();
+			for ((holder, collection, instance), nft) in ContractNfts::<T>::iter() {
+				if nft.instance != instance || nft.collection != collection {
+					return Err(TryRuntimeError::Other(
+						"ContractNfts entry is keyed by a different collection or instance",
+					));
+				}
+				if instance >= next_instance {
+					return Err(TryRuntimeError::Other("NFT instance is not below NextInstanceId"));
+				}
+				let location = Location::Contract { holder: holder.clone(), collection };
+				if Instances::<T>::get(instance) != Some(location) {
+					return Err(TryRuntimeError::Other(
+						"ContractNfts entry has no matching Instances entry",
+					));
+				}
+				if nft.pledge.is_some() {
+					return Err(TryRuntimeError::Other("ContractNfts entry carries a pledge"));
 				}
 				let definition = ItemDefs::<T>::get(nft.collection, nft.item)
 					.ok_or(TryRuntimeError::Other("NFT has no matching item definition"))?;
@@ -1824,7 +2493,21 @@ pub mod pallet {
 						"item live supply is below its stored instance count",
 					));
 				}
+				*contract_counts.entry((holder, nft.collection)).or_default() += 1;
 			}
+			for (holder, collection, count) in ContractNftCount::<T>::iter() {
+				if contract_counts.remove(&(holder, collection)) != Some(count) {
+					return Err(TryRuntimeError::Other(
+						"ContractNftCount does not match stored ContractNfts entries",
+					));
+				}
+			}
+			if !contract_counts.is_empty() {
+				return Err(TryRuntimeError::Other(
+					"ContractNfts entries have no ContractNftCount entry",
+				));
+			}
+
 			for (collection, item, definition) in ItemDefs::<T>::iter() {
 				let actual = live_by_item.get(&(collection, item)).copied().unwrap_or_default();
 				if u64::from(definition.live_supply) != actual {
@@ -1834,7 +2517,7 @@ pub mod pallet {
 				}
 			}
 
-			for (instance, owner) in Instances::<T>::iter() {
+			for (instance, location) in Instances::<T>::iter() {
 				if instance >= next_instance {
 					return Err(TryRuntimeError::Other(
 						"Instances identifier is not below NextInstanceId",
@@ -1843,12 +2526,9 @@ pub mod pallet {
 				if !InstanceMetadataCount::<T>::contains_key(instance) {
 					return Err(TryRuntimeError::Other("live instance has no metadata count entry"));
 				}
-				if !matches!(
-					NftsByOwner::<T>::get(&owner),
-					Some(nft) if nft.instance == instance
-				) {
+				if Self::nft_at(&location, instance).is_none() {
 					return Err(TryRuntimeError::Other(
-						"Instances entry has no matching NftsByOwner entry",
+						"Instances entry has no matching NftsByOwner or ContractNfts entry",
 					));
 				}
 			}
@@ -1864,10 +2544,10 @@ pub mod pallet {
 						"InstanceDeposits entry has no matching instance",
 					));
 				}
-				let owner = Instances::<T>::get(instance).ok_or(TryRuntimeError::Other(
+				let location = Instances::<T>::get(instance).ok_or(TryRuntimeError::Other(
 					"InstanceDeposits entry has no matching owner",
 				))?;
-				let nft = NftsByOwner::<T>::get(owner)
+				let (nft, _) = Self::nft_at(&location, instance)
 					.ok_or(TryRuntimeError::Other("InstanceDeposits entry has no matching NFT"))?;
 				let expected = expected_collection_deposits.get_mut(&nft.collection).ok_or(
 					TryRuntimeError::Other(
@@ -1886,16 +2566,11 @@ pub mod pallet {
 						"InstanceMetadata identifier is not below NextInstanceId",
 					));
 				}
-				let owner = Instances::<T>::get(instance).ok_or(TryRuntimeError::Other(
+				let location = Instances::<T>::get(instance).ok_or(TryRuntimeError::Other(
 					"InstanceMetadata entry has no matching instance",
 				))?;
-				let nft = NftsByOwner::<T>::get(owner)
+				let (nft, _) = Self::nft_at(&location, instance)
 					.ok_or(TryRuntimeError::Other("InstanceMetadata entry has no matching NFT"))?;
-				if nft.instance != instance {
-					return Err(TryRuntimeError::Other(
-						"InstanceMetadata entry resolves to a different NFT",
-					));
-				}
 				let count = actual_instance_metadata_counts.entry(instance).or_default();
 				*count = count
 					.checked_add(1)
@@ -1968,6 +2643,11 @@ pub mod pallet {
 						"collection metadata count does not match stored entries",
 					));
 				}
+				if info.metadata_count > T::MaxCollectionMetadata::get() {
+					return Err(TryRuntimeError::Other(
+						"collection metadata count exceeds configured maximum",
+					));
+				}
 			}
 
 			let mut actual_item_metadata_counts = BTreeMap::<(CollectionId, ItemIndex), u32>::new();
@@ -2001,6 +2681,11 @@ pub mod pallet {
 				if definition.metadata_count != actual {
 					return Err(TryRuntimeError::Other(
 						"item metadata count does not match stored entries",
+					));
+				}
+				if definition.metadata_count > T::MaxItemMetadata::get() {
+					return Err(TryRuntimeError::Other(
+						"item metadata count exceeds configured maximum",
 					));
 				}
 			}

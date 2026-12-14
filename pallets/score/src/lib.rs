@@ -23,6 +23,7 @@ extern crate alloc;
 #[cfg(feature = "runtime-benchmarks")]
 pub mod benchmarking;
 mod extension;
+pub mod migration;
 #[cfg(test)]
 mod mock;
 #[cfg(test)]
@@ -94,7 +95,10 @@ pub mod pallet {
 	/// far in the future.
 	const CUSTOM_ERROR_FAR_FUTURE: u8 = 87;
 
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
+
 	#[pallet::pallet]
+	#[pallet::storage_version(STORAGE_VERSION)]
 	pub struct Pallet<T>(_);
 
 	/// Default personhood-threshold tiers, used as the storage default for
@@ -116,6 +120,13 @@ pub mod pallet {
 				score_threshold: MAX_PERSONHOOD_THRESHOLD,
 			},
 		])
+	}
+
+	/// The storage default for [`PersonhoodThreshold`]: the highest threshold a schedule can
+	/// specify.
+	#[pallet::type_value]
+	pub fn DefaultPersonhoodThreshold() -> u8 {
+		MAX_PERSONHOOD_THRESHOLD
 	}
 
 	/// Default absence-grace tiers, used as the storage default for
@@ -231,8 +242,12 @@ pub mod pallet {
 		StorageMap<_, Blake2_128Concat, AccountOrPerson<T::AccountId>, Participant<BalanceOf<T>>>;
 
 	/// The score threshold required to reach personhood.
+	///
+	/// `update_thresholds()` computes it at the start of every attendance report session. Until the
+	/// first session the value is [`DefaultPersonhoodThreshold`], so that a participant that never
+	/// attended a game cannot reach personhood.
 	#[pallet::storage]
-	pub type PersonhoodThreshold<T> = StorageValue<_, u8, ValueQuery>;
+	pub type PersonhoodThreshold<T> = StorageValue<_, u8, ValueQuery, DefaultPersonhoodThreshold>;
 
 	/// Runtime-configurable schedule of personhood-threshold tiers, sorted by
 	/// ascending `population_size_threshold`. Each tier specifies the score a
@@ -381,6 +396,15 @@ pub mod pallet {
 		PersonhoodThresholdScheduleSet,
 		/// The absence-grace schedule has been set.
 		AbsenceGraceScheduleSet,
+		/// The attendance of a participant was set by root.
+		AttendanceForced {
+			/// The participant whose attendance was set.
+			who: AccountOrPerson<T::AccountId>,
+			/// Whether the participant was marked as attended.
+			attended: bool,
+			/// The game index the attendance was recorded for.
+			game_index: u32,
+		},
 	}
 
 	#[pallet::error]
@@ -842,12 +866,12 @@ pub mod pallet {
 					Ok(())
 				},
 				Err(e) => {
-					defensive!("Unexpected error in this round, set the round finished.");
 					log::error!(
 						target: LOG_TARGET,
 						"Unexpected error in operate_payout_round: round: {round_index:?}, error: {e:?}."
 					);
-					RoundPayouts::<T>::remove(round_index);
+					Self::recycle_round_payout(round_index);
+					defensive!("Unexpected error in this round, set the round finished.");
 					Ok(())
 				},
 			}
@@ -974,10 +998,11 @@ pub mod pallet {
 					T::People::recognize_personhood(id, Some(member_key))?;
 					(id, false)
 				},
-				ExternallyRecognized | Recognized(_) => return Err(Error::<T>::Recognized.into()),
+				ExternallyRecognized | Recognized { .. } =>
+					return Err(Error::<T>::Recognized.into()),
 			};
 
-			score.recognition = Recognized(id);
+			score.recognition = Recognized { id, newly_recognized: true };
 			score.reached_personhood = true;
 			score.has_ever_reached_personhood = true;
 			Participants::<T>::insert(&who, score);
@@ -1042,6 +1067,34 @@ pub mod pallet {
 			Self::deposit_event(Event::PersonhoodThresholdScheduleSet);
 			Ok(Pays::No.into())
 		}
+
+		/// Set the attendance of a participant for `game_index`, bypassing the game.
+		///
+		/// This wraps [`Pallet::set_attendance`] in its own attendance report session, so it
+		/// has the exact same effect on the participant's score, streak, attendance history
+		/// and recognition as a regular attendance report by the game. Starting the session
+		/// also refreshes the personhood threshold and absence-grace ratio, like any other
+		/// session.
+		///
+		/// Fails with [`Error::NoScore`] if `who` is not a participant, or with the underlying
+		/// [`Config::People`] error if a mutation session cannot be started at the moment.
+		///
+		/// Called from root only.
+		#[pallet::call_index(10)]
+		#[pallet::weight(T::WeightInfo::force_set_attendance())]
+		pub fn force_set_attendance(
+			origin: OriginFor<T>,
+			who: AccountOrPerson<T::AccountId>,
+			attended: bool,
+			game_index: u32,
+		) -> DispatchResultWithPostInfo {
+			ensure_root(origin)?;
+			Self::start_attendance_report_session()?;
+			Self::set_attendance(&who, attended, game_index)?;
+			Self::end_attendance_report_session()?;
+			Self::deposit_event(Event::AttendanceForced { who, attended, game_index });
+			Ok(Pays::No.into())
+		}
 	}
 
 	impl<T: Config> Pallet<T> {
@@ -1074,6 +1127,7 @@ pub mod pallet {
 					reached_personhood: false,
 					has_ever_reached_personhood: false,
 					last_attended_game: None,
+					attended_games_while_recognized: 0,
 				},
 			);
 
@@ -1100,18 +1154,49 @@ pub mod pallet {
 					reached_personhood: true,
 					has_ever_reached_personhood: true,
 					last_attended_game: None,
+					attended_games_while_recognized: 0,
 				},
 			);
 
 			Ok(())
 		}
 
-		/// Offboard a participant, e.g. voluntarily leaves or is kicked out for inactivity.
-		pub fn offboard(who: &AccountOrPerson<T::AccountId>) {
+		/// Offboard a participant, suspend recognised people and release unclaimed credit to the
+		/// pot.
+		///
+		/// The participant forfeits their credit when their record is removed. Suspension failures
+		/// return an error, while a failed credit release is logged and does not retain a stale
+		/// entry.
+		pub fn offboard(who: &AccountOrPerson<T::AccountId>) -> DispatchResult {
+			let maybe_recognition = Participants::<T>::get(who).map(|p| p.recognition);
+			if let Some(Recognized { id, .. }) = maybe_recognition {
+				with_storage_layer::<_, DispatchError, _>(|| {
+					T::People::start_people_set_mutation_session()?;
+					T::People::suspend_personhood(&[id])?;
+					T::People::end_people_set_mutation_session()
+				})?;
+			}
+			if let Some(score) = Participants::<T>::take(who) {
+				if !score.credit.is_zero() {
+					let pot = Self::score_pot_id();
+					match T::Currency::release(
+						&HoldReason::Credit.into(),
+						&pot,
+						score.credit,
+						Precision::Exact,
+					) {
+						Ok(released) => defensive_assert!(released == score.credit),
+						Err(error) => log::error!(
+							target: LOG_TARGET,
+							"Failed to release credit hold while offboarding participant: {error:?}."
+						),
+					}
+				}
+			}
 			if let AccountOrPerson::Account(account) = who {
 				frame_system::Pallet::<T>::dec_sufficients(account);
 			}
-			Participants::<T>::remove(who);
+			Ok(())
 		}
 
 		/// Start a new attendance report session.
@@ -1156,6 +1241,9 @@ pub mod pallet {
 		/// is left unchanged so it continues to point at the participant's most recent
 		/// actual attendance.
 		///
+		/// When suspending a `Recognized` participant fails in [`Config::People`], the
+		/// participant stays recognised.
+		///
 		/// Must be called within attendance report session. Attendance report session is started
 		/// and ended with `start_attendance_report_session` and `end_attendance_report_session`.
 		/// Multiple sessions can happen concurrently, it is implemented as a semaphore.
@@ -1167,6 +1255,10 @@ pub mod pallet {
 		) -> Result<Participant<BalanceOf<T>>, DispatchError> {
 			let mut score = Participants::<T>::get(who).ok_or(Error::<T>::NoScore)?;
 
+			if let Recognized { newly_recognized, .. } = &mut score.recognition {
+				*newly_recognized = false;
+			}
+
 			let personhood_threshold = PersonhoodThreshold::<T>::get();
 
 			// If they are externally recognized, their score is always set to the threshold.
@@ -1177,6 +1269,12 @@ pub mod pallet {
 			// Update last_attended_game.
 			if attended {
 				score.last_attended_game = Some(game_index);
+			}
+
+			// Counting games attended while recognized through games
+			if attended && matches!(score.recognition, Recognized { .. }) {
+				score.attended_games_while_recognized =
+					score.attended_games_while_recognized.saturating_add(1);
 			}
 
 			// Update score and streak given the attendance.
@@ -1203,7 +1301,7 @@ pub mod pallet {
 			let acquire_personhood =
 				!score.reached_personhood && score.score >= personhood_threshold;
 
-			let suspend_personhood = !attended &&
+			let mut suspend_personhood = !attended &&
 				score.reached_personhood &&
 				match score.recognition {
 					// Participants never lose personhood once they are externally recognised or
@@ -1214,7 +1312,7 @@ pub mod pallet {
 					// exceeding the allowed misses within the window triggers suspension.
 					// A window of 0 (with allowed_misses 0) means no grace: any absence
 					// immediately suspends.
-					Recognized(_) => window == 0 || misses > allowed_misses,
+					Recognized { .. } => window == 0 || misses > allowed_misses,
 
 					// NotRecognized participants additionally lose personhood when their
 					// score drops below threshold, otherwise a stale flag would let them
@@ -1223,6 +1321,25 @@ pub mod pallet {
 					NotRecognized =>
 						window == 0 || misses > allowed_misses || score.score < personhood_threshold,
 				};
+
+			// A `Recognized` participant is suspended in `Config::People` first. With a valid
+			// state, it will not fail but, if it fails however, the participant stays recognised
+			// and keeps their personhood until the next attendance where, if they are absent, the
+			// suspension is retried.
+			if suspend_personhood {
+				if let Recognized { id, .. } = score.recognition {
+					if T::People::suspend_personhood(&[id]).is_ok() {
+						score.recognition = Suspended(id);
+					} else {
+						log::error!(
+							target: LOG_TARGET,
+							"failed to suspend person {id}, the suspension is retried at the \
+							next qualifying absence"
+						);
+						suspend_personhood = false;
+					}
+				}
+			}
 
 			if acquire_personhood {
 				score.reached_personhood = true;
@@ -1233,16 +1350,6 @@ pub mod pallet {
 			score.has_ever_reached_personhood |= score.reached_personhood;
 
 			score.cashed_out = false;
-
-			match score.recognition {
-				Recognized(id) =>
-					if suspend_personhood {
-						let _ = T::People::suspend_personhood(&[id])
-							.defensive_proof("indiv-pallet-score: failed to suspend person");
-						score.recognition = Suspended(id);
-					},
-				NotRecognized | Suspended(_) | ExternallyRecognized => (),
-			}
 
 			Participants::<T>::insert(who, &score);
 
@@ -1392,6 +1499,30 @@ pub mod pallet {
 				CurrentRoundPoints::<T>::put(new_round_points);
 			} else {
 				log::warn!(target: LOG_TARGET, "indiv-pallet-score: round points overflowed");
+			}
+		}
+
+		/// Remove a payout round and release its remaining payout hold to the pot.
+		///
+		/// A caller can run this after a reverted storage layer. The round is removed if the
+		/// release fails because no other path can release the hold of a started round.
+		pub(crate) fn recycle_round_payout(round_index: RoundIndex) {
+			let Some(round) = RoundPayouts::<T>::take(round_index) else { return };
+			if round.remaining_balance.is_zero() {
+				return
+			}
+
+			let pot = Self::score_pot_id();
+			if let Err(error) = T::Currency::release(
+				&HoldReason::Payout.into(),
+				&pot,
+				round.remaining_balance,
+				Precision::BestEffort,
+			) {
+				log::error!(
+					target: LOG_TARGET,
+					"Failed to recycle the payout hold of round {round_index:?}: {error:?}."
+				);
 			}
 		}
 

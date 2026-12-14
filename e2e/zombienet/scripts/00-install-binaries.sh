@@ -26,7 +26,7 @@
 #     pinned in `.github/env`.
 # The `.github/env` pins are the single source of truth — no separate lock file.
 #
-# First run clones polkadot-sdk + builds (~30-60 min); get_polkadot_binaries.sh keeps a per-ref cache
+# First run clones polkadot-sdk + builds (~15-30 min); get_polkadot_binaries.sh keeps a per-ref cache
 # under `.tools/cache`, so subsequent runs are instant. We symlink the resolved binaries into the
 # stable `.tools/bin` path that 02-gen-specs.sh / 03-spawn.sh put on PATH.
 set -euo pipefail
@@ -57,7 +57,7 @@ export POLKADOT_BINARIES_DIR="$TOOLS/cache"
 # polkadot bundle + omni-node, built from the .github/env release TAG. FORCE_SOURCE_BUILD=1 makes the
 # vendored script build the tag from source (a non-commit ref would otherwise be downloaded — and the
 # prebuilt lacks fast_runtime_binary). POLKADOT_NODE_VERSION carries the tag — it IS the .github/env pin.
-echo "polkadot bundle from polkadot-sdk@$TAG (built from source; first run clones polkadot-sdk + ~30-60 min, cached after)"
+echo "polkadot bundle from polkadot-sdk@$TAG (built from source; first run clones polkadot-sdk + ~15-30 min, cached after)"
 node_dir="$(POLKADOT_NODE_VERSION="$TAG" FORCE_SOURCE_BUILD=1 bash "$GET" polkadot-node)"
 
 # zombie-cli, downloaded + sha256-verified at ZOMBIENET_SDK_VERSION (pinned in .github/env).

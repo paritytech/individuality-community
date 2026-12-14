@@ -215,6 +215,9 @@ pub struct Participant<Balance> {
 	/// The game index of the last attended game if any.
 	/// A non-attended game does not update this field.
 	pub last_attended_game: Option<u32>,
+	/// The number of games attended while `Recognized`.
+	/// Games attended while `NotRecognized`, `Suspended` or `ExternallyRecognized` do not count.
+	pub attended_games_while_recognized: u32,
 }
 
 /// The recognition status of a participant in `People`.
@@ -230,12 +233,19 @@ pub enum Recognition {
 	///
 	/// A participant may have reached personhood score, it is not recognized until he submit his
 	/// key and calls `register`.
-	Recognized(PersonalId),
+	Recognized {
+		/// The personal id of the participant.
+		id: PersonalId,
+		/// Whether the participant is newly recognized until the next attendance.
+		///
+		/// `register` sets this and the next `set_attendance` clears it.
+		newly_recognized: bool,
+	},
 }
 
 impl Recognition {
 	pub fn is_recognized(&self) -> bool {
-		matches!(self, Recognition::Recognized(_) | Recognition::ExternallyRecognized)
+		matches!(self, Recognition::Recognized { .. } | Recognition::ExternallyRecognized)
 	}
 
 	pub fn is_externally_recognized(&self) -> bool {

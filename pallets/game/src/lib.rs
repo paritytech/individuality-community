@@ -23,17 +23,18 @@
 //!    including their `game_play_time`.
 //!
 //! 2. **New Game**: if the previous game has finished result processing and there is a game
-//!    scheduled then `on_poll`/`on_idle` will start the new game in the registration phase. The new
+//!    scheduled then the `start_game` step starts the new game in the registration phase. The new
 //!    game is stored in [`Game`].
 //!
-//! 3. **Registration**: Players call [`Pallet::sign_up_with_account`],
-//!    [`Pallet::sign_up_with_invite`] or [`Pallet::sign_up_with_alias`] to be part of the game. A
-//!    player who fails to register before the deadline is considered absent.
+//! 3. **Registration**: Players call [`Pallet::sign_up_with_account_lite_invite`],
+//!    [`Pallet::sign_up_with_account`] or [`Pallet::sign_up_with_alias`] to be part of the game. A
+//!    player who fails to register before the deadline is considered absent. A registered player
+//!    calls [`Pallet::unregister`] to leave the game before the deadline, see
+//!    [Unregistering](#unregistering).
 //!
 //! 4. **Shuffle**:
-//!    - After registration ends, `on_poll`/`on_idle` automatically triggers the transition to
-//!      shuffle phase.
-//!    - Then the `on_poll`/`on_idle` will operate the shuffle until all player have been shuffled.
+//!    - After registration ends, the `end_registration` step moves the game to the shuffle phase.
+//!    - Then `advance_shuffle` steps operate the shuffle until all players have been shuffled.
 //!    - Once the shuffling is complete, the pallet transitions to [`GameState::Reporting`].
 //!
 //! 5. **Reporting**:
@@ -43,13 +44,37 @@
 //!    - A player who fails to report will be considered absent in this game.
 //!
 //! 6. **Result Processing**:
-//!    - After `report_ends`, `on_poll`/`on_idle` automatically triggers the transition to the phase
+//!    - After `report_ends`, the `end_reporting` step moves the game to the phase
 //!      [`GameState::PlayerProcess`].
-//!    - Then `on_poll`/`on_idle` process all the results and update players final attendance status
-//!      based on the aggregate of received reports. If a player is considered a person (i.e.,
-//!      sufficiently many `Person` reports vs. `NotPerson`), they are marked as “attended” in
-//!      [`indiv_pallet_score`]. Otherwise, they are marked absent.
+//!    - Then `process_players` steps process all the results and update players final attendance
+//!      status based on the aggregate of received reports. If a player is considered a person
+//!      (i.e., sufficiently many `Person` reports vs. `NotPerson`), they are marked as “attended”
+//!      in [`indiv_pallet_score`]. Otherwise, they are marked absent.
 //!    - At the end of processing, the game concludes and is removed from storage.
+//!
+//! # Game steps
+//!
+//! The steps above and the cancellation of a game (`advance_cancelling`) are authorized calls.
+//! This pallet's offchain worker submits the next step whenever it can make progress. A step is
+//! accepted from a local or in-block source only, so it cannot be submitted externally. The
+//! `authorize` check accepts a step only when [`Pallet::next_step`] says it is due for the named
+//! game. No step runs early or out of order. A one-shot step cannot run
+//! twice. The calls take no input that shapes the work. Every step carries a `discriminator` and
+//! the block the worker runs on. Retries therefore hash differently. The transaction tag is the
+//! step and the game index. The pool therefore holds one transaction per step at a time. A step
+//! that iterates over players declares the offchain worker budget as its weight. That budget is
+//! half of `Normal.max_extrinsic`. The step runs as many items as fit and refunds the rest.
+//!
+//! A step applies in a block after the one in which it became due, and how many blocks later
+//! depends on block production, on whether the block author runs the offchain worker and on
+//! pool pressure. Phase deadlines are
+//! compared against the block timestamp, which advances in jumps. The `shuffle` and
+//! `player_process` phases and the gap between consecutive games must therefore leave room for
+//! every step the phase needs, and that count grows with the player count.
+//! [`Config::MinStepPhaseDuration`] rejects only a phase that can never complete. A shuffle that
+//! misses its deadline cancels the game with [`CancelReason::ShuffleDeadlineMissed`] and an error
+//! log. A player process that runs past the next game's registration start drops that schedule
+//! with [`Error::OutdatedGameSetup`].
 //!
 //! # player index, groups, rounds and report.
 //!
@@ -63,11 +88,18 @@
 //! given: f(i) = group_index + i x number_of_group
 //! { f(i) ∣ i ∈ {0,1,…,max_group_size−1} and f(i) < number_of_player }
 //! or equivalently:
-//! {group_index+i⋅number_of_group∣i∈{0,1,…,max_per_group−1}}∩{0,1,…,number_of_player−1}
+//! {group_index+i⋅number_of_group∣i∈{0,1,…,max_group_size−1}}∩{0,1,…,number_of_player−1}
 //! ```
 //! After participating in the game in the given group in each round, the player will report on
 //! other players in the group. The report is a list of round reports, one for each round. Each
 //! round report is a list of reports for all other players in the group, ordered by player index.
+//!
+//! A game is cancelled unless every group holds at least `max_group_size - 1` players. A minimum
+//! of `max_group_size` would cancel every game whose player count is not a multiple of
+//! `max_group_size`, while one player fewer accepts most counts. Attendance needs a strict
+//! majority of the co-players' `Person` vote weight, so a small group is easier to collude in and
+//! a lone player passes unvoted, hence a [`Config::MinGroupSize`] of at least 2. A testnet skips
+//! the bound.
 //!
 //! Players have different vote weights and are differently distributed depending on whether they
 //! are recognized as a unique individual in pallet-score. Throughout this pallet, we use
@@ -94,60 +126,67 @@
 //!
 //! Otherwise the participant is considered absent.
 //!
-//! # Deposit/Credibility/Invitation/Archival
+//! # Credibility and archival
 //!
-//! New players can sign up for a game by proving an initial credibility.
-//! Either they are recognized by another DIM, and they use their alias to register to the games,
-//! they are considered credible. Or they use an account and need to prove their credibility by
-//! using an invite ticket, an invitation from their lite personhood, or by paying a deposit.
-//! We differentiate between players playing using an account, and players already recognized by
-//! another DIM and playing using their alias.
+//! A new player signs up for a game by proving an initial credibility, which is lite or full
+//! personhood. A person recognized by another DIM signs up with their alias, as an alias-based
+//! player. A lite person signs up an account of their own with a lite invite, as an account-based
+//! player. A player in [`Players`] is an active player.
 //!
-//! For account-based players: if after a game the player's score reach 0 then they are archived,
-//! their credibility is lost, in case of a deposit, the deposit is burned.
-//! When archived, to sign up for a game, they need to pay a new deposit.
+//! For account-based players: if after a game the player's score reach 0 then they are archived
+//! and their credibility is lost. A lite invite signs them up again.
 //! After [`Config::NonPlayingKickoutTime`] blocks, the archived account-based players can be kicked
 //! out and completely removed from indiv-pallet-game and indiv-pallet-score. If they come back,
 //! they are considered new players.
 //!
 //! For alias-based players: if absent for one game, then they are archived, they can always sign-up
-//! again for free. Their credibility being given by their alias.
+//! again. Their credibility being given by their alias.
 //! Archived alias-based players are never kicked out.
-//!
-//! # Invite process
-//!
-//! 1. The configured origin [`Config::InviteIssuer`] give some invites to some accounts with the
-//!    call `grant_invites`.
-//! 2. Those accounts distribute the invites to other accounts using `set_invite_ticket`, a ticket
-//!    is an account id, and the private key is revealed only to the invited person, as part of the
-//!    invitation.
-//! 3. The invited player sign-up with the invite by providing a proof. Given, the invited player
-//!    sign-up with account A, and the ticket is account B, the proof is the signature by B of the
-//!    message "A". Invited player pays no fees, no deposit, as long as its score is not zero. If
-//!    its score goes to zero then the invite status is revoked, and player should pay the deposit
-//!    or find a new invite to play the game.
 //!
 //! # Lite invite process
 //!
-//! A lite invite is an invitation from a lite person. Lite personhood is credible enough to play,
-//! so a lite person needs no invite ticket from an inviter, they invite an account of their own
-//! with the call `sign_up_with_account_lite_invite`:
+//! A lite invite is the invitation of a lite person to an account of their own:
 //!
 //! 1. The lite person binds the account they want to play with to their alias in
 //!    [`indiv_pallet_score::Pallet::score_context`], in indiv-pallet-people-lite.
-//! 2. That account signs up with `sign_up_with_account_lite_invite`, as a player with an invited
-//!    credibility and without paying any deposit.
-//! 3. The account signs up for later games with `sign_up_with_account`, for free. If its score
-//!    reaches zero it is archived, as any account-based player, and
-//!    `sign_up_with_account_lite_invite` signs it up again.
+//! 2. That account signs up with [`Pallet::sign_up_with_account_lite_invite`].
+//! 3. The account signs up for later games with [`Pallet::sign_up_with_account`] until it is
+//!    archived.
 //!
-//! A lite person invites one account, ever: the first account they invite is the only one they can
-//! play with.
+//! # Airdrop entry of a newly recognized player
+//!
+//! A player that is not recognized enters the airdrop draw with [`AirdropVrfs::Account`].
+//! A player enters it with either variant from its `register` call in indiv-pallet-score until
+//! the game next sets its attendance, and with [`AirdropVrfs::Alias`] in the games after that.
+//! The reason is that `register` only queues the member key for a ring, so the player cannot build
+//! the ring proof of the alias variant right after it.
+//!
+//! # Unregistering
+//!
+//! A registered player leaves the current game with [`Pallet::unregister`] while the game accepts
+//! sign-ups. The shuffle gives every registered player an index in every round, and the groups
+//! follow from the indices and the player count. To remove a player after the shuffle starts would
+//! invalidate that computation, so the call closes when the sign-ups close.
+//!
+//! To unregister is final for that game. The player stays a player and the game counts them as
+//! absent. Their airdrop entries stay in the draws, so they can neither sign up again nor
+//! `offboard` until the game ends. The player keeps their tenure claim, see
+//! [Tenure claim](#tenure-claim).
 //!
 //! # Statement store usage
 //!
 //! All players in the game are given some statement store usage allowance. The player's allowance
 //! is cleared and their statements removed when archived or offboarded.
+//!
+//! Every live player holds [`PlayerStatementLimitsRecord::granted`]. The statement store sums the
+//! grants of all pallets per account, so a revocation uses the granted amount, not the current
+//! `PlayerStatementLimit`. The player processing of the next game moves every live player to a
+//! changed `PlayerStatementLimit`. Until then, new players get the previous limit.
+//! The pallet accepts no sign-up, offboard, statement account change or game cancellation
+//! during player processing, so one record covers every live player.
+//!
+//! A `PlayerStatementLimit` with a zero dimension grants zero. The statement store deletes such
+//! an allowance, so a later revocation of the other dimension would reduce the restored limit.
 //!
 //! # NFT claim credits
 //!
@@ -160,34 +199,61 @@
 //! to one Merkle root per block, delivers those roots to the minting chain and serves the
 //! inclusion proofs a claimant needs. Its module documentation covers the whole path.
 //!
+//! # Tenure claim
+//!
+//! A player that signed up for a game claims tenure credits before the game begins.
+//! [`Pallet::claim_tenure_credits`] opens at the game's `tenure_claim_opens` time and closes when
+//! the game starts.
+//!
+//! The number of credits depends on the player's tenure: the number of games they attended while
+//! recognised as a person by indiv-pallet-score, which counts these games. A game attended while
+//! suspended or recognised by another DIM does not count. A suspended player keeps the games they
+//! attended before the suspension.
+//!
+//! A player earns one credit for each of the [`TenureThresholds`] their tenure reaches. With
+//! the thresholds `[0, 1, 5]`, a player that never attended a game while recognised earns one
+//! credit, a person with 3 games earns two and a person with 5 or more earns three. A
+//! threshold of zero thus gives every player a credit. A player claims once per game.
+//!
+//! A player that unregisters keeps their tenure claim. The game pays it as for a player that does
+//! not attend.
+//!
+//! ## Payout
+//!
+//! A paid credit is awarded through [`Config::NftClaimCredits`] and becomes mintable once it
+//! reaches the NFT claims chain. [`TenureClaims`] records a player's credits. When they are paid
+//! depends on the player's recognition in indiv-pallet-score:
+//!
+//! - A person is unique, whether recognised by indiv-pallet-score or by another DIM. A person
+//!   receives the credits when they claim as far as the credit buffers have room, and the rest
+//!   after the game.
+//! - One party can control any number of accounts that are not persons. Such an account receives
+//!   the credits after the game if it attends.
+//! - A suspended person receives the credits after the game if they attend, as an account that is
+//!   not a person does.
+//!
+//! "After the game" is the attendance backfill, which runs once attendance is final. It reads the
+//! recognition again. A candidate that becomes a person after claiming is paid without
+//! attending. A person suspended after claiming keeps the credits awarded when they claimed and
+//! receives the rest only if they attend. A cancelled game pays no further tenure credits.
+//!
 //! # Calls
 //!
 //! Player calls:
 //!
-//! - `sign_up_with_invite`: sign up for the game using an account and an invite, the account-based
-//!   player must be new or archived, otherwise they must use `sign_up_with_account` for free.
-//! - `sign_up_with_account`: sign up for the game using an account, this is free if the player is
-//!   not new nor archived, otherwise they must pay a deposit.
+//! - `sign_up_with_account`: sign up an active account-based player for the game.
 //! - `sign_up_with_alias`: sign up for the game using an alias.
-//! - `sign_up_with_account_lite_invite`: sign up for the game without deposit as a lite person,
-//!   using the account bound to the lite person's alias in the score context. The account-based
-//!   player must be new or archived, otherwise they must use `sign_up_with_account` for free.
+//! - `sign_up_with_account_lite_invite`: sign up a new or archived account for the game with a lite
+//!   invite.
 //! - `report`: Each participant’s self-contained reporting of whether their peers are persons.
+//! - `claim_tenure_credits`: claim one credit per tenure threshold reached, before the game begins.
+//! - `unregister`: leave the current game while it accepts sign-ups.
 //! - `offboard`: Offboard from the game.
 //!
 //! Manager origin calls: (configured origin [`Config::ManagerOrigin`])
 //!
 //! - `schedule_games`: schedule future games.
-//! - `set_play_deposit`: set the signup deposit amount for account-based players.
-//!
-//! Invite issuer calls: (configured origin [`Config::InviteIssuer`])
-//!
-//! - `grant_invites`: grant some number of invites to an account.
-//! - `remove_available_and_pending_invites`: clear all invites for a given account.
-//!
-//! Inviter calls: (accounts granted some invites to distribute)
-//! - `set_invite_ticket`: register a new ticket (an invite) for a future participant.
-//! - `cancel_invite_ticket`: cancel a previously set invite ticket.
+//! - `set_tenure_thresholds`: set the tenures at which a tenure claim earns one more credit.
 //!
 //! Other calls:
 //!
@@ -198,14 +264,9 @@
 //! An "alias" in this pallet often refers implicitly to the alias of a person, not the alias of a
 //! lite person (for unfortunate historical reasons).
 //!
-//! `sign_up_with_account` covers both a live player, for free, and a new or archived player, from
-//! whom it takes a deposit. The two cases should better be told apart instead:
-//! `sign_up_with_account_lite_invite`, `sign_up_with_account_invitation` and
-//! `sign_up_with_account_pay_deposit` for a new or archived player, and
-//! `sign_up_with_account_active_player` for an active player.
-//!
-//! Invitation and deposit could potentially be removed and it could be refactored to support only
-//! lite people.
+//! [`migration::v3`] releases the play deposits of storage version 2. Once it has run, remove it
+//! with [`HoldReason`], `WeightInfo::migrate_v3_*`, the `V2PlayDeposit*` items of
+//! `BenchmarkHelper` and the mock `deposit` pallet.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![recursion_limit = "128"]
@@ -219,10 +280,12 @@ extern crate self as indiv_pallet_game;
 
 #[cfg(feature = "runtime-benchmarks")]
 pub mod benchmarking;
-mod extension;
+pub mod migration;
 #[cfg(test)]
 mod mock;
+pub mod player_statement_limit;
 pub mod runtime_api;
+mod tenure_claim;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -230,47 +293,45 @@ pub mod weights;
 
 #[cfg(feature = "runtime-benchmarks")]
 pub use benchmarking::BenchmarkHelper;
-pub use extension::{GameAsInvited, GameAsInvitedData};
 pub use pallet::*;
+use player_statement_limit::PlayerStatementLimitManager;
 pub use types::*;
 pub use weights::WeightInfo;
 
-use crate::extension::CustomError;
 use alloc::{vec, vec::Vec};
 use core::time::Duration;
 use frame_support::{
-	dispatch::PostDispatchInfo,
+	dispatch::{DispatchErrorWithPostInfo, PostDispatchInfo},
 	sp_runtime::Saturating,
-	storage::{with_transaction, TransactionOutcome},
-	traits::{
-		fungible::Inspect, Consideration, Defensive, EnsureOriginWithArg, IsSubType, OriginTrait,
-		UnixTime,
-	},
+	traits::{Defensive, EnsureOriginWithArg, GetCallName, IsSubType, UnixTime},
 	weights::WeightMeter,
 };
 use frame_system::offchain::CreateAuthorizedTransaction;
 use indiv_pallet_airdrop::types::{
 	Airdrop, EventId as AirdropEventId, EventInfo as AirdropEventInfo,
-	RegistrationEntry as AirdropRegistrationEntry,
+	ProductName as AirdropProductName, RegistrationEntry as AirdropRegistrationEntry,
 };
-use indiv_pallet_score::AccountOrPerson;
+use indiv_pallet_score::{AccountOrPerson, Recognition};
 use indiv_support::{
 	credit_trees::AwardCredits,
+	offchain::{submit_authorized, TX_LONGEVITY},
 	traits::{Alias, CommunicationIdentifier, Context},
+	tx_priority,
 	weight_budget::OcwWeightBudget,
 };
 use sp_runtime::traits::{IdentifyAccount, Verify, Zero};
-use sp_statement_store::{
-	decrease_allowance_by, increase_allowance_by, runtime_api::statement_store, StatementAllowance,
-};
+use sp_statement_store::{runtime_api::statement_store, StatementAllowance};
 
 /// An upper bound on a number of operation
-const OP_UPPER_BOUND: u32 = 100_000;
+pub const OP_UPPER_BOUND: u32 = 100_000;
 
-/// Chunk size for clearing the per-game index <-> player maps in `player_process_step2`.
+/// The entries that one chunk clears from each per-game index <-> player map in
+/// `player_process_step2`. `WeightInfo::player_process_step2_inner_loop` is the weight of one
+/// chunk.
 pub const PLAYER_PROCESS_STEP2_CHUNK: u32 = 100;
 
-/// Chunk size for clearing the shuffle maps in `process_cancelling`.
+/// The entries that one chunk clears from each shuffle map in `process_cancelling`.
+/// `WeightInfo::process_cancelling_step_shuffle` is the weight of one chunk.
 const CANCELLING_SHUFFLE_CHUNK: u32 = 100;
 
 #[frame_support::pallet]
@@ -290,28 +351,28 @@ pub mod pallet {
 		<T as Config>::AirdropAssetBalance,
 	>>::Proof;
 
-	/// Type alias to access the type of `Ticket`.
-	pub(crate) type TicketOf<T> =
-		<<<T as Config>::TicketSignature as Verify>::Signer as IdentifyAccount>::AccountId;
-
-	/// Native chain balance, used for the play deposit held on the `Balances` pallet.
-	pub type NativeBalanceOf<T> =
-		<<T as Config>::NativeFungible as Inspect<<T as frame_system::Config>::AccountId>>::Balance;
-
-	/// Every `GAME_PROCESS_SKIPPED_BLOCK` blocks, the game process in on_poll/on_idle is skipped.
-	/// This is a defense mechanism if the game process is wrongly weighted.
-	pub const GAME_PROCESS_SKIPPED_BLOCK: u32 = 8;
+	/// The tenures at which a player earns one more tenure credit per game.
+	pub type TenureThresholdsOf<T> = BoundedVec<GamesAttended, <T as Config>::MaxTenureThresholds>;
 
 	pub(crate) const LOG_TARGET: &str = "runtime::indiv-pallet-game";
 
+	/// The name of the product owning the game's airdrop contexts, without the network suffix.
+	///
+	/// `dim2.<tld>` is the game's product identity reserved in [truAPI
+	/// RFC-0022](https://github.com/paritytech/trinity-user-agents/blob/63a450d025462f113311a26408dc53627d1a268d/docs/rfcs/0022-account-derivations.md).
+	pub const PRODUCT_NAME: &[u8] = b"dim2";
+
+	/// The current storage version.
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(3);
+
 	#[pallet::pallet]
+	#[pallet::storage_version(STORAGE_VERSION)]
 	pub struct Pallet<T>(_);
 
 	#[pallet::config]
 	pub trait Config:
 		frame_system::Config<
 			RuntimeCall: IsSubType<Call<Self>> + IsSubType<indiv_pallet_score::Call<Self>>,
-			RuntimeOrigin: From<Origin<Self>> + OriginTrait<PalletsOrigin: TryInto<Origin<Self>>>,
 			AccountId: From<sp_statement_store::AccountId> + Into<sp_statement_store::AccountId>,
 			RuntimeEvent: TryInto<Event<Self>>,
 		> + indiv_pallet_score::Config
@@ -338,28 +399,21 @@ pub mod pallet {
 		#[pallet::constant]
 		type MaxGroupSize: Get<u32>;
 
-		/// The minimum number of players in a group.
+		/// The lower bound on a game's minimum group size, which is `max_group_size - 1`.
 		///
-		/// When scheduling a game the value for `max_group_size` must be at least this minimum + 1.
-		///
-		/// In order to have no single-player groups, this value must be at least 2.
-		///
-		/// Note: the actual minimum number of players in a group is configured per game, it is
-		/// `max_group_size - 1`.
+		/// Must be at least 2, or 1 when `TESTNET` is set, because a testnet does not enforce the
+		/// minimum group size. A game's `max_group_size` must exceed this value.
 		#[pallet::constant]
 		type MinGroupSize: Get<u32>;
 
 		/// The origin that can schedule and remove the game.
 		type ManagerOrigin: EnsureOrigin<Self::RuntimeOrigin>;
 
-		/// The origin that can issue game invites.
-		type InviteIssuer: EnsureOrigin<Self::RuntimeOrigin>;
-
 		/// Origin certifying a lite person by an alias in a context, and yielding that alias.
 		///
 		/// [`Pallet::sign_up_with_account_lite_invite`] uses it with the context
-		/// [`indiv_pallet_score::Pallet::score_context`]: lite personhood is credibility enough to play,
-		/// and the alias identifies the lite person without linking to their account.
+		/// [`indiv_pallet_score::Pallet::score_context`]. The alias identifies the lite person
+		/// without linking to their account.
 		type EnsureLiteAlias: EnsureOriginWithArg<Self::RuntimeOrigin, Context, Success = Alias>;
 
 		/// The time after which a player that is not playing can be kicked out.
@@ -368,25 +422,19 @@ pub mod pallet {
 		#[pallet::constant]
 		type NonPlayingKickoutTime: Get<BlockNumberFor<Self>>;
 
-		/// Native chain fungible used to hold the play deposit. Only its [`Inspect::Balance`]
-		/// associated type is consumed by this pallet; the actual hold is taken by
-		/// [`Config::PlayDeposit`].
-		type NativeFungible: Inspect<Self::AccountId>;
-
-		/// The deposit required to play a single game, parameterised by the configured
-		/// [`PlayDepositAmount`] balance.
-		type PlayDeposit: Consideration<Self::AccountId, NativeBalanceOf<Self>>;
-		/// The default play deposit (native balance) used when [`PlayDepositAmount`] has never
-		/// been explicitly configured.
-		#[pallet::constant]
-		type DefaultPlayDeposit: Get<NativeBalanceOf<Self>>;
-
 		/// The default durations of each game phase, in seconds. When
 		/// `StoredPhaseDurations` is `Some`, those values take precedence
 		/// over this default; the override is set at runtime via
 		/// [`Pallet::set_game_phases`].
 		#[pallet::constant]
 		type DefaultPhaseDurations: Get<PhaseDurationValues>;
+
+		/// The minimum accepted duration of phases `shuffle` and `player_process`, in seconds.
+		///
+		/// A phase shorter than this cannot complete, because its steps land in blocks after
+		/// they become due (see the module doc).
+		#[pallet::constant]
+		type MinStepPhaseDuration: Get<u32>;
 
 		/// The Maximum number of game schedules the pallet can store.
 		#[pallet::constant]
@@ -405,11 +453,18 @@ pub mod pallet {
 		/// runtime that plays games without minting anything sets this to `()`.
 		type NftClaimCredits: AwardCredits<Self::AccountId>;
 
-		/// Signature used to verify tickets.
-		type TicketSignature: Verify<Signer: IdentifyAccount<AccountId: Parameter + MaxEncodedLen + Send + Sync>>
-			+ Parameter
-			+ Send
-			+ Sync;
+		/// The maximum number of [`TenureThresholds`], which is the most tenure credits a player
+		/// earns in one game.
+		///
+		/// Each threshold takes a credit slot after the report slots in
+		/// [`Config::NftClaimCredits`], which bounds the sum.
+		#[pallet::constant]
+		type MaxTenureThresholds: Get<u32>;
+
+		/// The [`TenureThresholds`] until [`Pallet::set_tenure_thresholds`] sets them.
+		///
+		/// The thresholds must be in strictly ascending order, which the `integrity_test` asserts.
+		type DefaultTenureThresholds: Get<TenureThresholdsOf<Self>>;
 
 		/// The limit for the statement store usage for each player.
 		type PlayerStatementLimit: Get<StatementAllowance>;
@@ -449,8 +504,6 @@ pub mod pallet {
 		#[cfg(feature = "runtime-benchmarks")]
 		type BenchmarkHelper: BenchmarkHelper<
 			Self::AccountSignature,
-			Self::TicketSignature,
-			TicketOf<Self>,
 			Self::AccountId,
 			Self::AirdropAssetId,
 		>;
@@ -486,28 +539,22 @@ pub mod pallet {
 		pub fn airdrop_event_id_base() -> [u8; 27] {
 			*b"pop:game:airdrop:          "
 		}
-	}
 
-	#[pallet::origin]
-	#[derive(
-		CloneNoBound,
-		PartialEqNoBound,
-		EqNoBound,
-		DebugNoBound,
-		Encode,
-		Decode,
-		MaxEncodedLen,
-		TypeInfo,
-		DecodeWithMemTracking,
-	)]
-	#[scale_info(skip_type_params(T))]
-	pub enum Origin<T: Config> {
-		/// An invited origin.
-		///
-		/// This allows to dispatch the call `sign_up_with_invite` using an invite and avoid paying
-		/// the deposit and transaction fees.
-		/// This origin can be enabled from the transaction extension [`GameAsInvited`].
-		Invited(T::AccountId),
+		/// [`PRODUCT_NAME`] as stored with every airdrop event the game schedules.
+		pub fn product_name() -> AirdropProductName {
+			AirdropProductName::truncate_from(PRODUCT_NAME.to_vec())
+		}
+
+		/// The game's signing context on this network. An account signs this context followed
+		/// by the message when it signs a message that is not a transaction; see
+		/// [`Pallet::account_signing_payload`].
+		#[pallet::constant_name(SigningContext)]
+		pub fn signing_context() -> Context {
+			indiv_support::context::signing_context(
+				PRODUCT_NAME,
+				&<T as indiv_pallet_score::Config>::Suffix::get(),
+			)
+		}
 	}
 
 	/// Phase-duration override set by [`Config::ManagerOrigin`] via
@@ -515,14 +562,6 @@ pub mod pallet {
 	/// `T::DefaultPhaseDurations`.
 	#[pallet::storage]
 	pub(crate) type StoredPhaseDurations<T: Config> = StorageValue<_, PhaseDurationValues>;
-
-	/// The configured native balance held as deposit when an account player signs up.
-	///
-	/// This value is only used for new deposit creations; existing active deposits
-	/// retain the amount they were created with.
-	#[pallet::storage]
-	pub type PlayDepositAmount<T: Config> =
-		StorageValue<_, NativeBalanceOf<T>, ValueQuery, T::DefaultPlayDeposit>;
 
 	/// All the player with zero score but still onboarded in indiv_pallet_score.
 	#[pallet::storage]
@@ -539,7 +578,7 @@ pub mod pallet {
 	/// [`StmtAccountToAlias`] must not overlap.
 	#[pallet::storage]
 	pub type Players<T: Config> =
-		StorageMap<_, Blake2_128Concat, AccountOrPerson<T::AccountId>, Player<T::PlayDeposit>>;
+		StorageMap<_, Blake2_128Concat, AccountOrPerson<T::AccountId>, Player>;
 
 	/// The current game index.
 	#[pallet::storage]
@@ -613,19 +652,6 @@ pub mod pallet {
 	pub type GameSchedules<T: Config> =
 		StorageValue<_, BoundedVec<GameScheduleOf<T>, T::MaxGameSchedules>, ValueQuery>;
 
-	/// Number of invites available to distribute for an account.
-	#[pallet::storage]
-	pub type AvailableInvites<T: Config> =
-		StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
-
-	/// Pending invites for each inviter.
-	///
-	/// If the key `(inviter, ticket)` exists then the ticket is currently a pending invite, from
-	/// the inviter.
-	#[pallet::storage]
-	pub(crate) type PendingInvites<T: Config> =
-		StorageDoubleMap<_, Blake2_128Concat, T::AccountId, Blake2_128Concat, TicketOf<T>, ()>;
-
 	/// The account each lite person designated to play with, keyed by the lite person's alias in
 	/// [`indiv_pallet_score::Pallet::score_context`].
 	#[pallet::storage]
@@ -655,6 +681,16 @@ pub mod pallet {
 	pub(crate) type StmtAccountToAlias<T: Config> =
 		StorageMap<_, Blake2_128Concat, T::AccountId, Alias>;
 
+	/// The statement allowances that the pallet grants to live players.
+	///
+	/// It is unset only while no player holds an allowance. The first grant then stores the
+	/// current `PlayerStatementLimit`.
+	///
+	/// **WARNING**: Do not use this storage directly, except in migrations. Use
+	/// [`PlayerStatementLimitManager`] instead.
+	#[pallet::storage]
+	pub type PlayerStatementLimits<T: Config> = StorageValue<_, PlayerStatementLimitsRecord>;
+
 	/// The communication identifiers used by players to establish an encrypted P2P connection in
 	/// order to play the game. The account under which the communication identifier is registered
 	/// should be the same account used to interact with the statement store.
@@ -662,132 +698,291 @@ pub mod pallet {
 	pub(crate) type CommunicationIdentifiers<T: Config> =
 		StorageMap<_, Blake2_128Concat, T::AccountId, CommunicationIdentifier>;
 
+	/// The tenures, in [`GamesAttended`], at which a player earns one more tenure credit per
+	/// game, in strictly ascending order.
+	///
+	/// A player whose tenure reaches the first `n` thresholds earns `n` tenure credits per game.
+	/// A player that never attended a game while recognised has a tenure of zero, so a first
+	/// threshold of zero gives every player one credit.
+	#[pallet::storage]
+	pub type TenureThresholds<T: Config> =
+		StorageValue<_, TenureThresholdsOf<T>, ValueQuery, T::DefaultTenureThresholds>;
+
+	/// The tenure claim of each player for the current game, stored as the number of tenure
+	/// credits it earns.
+	///
+	/// The number includes the credits paid when the player claims. The attendance backfill or
+	/// the game's cancellation removes every entry, so no entry outlives its game.
+	#[pallet::storage]
+	pub type TenureClaims<T: Config> =
+		StorageMap<_, Blake2_128Concat, AccountOrPerson<T::AccountId>, u32>;
+
+	// A removed variant leaves its index unused.
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
 	pub enum Event<T: Config> {
 		/// A new game is starting.
+		#[codec(index = 0)]
 		NewGame { registration_ends: u32, game_date: u32, report_ends: u32 },
 		/// The game and its post-process has ended.
+		#[codec(index = 1)]
 		GameEnded { index: GameIdx },
 		/// The game phase durations were overridden by [`Config::ManagerOrigin`].
+		#[codec(index = 2)]
 		GamePhasesSet { phases: PhaseDurationValues },
 		/// A player signed up for the game.
+		#[codec(index = 3)]
 		SignedUp { who: AccountOrPerson<T::AccountId> },
 		/// A player submitted their report.
+		#[codec(index = 4)]
 		ReportSubmitted { who: AccountOrPerson<T::AccountId>, game_index: GameIdx },
 		/// A player offboarded from the game.
+		#[codec(index = 5)]
 		Offboarded { who: AccountOrPerson<T::AccountId> },
 		/// An archived player was kicked out.
+		#[codec(index = 6)]
 		KickedOut { player: AccountOrPerson<T::AccountId> },
-		/// Invites were granted to an account.
-		InvitesGranted { account: T::AccountId, count: u32 },
-		/// An invite ticket was set.
-		InviteTicketSet { inviter: T::AccountId },
-		/// An invite ticket was cancelled.
-		InviteTicketCancelled { inviter: T::AccountId },
 		/// A lite person invited the account `player` to play on their behalf, which is now a
 		/// player with an invited credibility.
+		#[codec(index = 10)]
 		LiteInvited { player: T::AccountId },
 		/// Games were scheduled.
+		#[codec(index = 11)]
 		GamesScheduled { count: u32 },
 		/// A scheduled game was removed.
+		#[codec(index = 12)]
 		ScheduledGameRemoved { game_play_time: u32 },
 		/// Statement store usage removed for the account.
+		#[codec(index = 13)]
 		StmtUsageRemoved { who: [u8; 32] },
-		/// All invites have been removed for the inviter.
-		AllInvitesRemoved { inviter: T::AccountId },
-		/// Some invites have been removed for the inviter, some are remaining.
-		SomeInvitesRemoved { inviter: T::AccountId },
-		/// The configured play deposit was updated.
-		PlayDepositSet { amount: NativeBalanceOf<T> },
 		/// An airdrop event was scheduled for the current game.
+		#[codec(index = 17)]
 		AirdropScheduled { game_index: GameIdx, airdrop_index: u8, event_id: AirdropEventId },
 		/// An airdrop event for the current game failed to schedule.
+		#[codec(index = 18)]
 		AirdropScheduleFailed { game_index: GameIdx, airdrop_index: u8, error: DispatchError },
-		/// Game `game_index` was cancelled.
-		GameCancelled { game_index: GameIdx },
+		/// Game `game_index` was cancelled for `reason`.
+		#[codec(index = 19)]
+		GameCancelled { game_index: GameIdx, reason: CancelReason },
+		/// A scheduled game failed to start. Its schedule was removed.
+		#[codec(index = 20)]
+		GameScheduleDropped { game_play_time: u32, error: DispatchError },
+		/// The [`TenureThresholds`] were set.
+		#[codec(index = 21)]
+		TenureThresholdsSet { thresholds: TenureThresholdsOf<T> },
+		/// `player` claimed `credits` tenure credits for the game `game_index`.
+		///
+		/// Each credit emits `NftClaimCreditAwarded` from [`Config::NftClaimCredits`] when it is
+		/// awarded.
+		#[codec(index = 22)]
+		TenureCreditsClaimed {
+			player: AccountOrPerson<T::AccountId>,
+			game_index: GameIdx,
+			credits: u32,
+		},
+		/// A player unregistered from the game.
+		#[codec(index = 23)]
+		Unregistered { who: AccountOrPerson<T::AccountId> },
 	}
 
+	// A removed variant leaves its index unused.
 	#[pallet::error]
 	pub enum Error<T> {
 		/// Game ongoing.
+		#[codec(index = 0)]
 		GameOngoing,
 		/// No registration phase ongoing.
+		#[codec(index = 1)]
 		NoRegistration,
 		/// The setup is outdated.
+		#[codec(index = 2)]
 		OutdatedGameSetup,
 		/// Invalid setup.
+		#[codec(index = 3)]
 		InvalidGameSetup,
 		/// Invalid report.
+		#[codec(index = 4)]
 		InvalidReport,
 		/// No game ongoing.
+		#[codec(index = 5)]
 		NoGame,
-		/// No report phase ongoing.
+		/// The game does not accept reports now. The game state must be `Reporting` and the
+		/// current time must be at or after `game_date` and before `report_ends`.
+		#[codec(index = 6)]
 		NoReporting,
 		/// Not registered.
+		#[codec(index = 7)]
 		NotRegistered,
 		/// Player already registered.
+		#[codec(index = 8)]
 		AlreadyRegistered,
 		/// Report already sent.
+		#[codec(index = 9)]
 		ReportAlreadySent,
 		/// Operation is not valid yet.
+		#[codec(index = 10)]
 		Early,
 		/// The operation expect a player account.
+		#[codec(index = 11)]
 		NotKickablePlayer,
 		/// No archived player found.
+		#[codec(index = 12)]
 		NoArchivedPlayer,
-		/// No ticket found.
-		NoTicket,
-		/// No invite available.
-		NoInvites,
-		/// Invite is already set.
-		AlreadyInvited,
 		/// Not an account based player, expected an account based player.
+		#[codec(index = 16)]
 		NotAccountPlayer,
-		/// The player can't use an invite if already playing.
+		/// The player can't use a lite invite if already playing.
+		#[codec(index = 17)]
 		UseInviteButAlreadyPlaying,
 		/// The lite person already invited another account, and invites only one account ever.
+		#[codec(index = 18)]
 		AnotherAccountInvited,
 		/// The number of existing schedules and new schedules exceeds the configured limit.
+		#[codec(index = 19)]
 		TooManyGameSchedules,
 		/// The game that was supposed to be removed was not found in scheduled games.
+		#[codec(index = 20)]
 		NoSuchGameScheduled,
 		/// The statement account signature is invalid.
+		#[codec(index = 21)]
 		InvalidStatementAccountSignature,
 		/// The statement account is already in used by another player.
+		#[codec(index = 22)]
 		StatementAccountAlreadyInUse,
 		/// Internal error invalid state.
+		#[codec(index = 23)]
 		InternalErrorInvalidState,
 		/// The operation cannot be performed in the current game state.
+		#[codec(index = 24)]
 		InvalidGameState,
 		/// No player found.
+		#[codec(index = 25)]
 		NoPlayer,
 		/// The player cannot offboard while registered for a game.
+		#[codec(index = 26)]
 		CannotOffboardWhileRegisteredForGame,
 		/// Invalid state
+		#[codec(index = 27)]
 		InvalidState,
-		/// `set_play_deposit`: the supplied amount must be non-zero.
-		InvalidPlayDeposit,
+		#[codec(index = 29)]
 		InvalidAirdropVrfVariantForAccount,
+		#[codec(index = 30)]
 		InvalidAirdropVrfVariantForRecognition,
 		/// The number of supplied airdrop VRF entries does not match the number of scheduled
 		/// airdrop events.
+		#[codec(index = 31)]
 		InvalidAirdropVrfCount,
 		/// `claim_airdrop`: the claimant is not recognized in pallet-score, or their most recent
 		/// attended game does not match the `game_index` of the airdrop.
+		#[codec(index = 32)]
 		NotEligibleForAirdrop,
+		/// `report`: fewer NFT claim credits can be recorded right now than the report may award.
+		/// Submit it again once later blocks have committed the buffered credits.
+		#[codec(index = 33)]
+		CreditCapacityExhausted,
+		/// `set_game_phases`: `shuffle` or `player_process` is shorter than
+		/// [`Config::MinStepPhaseDuration`], so the offchain worker could not complete that
+		/// phase in any game.
+		#[codec(index = 34)]
+		PhaseTooShort,
+		/// The tenure thresholds are not in strictly ascending order.
+		#[codec(index = 35)]
+		UnsortedTenureThresholds,
+		/// The game's tenure claim window has not opened yet.
+		#[codec(index = 36)]
+		TenureClaimNotOpen,
+		/// The game's tenure claim window has closed, or the game takes no tenure claims.
+		#[codec(index = 37)]
+		TenureClaimClosed,
+		/// The caller's tenure reaches none of the [`TenureThresholds`], so a tenure claim earns
+		/// nothing.
+		#[codec(index = 38)]
+		NoTenureCredit,
+		/// The caller claimed tenure credits for the game already.
+		#[codec(index = 39)]
+		TenureCreditsAlreadyClaimed,
+		/// The player unregistered from the current game. They can neither sign up again nor
+		/// offboard until the game ends.
+		#[codec(index = 40)]
+		UnregisteredFromGame,
+		/// `sign_up_with_account`: the account is new or archived.
+		#[codec(index = 41)]
+		NotActivePlayer,
 	}
 
-	/// A reason for this pallet placing a hold on funds.
+	/// A reason for a hold on funds that this pallet placed.
 	#[pallet::composite_enum]
 	pub enum HoldReason {
-		/// Native balance held as the signup deposit for account-based players.
+		/// The play deposit of storage version 2, which [`migration::v3`] releases.
 		PlayDeposit,
+	}
+
+	/// Why an authorized game step is invalid.
+	///
+	/// Every variant drops the transaction from the pool. A step that is not yet due becomes due
+	/// later. The offchain worker resubmits it every block, so the pool keeps nothing.
+	#[repr(u8)]
+	pub enum AuthorizeInvalidity {
+		/// The game is not in the phase the call advances, or its deadline has not passed.
+		NotDue = 200,
+		/// The call names a game other than the current one.
+		WrongGame = 201,
+		/// The transaction did not come from this node's offchain worker or a block.
+		TransactionNotLocal = 202,
+	}
+
+	impl From<AuthorizeInvalidity> for TransactionValidityError {
+		fn from(e: AuthorizeInvalidity) -> Self {
+			InvalidTransaction::Custom(e as u8).into()
+		}
+	}
+
+	/// The game step that is due.
+	#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+	pub enum NextStep {
+		StartGame,
+		EndRegistration,
+		AdvanceShuffle,
+		EndReporting,
+		ProcessPlayers,
+		AdvanceCancelling,
 	}
 
 	#[pallet::hooks]
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
 		fn integrity_test() {
+			Self::integrity_test_steps();
+
+			assert!(
+				Self::validate_phase_durations(&T::DefaultPhaseDurations::get()).is_ok(),
+				"game: `DefaultPhaseDurations.shuffle` and `.player_process` must be at least \
+				`MinStepPhaseDuration`, otherwise the offchain worker cannot complete that phase \
+				in any game",
+			);
+
+			assert!(
+				AirdropProductName::try_from(PRODUCT_NAME.to_vec()).is_ok(),
+				"the game's airdrop product name must fit the airdrop pallet's bound"
+			);
+			assert!(
+				indiv_support::context::is_product_name(PRODUCT_NAME),
+				"the game's airdrop product name must be a bare dotNS label"
+			);
+
+			assert!(T::MinGroupSize::get() > 0, "MinGroupSize must be non-zero");
+			#[cfg(feature = "testnet")]
+			let testnet = T::TESTNET;
+			#[cfg(not(feature = "testnet"))]
+			let testnet = false;
+			assert!(
+				testnet || T::MinGroupSize::get() >= 2,
+				"MinGroupSize must be at least 2 outside a testnet"
+			);
+			assert!(
+				T::MinGroupSize::get() < T::MaxGroupSize::get(),
+				"MinGroupSize must be less than MaxGroupSize"
+			);
+
 			let max_votes = Self::max_received_votes();
 			assert!(
 				max_votes as u64 * T::PeopleVoteWeight::get() as u64 <= u8::MAX as u64,
@@ -820,112 +1015,52 @@ pub mod pallet {
 			// unsubmittable.
 			let max_airdrops: u32 = MAX_GAME_AIRDROPS.into();
 			let sign_up_worst_case = <T as Config>::WeightInfo::sign_up_with_alias(max_airdrops)
-				.max(<T as Config>::WeightInfo::sign_up_with_account_new(max_airdrops))
+				.max(<T as Config>::WeightInfo::sign_up_with_account_not_recognized(max_airdrops))
 				.max(<T as Config>::WeightInfo::sign_up_with_account_recognized(max_airdrops))
-				.max(<T as Config>::WeightInfo::sign_up_with_account_lite_invite(max_airdrops))
-				.max(
-					<T as Config>::WeightInfo::sign_up_with_invite(max_airdrops)
-						.saturating_add(<T as Config>::WeightInfo::as_invited_tx_ext(max_airdrops)),
-				);
+				.max(<T as Config>::WeightInfo::sign_up_with_account_lite_invite(max_airdrops));
 			OcwWeightBudget::from_normal_max::<T>().assert_fits("sign_up", sign_up_worst_case);
+
+			// If the worst case of a tenure claim is above the per-extrinsic limit, no block can
+			// include the claim, so no player can claim tenure credits.
+			OcwWeightBudget::from_normal_max::<T>().assert_fits(
+				"claim_tenure_credits",
+				<T as Config>::WeightInfo::claim_tenure_credits(T::MaxTenureThresholds::get()),
+			);
+			assert!(
+				T::DefaultTenureThresholds::get().is_sorted_by(|a, b| a < b),
+				"`DefaultTenureThresholds` must be in strictly ascending order",
+			);
 		}
 
-		fn on_idle(n: BlockNumberFor<T>, remaining_weight: Weight) -> Weight {
-			// Use at most 50% of available weight to be cautious about weight
-			// underestimates.
-			let budget = remaining_weight / 2;
-			let mut meter = WeightMeter::with_limit(budget);
-			Self::do_on_idle(n, &mut meter);
-			meter.consumed()
-		}
-
-		fn on_poll(n: BlockNumberFor<T>, weight_meter: &mut WeightMeter) {
-			let budget = weight_meter.remaining() / 2;
-			let mut meter = WeightMeter::with_limit(budget);
-			Self::do_on_poll(n, &mut meter);
-			weight_meter.consume(meter.consumed());
-		}
-
-		fn offchain_worker(_block_number: BlockNumberFor<T>) {
+		fn offchain_worker(block_number: BlockNumberFor<T>) {
 			// Remove the statements for a specific account id when the event is emitted.
 			for event in frame_system::Pallet::<T>::read_events_no_consensus() {
 				if let Ok(Event::<T>::StmtUsageRemoved { who }) = event.event.try_into() {
 					statement_store::remove_by(who);
 				}
 			}
+
+			Self::submit_next_step(block_number);
 		}
 	}
 
 	#[pallet::call]
 	impl<T: Config> Pallet<T> {
-		/// Sign up for the game using an account and an invite.
+		/// Sign up an active account-based player for the game.
 		///
-		/// This is for new players or archived players, other players should use
-		/// [`Pallet::sign_up_with_account`] for free.
+		/// A new or archived account signs up with [`Pallet::sign_up_with_account_lite_invite`].
 		///
-		/// A game must be ongoing and in its registration phase.
-		///
-		/// `airdrops` optionally enters the player into the airdrop draws scheduled for this
-		/// game. Pass `None` to skip it; otherwise it holds exactly one VRF per scheduled
-		/// airdrop event (`airdrops_scheduled` in the [`Game`] storage), in airdrop-index order.
-		/// Each entry is bound to its own event id (see [`Pallet::airdrop_event_id`]), seeds the
-		/// player's draw slot for that event and proves their identity path: the alias variant if
-		/// the player is recognized (pallet-score `recognition` is `Recognized` or
-		/// `ExternallyRecognized`), otherwise the account variant. The sign-up fails entirely if
-		/// any event does not accept its registration or the number of supplied VRFs does not
-		/// match `airdrops_scheduled`. See the documentation of [`AirdropVrfs`] for more details.
-		///
-		/// The origin must be a signed by an account and use the `GameAsInvited` extension.
-		#[pallet::call_index(0)]
-		#[pallet::weight(<T as Config>::WeightInfo::sign_up_with_invite(
-			airdrops.as_ref().map_or(0, AirdropVrfs::count) as u32
-		))]
-		pub fn sign_up_with_invite(
-			origin: OriginFor<T>,
-			identifier_key: CommunicationIdentifier,
-			airdrops: Option<AirdropVrfs<AirdropProofOf<T>>>,
-		) -> DispatchResultWithPostInfo {
-			let who = match origin.clone().into_caller().try_into() {
-				Ok(Origin::Invited(account)) => account,
-				_ => return Err(DispatchError::BadOrigin.into()),
-			};
-
-			Self::sign_up_inner(SignUpArgs::Account {
-				who,
-				identifier_key,
-				new_invited: true,
-				airdrops,
-			})?;
-
-			Ok(Pays::No.into())
-		}
-
-		/// Sign up for the game using an account.
-		///
-		/// If the player is new or archived, then a deposit will be taken from the signer.
-		/// Otherwise the call is free.
-		///
-		/// A game must be ongoing and in its registration phase.
-		///
-		/// `airdrops` optionally enters the player into the airdrop draws scheduled for this
-		/// game. Pass `None` to skip it; otherwise it holds exactly one VRF per scheduled
-		/// airdrop event (`airdrops_scheduled` in the [`Game`] storage), in airdrop-index order.
-		/// Each entry is bound to its own event id (see [`Pallet::airdrop_event_id`]), seeds the
-		/// player's draw slot for that event and proves their identity path: the alias variant if
-		/// the player is recognized (pallet-score `recognition` is `Recognized` or
-		/// `ExternallyRecognized`), otherwise the account variant. The sign-up fails entirely if
-		/// any event does not accept its registration or the number of supplied VRFs does not
-		/// match `airdrops_scheduled`. See the documentation of [`AirdropVrfs`] for more details.
+		/// `airdrops` enters the player into the airdrop draw of the game, see [`AirdropVrfs`].
 		///
 		/// The origin must be signed by an account, or, be signed by an account and use
 		/// `ScoreAsParticipant` extension.
 		#[pallet::call_index(1)]
 		#[pallet::weight(match airdrops {
 			Some(AirdropVrfs::Account(vrfs)) =>
-				<T as Config>::WeightInfo::sign_up_with_account_new(vrfs.len() as u32),
+				<T as Config>::WeightInfo::sign_up_with_account_not_recognized(vrfs.len() as u32),
 			Some(AirdropVrfs::Alias { proofs, .. }) =>
 				<T as Config>::WeightInfo::sign_up_with_account_recognized(proofs.len() as u32),
-			None => <T as Config>::WeightInfo::sign_up_with_account_new(0)
+			None => <T as Config>::WeightInfo::sign_up_with_account_not_recognized(0)
 				.max(<T as Config>::WeightInfo::sign_up_with_account_recognized(0)),
 		})]
 		pub fn sign_up_with_account(
@@ -938,40 +1073,25 @@ pub mod pallet {
 			Self::sign_up_inner(SignUpArgs::Account {
 				who,
 				identifier_key,
-				new_invited: false,
+				sign_up: AccountSignUp::ActivePlayer,
 				airdrops,
 			})?;
 
 			Ok(Pays::No.into())
 		}
 
-		/// Sign up for the game.
-		///
-		/// If a player is already recognized by another DIM, they can sign using their alias and
-		/// don't need any deposit or invite to prove their initial credibility.
-		/// On top of this their score is never going below personhood threshold and the player will
-		/// never get archived.
-		///
-		/// A game must be ongoing and in its registration phase.
+		/// Sign up for the game with the alias of a person recognized by another DIM.
 		///
 		/// The origin must be a personal alias.
 		///
 		/// Parameters:
 		/// - `statement_account`: the account id to use to interact with the statement store during
 		///   the game.
-		/// - `sig`: the proof of ownership of the account `statement_account` by an alias, it is
-		///   the signature of the message `"pop:game:stmt_account_for_alias:"` concatenated to the
-		///   alias, and then hashed with `blake2_256` (blake2 256bit output). The base of the
-		///   message can be found in the constant: `proof_of_ownership_msg_base`.
-		/// - `airdrops`: optionally enters the player into the airdrop draws scheduled for this
-		///   game. Pass `None` to skip it; otherwise it holds exactly one VRF per scheduled airdrop
-		///   event (`airdrops_scheduled` in the `Game` storage), in airdrop-index order. Each entry
-		///   is bound to its own event id (see `Pallet::airdrop_event_id`) and seeds the player's
-		///   draw slot for that event; the alias variant must be used for alias-based players given
-		///   they are recognized in pallet-score participant information. The sign-up fails
-		///   entirely if any event does not accept its registration or the number of supplied VRFs
-		///   does not match `airdrops_scheduled`. See the documentation of `AirdropVrfs` for more
-		///   details.
+		/// - `sig`: the proof of ownership of the account `statement_account` by an alias. The
+		///   message is the `blake2_256` hash of `"pop:game:stmt_account_for_alias:"` concatenated
+		///   to the alias. The base of the message is in `proof_of_ownership_msg_base`. The
+		///   statement account signs [`Pallet::account_signing_payload`] of the hash.
+		/// - `airdrops`: the entry into the airdrop draw of the game, see [`AirdropVrfs`].
 		#[pallet::call_index(2)]
 		#[pallet::weight(<T as Config>::WeightInfo::sign_up_with_alias(
 			airdrops.as_ref().map_or(0, AirdropVrfs::count) as u32
@@ -996,35 +1116,16 @@ pub mod pallet {
 			Ok(Pays::No.into())
 		}
 
-		/// Sign up for the game using an account and a lite invite, the invitation of a lite
-		/// person.
-		///
-		/// Lite personhood is credible enough to play, so a lite person can invite an account of
-		/// their own. It is registered as an account-based player with an invited credibility.
-		///
-		/// A game must be ongoing and in its registration phase.
-		///
-		/// `airdrops` optionally enters the player into the airdrop draws scheduled for this
-		/// game. Pass `None` to skip it; otherwise it holds exactly one VRF per scheduled
-		/// airdrop event (`airdrops_scheduled` in the [`Game`] storage), in airdrop-index order.
-		/// Each entry is bound to its own event id (see [`Pallet::airdrop_event_id`]), seeds the
-		/// player's draw slot for that event and proves their identity path: the alias variant if
-		/// the player is recognized (pallet-score `recognition` is `Recognized` or
-		/// `ExternallyRecognized`), otherwise the account variant. The sign-up fails entirely if
-		/// any event does not accept its registration or the number of supplied VRFs does not
-		/// match `airdrops_scheduled`. See the documentation of [`AirdropVrfs`] for more details.
+		/// Sign up a new or archived account for the game with a lite invite.
 		///
 		/// The origin must be a lite alias in [`indiv_pallet_score::Pallet::score_context`], see
-		/// [`Config::EnsureLiteAlias`]. The lite person names the account playing on their behalf
-		/// with `account`, so the playing account is not the lite person's own account and stays
-		/// unlinkable from it.
+		/// [`Config::EnsureLiteAlias`]. `account` specifies the account that plays on behalf of the
+		/// lite person. It stays unlinkable from the lite person's own account.
 		///
 		/// A lite person invites one account, ever: the first account they sign up this way is the
 		/// only one they can play with, even after it stopped playing.
 		///
-		/// This must be used by lite-people on their first signup or after they have been
-		/// archived. Further signups while the player is active must use
-		/// [`Pallet::sign_up_with_account`] instead.
+		/// `airdrops` enters the player into the airdrop draw of the game, see [`AirdropVrfs`].
 		#[pallet::call_index(21)]
 		#[pallet::weight(<T as Config>::WeightInfo::sign_up_with_account_lite_invite(
 			airdrops.as_ref().map_or(0, AirdropVrfs::count) as u32
@@ -1047,7 +1148,7 @@ pub mod pallet {
 			Self::sign_up_inner(SignUpArgs::Account {
 				who: account.clone(),
 				identifier_key,
-				new_invited: true,
+				sign_up: AccountSignUp::LiteInvite,
 				airdrops,
 			})?;
 
@@ -1058,9 +1159,9 @@ pub mod pallet {
 			Ok(Pays::No.into())
 		}
 
-		/// After the game, send the full report.
+		/// Send the full report for the current game.
 		///
-		/// The game must be ongoing and in its reporting phase.
+		/// The game must be in its reporting phase, from `game_date` until `report_ends`.
 		///
 		/// The origin must be an alias, or signed by an account, or signed by an account and use
 		/// `ScoreAsParticipant` extension.
@@ -1071,6 +1172,11 @@ pub mod pallet {
 		/// reporter's real group membership is rejected with `Error::InvalidReport`. Each
 		/// `Report::Person` vote awards an attendance NFT claim credit to the attestee immediately;
 		/// `Report::NotPerson` awards nothing.
+		///
+		/// The capacity check requires one free credit slot per `Person` vote in the report. If
+		/// capacity is insufficient, the call returns `Error::CreditCapacityExhausted` before
+		/// recording any votes or credits. Retry when capacity is available and reporting is
+		/// still open.
 		///
 		/// After the votes from the report are counted, the reporter and each of the reported
 		/// players whose attendance can now be determined are processed early. This lets the
@@ -1103,13 +1209,38 @@ pub mod pallet {
 
 			let game = Game::<T>::get().ok_or(Error::<T>::NoGame)?;
 			let game_index = game.index;
-			let now = T::UnixTime::now();
-			ensure!(now < Duration::from_secs(game.report_ends as u64), Error::<T>::NoReporting);
-			let award_time = now.as_secs() as u32;
+			let now = T::UnixTime::now().as_secs();
+			ensure!(
+				(u64::from(game.game_date)..u64::from(game.report_ends)).contains(&now),
+				Error::<T>::NoReporting
+			);
+			let award_time = now as u32;
 			let group_size = game.max_group_size;
 			let GameState::Reporting { player_count } = game.state else {
 				return Err(Error::<T>::NoReporting.into());
 			};
+
+			ensure!(full_report.len() == game.rounds as usize, Error::<T>::InvalidReport);
+
+			// Number of co-player entries across all rounds. The loop below validates that each
+			// round's report length matches the reporter's real group membership, so this
+			// flattened length is the exact per-item cost driver charged as `e` in the weight.
+			let co_player_entries = full_report.iter().map(|round| round.len() as u32).sum::<u32>();
+
+			// Only a `Person` vote awards a credit here. An attendee's remaining credits are
+			// backfilled in the player-process phase, which reserves its own capacity.
+			let person_votes = full_report
+				.iter()
+				.flat_map(|round| round.iter())
+				.filter(|report| **report == Report::Person)
+				.count() as u32;
+
+			// A report awards all of its credits or none, so it is refused whole while fewer than
+			// that can be recorded. Refusing it keeps a credit from being earned and then dropped.
+			ensure!(
+				T::NftClaimCredits::remaining_capacity(game_index) >= person_votes,
+				Error::<T>::CreditCapacityExhausted
+			);
 
 			// Use the vote weight snapshotted during the shuffle phase rather than a dynamic
 			// `reached_personhood` lookup: if the reporter was early-enacted as `Attended`
@@ -1123,13 +1254,6 @@ pub mod pallet {
 					player_info.sent_report = true;
 					Ok(player_info.vote_weight)
 				})?;
-
-			ensure!(full_report.len() == game.rounds as usize, Error::<T>::InvalidReport);
-
-			// Number of co-player entries across all rounds. The loop below validates that each
-			// round's report length matches the reporter's real group membership, so this
-			// flattened length is the exact per-item cost driver charged as `e` in the weight.
-			let co_player_entries = full_report.iter().map(|round| round.len() as u32).sum::<u32>();
 
 			let reporter_indices =
 				PlayerToIndex::<T>::get(&who).ok_or(Error::<T>::NotRegistered)?;
@@ -1152,7 +1276,7 @@ pub mod pallet {
 					)
 					.ok_or(Error::<T>::InternalErrorInvalidState)?;
 
-				let groups_setting = GroupsSetting { max_per_group: group_size, player_count };
+				let groups_setting = GroupsSetting { full_group_size: group_size, player_count };
 
 				let group_index = groups_setting.group_index_from_player_index(reporter_index);
 				// The reporter's place in their group. They are the attester of every credit
@@ -1251,7 +1375,13 @@ pub mod pallet {
 		/// `ScoreAsParticipant` extension.
 		///
 		/// There must be no game or the existing game must be in registration phase and the player
-		/// must have not signed up for the game.
+		/// must have not signed up for the game. A player that unregistered from the game signed
+		/// up for it.
+		///
+		/// A player whose pallet-score recognition is `Recognized` has their personhood suspended,
+		/// the same as an absence-triggered suspension. Offboarding is permanent. Playing as a
+		/// person again after a suspension and then re-recognition requires onboarding under a new
+		/// personal id with a new key.
 		#[pallet::call_index(4)]
 		#[pallet::weight(
 			<T as Config>::WeightInfo::offboard_account()
@@ -1272,23 +1402,15 @@ pub mod pallet {
 				game.is_none_or(|g| matches!(g.state, GameState::Registration { .. }));
 			ensure!(game_is_none_or_registration, Error::<T>::InvalidGameState);
 
-			let player_is_none_or_not_registered = player.as_ref().is_none_or(|p| !p.registered);
-			ensure!(
-				player_is_none_or_not_registered,
-				Error::<T>::CannotOffboardWhileRegisteredForGame
-			);
+			match player.as_ref().map(|player| player.registration) {
+				Some(PlayerRegistration::Registered) =>
+					return Err(Error::<T>::CannotOffboardWhileRegisteredForGame.into()),
+				Some(PlayerRegistration::Unregistered) =>
+					return Err(Error::<T>::UnregisteredFromGame.into()),
+				Some(PlayerRegistration::NotRegistered) | None => (),
+			}
 
 			ensure!(archived.is_some() || player.is_some(), Error::<T>::NoPlayer);
-
-			if let Some(player) = player {
-				if let PlayerCredibility::Deposit(play_deposit) = player.credibility {
-					if let AccountOrPerson::Account(account) = &who {
-						play_deposit.drop(account)?;
-					} else {
-						defensive!("person player should not have deposit");
-					}
-				}
-			}
 
 			let stmt_account = match &who {
 				AccountOrPerson::Person(alias) => AliasToStmtAccount::<T>::take(alias)
@@ -1299,15 +1421,12 @@ pub mod pallet {
 
 			if let Some(stmt_account) = stmt_account {
 				if player_is_offboarding {
-					decrease_allowance_by(
-						stmt_account.clone().into(),
-						T::PlayerStatementLimit::get(),
-					);
+					PlayerStatementLimitManager::<T>::revoke(&stmt_account);
 				}
 				Self::deposit_event(Event::<T>::StmtUsageRemoved { who: stmt_account.into() });
 			}
 
-			indiv_pallet_score::Pallet::<T>::offboard(&who);
+			indiv_pallet_score::Pallet::<T>::offboard(&who)?;
 
 			let actual_weight = match &who {
 				AccountOrPerson::Account(_) => <T as Config>::WeightInfo::offboard_account(),
@@ -1322,6 +1441,11 @@ pub mod pallet {
 		/// Kickout a kickable player that is not playing after `NonPlayingKickoutTime`.
 		///
 		/// The origin must be signed by an account.
+		///
+		/// A player whose pallet-score recognition is `Recognized` has their personhood suspended,
+		/// the same as an absence-triggered suspension. The kickout is permanent. Playing as a
+		/// person again after a suspension and then re-recognition requires onboarding under a new
+		/// personal id with a new key.
 		///
 		/// - `player`: The player to kickout. It must be archived and kickable with
 		///   `archived_since` older than `NonPlayingKickoutTime`.
@@ -1347,118 +1471,11 @@ pub mod pallet {
 				Error::<T>::Early
 			);
 
-			indiv_pallet_score::Pallet::<T>::offboard(&player);
+			indiv_pallet_score::Pallet::<T>::offboard(&player)?;
 
 			Self::deposit_event(Event::<T>::KickedOut { player });
 
 			Ok(Pays::No.into())
-		}
-
-		/// Grant some invites to an account so they can distribute them.
-		///
-		/// The origin must be `InviteIssuer`.
-		///
-		/// - `account`: The account to grant invites to.
-		/// - `count`: The number of invites to grant.
-		#[pallet::call_index(6)]
-		#[pallet::weight(<T as Config>::WeightInfo::grant_invites())]
-		pub fn grant_invites(
-			origin: OriginFor<T>,
-			account: T::AccountId,
-			count: u32,
-		) -> DispatchResult {
-			T::InviteIssuer::ensure_origin(origin)?;
-
-			let mut available = AvailableInvites::<T>::get(&account);
-
-			available = available.saturating_add(count);
-
-			AvailableInvites::<T>::insert(&account, available);
-
-			Self::deposit_event(Event::<T>::InvitesGranted { account, count });
-
-			Ok(())
-		}
-
-		/// Clear all invites given to an account.
-		///
-		/// The origin must be `InviteIssuer`.
-		///
-		/// - `account`: The account to remove all invites from.
-		/// - `limit`: The maximum number of pending invites to remove.
-		#[pallet::call_index(7)]
-		#[pallet::weight(<T as Config>::WeightInfo::remove_available_and_pending_invites(*limit))]
-		pub fn remove_available_and_pending_invites(
-			origin: OriginFor<T>,
-			account: T::AccountId,
-			limit: u32,
-		) -> DispatchResult {
-			T::InviteIssuer::ensure_origin(origin)?;
-
-			AvailableInvites::<T>::remove(&account);
-			let res = PendingInvites::<T>::clear_prefix(&account, limit, None);
-			if res.maybe_cursor.is_some() {
-				Self::deposit_event(Event::SomeInvitesRemoved { inviter: account });
-			} else {
-				Self::deposit_event(Event::AllInvitesRemoved { inviter: account });
-			}
-
-			Ok(())
-		}
-
-		/// Invite an account.
-		///
-		/// The origin must be signed by an account and have some invites left. The call is free on
-		/// success.
-		///
-		/// - `ticket`: The invite ticket to set.
-		#[pallet::call_index(8)]
-		#[pallet::weight(<T as Config>::WeightInfo::set_invite_ticket())]
-		pub fn set_invite_ticket(
-			origin: OriginFor<T>,
-			ticket: TicketOf<T>,
-		) -> DispatchResultWithPostInfo {
-			let inviter = ensure_signed(origin)?;
-
-			let mut available = AvailableInvites::<T>::get(&inviter);
-			available = available.checked_sub(1).ok_or(Error::<T>::NoInvites)?;
-
-			ensure!(
-				!PendingInvites::<T>::contains_key(&inviter, &ticket),
-				Error::<T>::AlreadyInvited
-			);
-
-			PendingInvites::<T>::insert(&inviter, &ticket, ());
-			if available > 0 {
-				AvailableInvites::<T>::insert(&inviter, available);
-			} else {
-				AvailableInvites::<T>::remove(&inviter);
-			}
-
-			Self::deposit_event(Event::<T>::InviteTicketSet { inviter });
-
-			Ok(Pays::No.into())
-		}
-
-		/// Cancel an invite.
-		///
-		/// The origin must be signed by the account that owns the ticket to cancel.
-		///
-		/// - `ticket`: The invite ticket to cancel.
-		#[pallet::call_index(9)]
-		#[pallet::weight(<T as Config>::WeightInfo::cancel_invite_ticket())]
-		pub fn cancel_invite_ticket(origin: OriginFor<T>, ticket: TicketOf<T>) -> DispatchResult {
-			let inviter = ensure_signed(origin)?;
-
-			PendingInvites::<T>::take(&inviter, &ticket).ok_or(Error::<T>::NoTicket)?;
-
-			let mut available = AvailableInvites::<T>::get(&inviter);
-			available = available.saturating_add(1);
-			AvailableInvites::<T>::insert(&inviter, available);
-
-			Self::deposit_event(Event::<T>::InviteTicketCancelled { inviter });
-
-			Ok(())
 		}
 
 		/// Schedules new games according to provided schedules.
@@ -1560,20 +1577,6 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Update the configured play deposit amount for future account signups.
-		#[pallet::call_index(16)]
-		#[pallet::weight(<T as Config>::WeightInfo::set_play_deposit())]
-		pub fn set_play_deposit(
-			origin: OriginFor<T>,
-			amount: NativeBalanceOf<T>,
-		) -> DispatchResult {
-			<T as Config>::ManagerOrigin::ensure_origin_or_root(origin)?;
-			ensure!(!amount.is_zero(), Error::<T>::InvalidPlayDeposit);
-			PlayDepositAmount::<T>::put(amount);
-			Self::deposit_event(Event::<T>::PlayDepositSet { amount });
-			Ok(())
-		}
-
 		/// Claim a prize from the airdrop event at index `airdrop_index` scheduled for
 		/// `game_index`.
 		///
@@ -1629,6 +1632,8 @@ pub mod pallet {
 
 		/// Force start the shuffle before its normal start time.
 		///
+		/// The game starts no later than now, so players can report as soon as the shuffle ends.
+		///
 		/// This action can only be performed by the root origin and is only meant for testing.
 		#[pallet::call_index(101)]
 		#[pallet::weight(Weight::zero())]
@@ -1645,6 +1650,7 @@ pub mod pallet {
 			};
 			let now = T::UnixTime::now();
 			game.registration_ends = now.as_secs().try_into().unwrap_or(u32::MAX);
+			game.game_date = core::cmp::min(game.game_date, game.registration_ends);
 			game.state =
 				GameState::Shuffle { step: ShuffleStep::Step1Insert { last_iteration: None } };
 			Game::<T>::put(game);
@@ -1689,6 +1695,10 @@ pub mod pallet {
 		/// Registration phase; otherwise fails with [`Error::InvalidGameState`]. This
 		/// prevents changing phase durations once players have committed to a game
 		/// whose timing is already locked in.
+		///
+		/// `phases.shuffle` and `phases.player_process` must be at least
+		/// [`Config::MinStepPhaseDuration`], otherwise the call fails with
+		/// [`Error::PhaseTooShort`].
 		#[pallet::call_index(14)]
 		#[pallet::weight(<T as Config>::WeightInfo::set_game_phases())]
 		pub fn set_game_phases(
@@ -1696,6 +1706,7 @@ pub mod pallet {
 			phases: PhaseDurationValues,
 		) -> DispatchResult {
 			<T as Config>::ManagerOrigin::ensure_origin_or_root(origin)?;
+			Self::validate_phase_durations(&phases)?;
 			// No game or Registration only: in both, no player is committed to the
 			// timings we're about to change. The no-game case is intentional.
 			if let Some(game) = Game::<T>::get() {
@@ -1723,68 +1734,565 @@ pub mod pallet {
 				Error::<T>::InvalidGameState
 			);
 
-			Self::on_game_cancelled(&game);
+			Self::on_game_cancelled(&game, CancelReason::Manager);
 			game.state = GameState::Cancelling { step: CancellingStep::Step1DrainShuffle };
 			Game::<T>::put(game);
+
+			Ok(())
+		}
+
+		/// Starts the first scheduled game once no game is ongoing.
+		///
+		/// Authorized game step, see the module documentation.
+		#[pallet::call_index(22)]
+		#[pallet::authorize(|source, _discriminator| {
+			Self::authorize_step(source, NextStep::StartGame, None)
+		})]
+		#[pallet::weight(<T as Config>::WeightInfo::start_game())]
+		#[pallet::weight_of_authorize(<T as Config>::WeightInfo::authorize_game_step())]
+		pub fn start_game(
+			origin: OriginFor<T>,
+			_discriminator: BlockNumberFor<T>,
+		) -> DispatchResultWithPostInfo {
+			ensure_authorized(origin)?;
+			Self::start_next_game();
+			Ok(Pays::No.into())
+		}
+
+		/// Ends the registration phase of game `game_index` once its deadline has passed.
+		/// The game moves to the shuffle phase, or is cancelled when too few players signed up.
+		///
+		/// Authorized game step, see the module documentation.
+		#[pallet::call_index(23)]
+		#[pallet::authorize(|source, game_index, _discriminator| {
+			Self::authorize_step(source, NextStep::EndRegistration, Some(*game_index))
+		})]
+		#[pallet::weight(Pallet::<T>::end_registration_max_weight())]
+		#[pallet::weight_of_authorize(<T as Config>::WeightInfo::authorize_game_step())]
+		pub fn end_registration(
+			origin: OriginFor<T>,
+			game_index: GameIdx,
+			_discriminator: BlockNumberFor<T>,
+		) -> DispatchResultWithPostInfo {
+			ensure_authorized(origin)?;
+			let game = Self::current_game(game_index)?;
+			let actual_weight = Self::end_registration_inner(game);
+			Ok(PostDispatchInfo { actual_weight: Some(actual_weight), pays_fee: Pays::No })
+		}
+
+		/// Runs the shuffle phase of game `game_index` for as long as the step budget allows.
+		/// The unused part of the budget is refunded.
+		///
+		/// Authorized game step, see the module documentation.
+		#[pallet::call_index(24)]
+		#[pallet::authorize(|source, game_index, _discriminator| {
+			Self::authorize_step(source, NextStep::AdvanceShuffle, Some(*game_index))
+		})]
+		#[pallet::weight(Pallet::<T>::step_budget())]
+		#[pallet::weight_of_authorize(<T as Config>::WeightInfo::authorize_game_step())]
+		pub fn advance_shuffle(
+			origin: OriginFor<T>,
+			game_index: GameIdx,
+			_discriminator: BlockNumberFor<T>,
+		) -> DispatchResultWithPostInfo {
+			ensure_authorized(origin)?;
+			let game = Self::current_game(game_index)?;
+			let mut meter = Self::step_meter();
+			Self::shuffles(&mut meter, game);
+			Ok(Self::step_post_info(&meter))
+		}
+
+		/// Ends the reporting phase of game `game_index` once its deadline has passed or every
+		/// attendance is settled.
+		///
+		/// Authorized game step, see the module documentation.
+		#[pallet::call_index(25)]
+		#[pallet::authorize(|source, game_index, _discriminator| {
+			Self::authorize_step(source, NextStep::EndReporting, Some(*game_index))
+		})]
+		#[pallet::weight(<T as Config>::WeightInfo::end_reporting())]
+		#[pallet::weight_of_authorize(<T as Config>::WeightInfo::authorize_game_step())]
+		pub fn end_reporting(
+			origin: OriginFor<T>,
+			game_index: GameIdx,
+			_discriminator: BlockNumberFor<T>,
+		) -> DispatchResultWithPostInfo {
+			ensure_authorized(origin)?;
+			let game = Self::current_game(game_index)?;
+			Self::end_reporting_inner(game);
+			Ok(Pays::No.into())
+		}
+
+		/// Runs the player processing phase of game `game_index` for as long as the step budget
+		/// allows.
+		/// The unused part of the budget is refunded. While the credit buffers are full, the call
+		/// makes no progress. Only its base cost is charged then.
+		///
+		/// Authorized game step, see the module documentation.
+		#[pallet::call_index(26)]
+		#[pallet::authorize(|source, game_index, _discriminator| {
+			Self::authorize_step(source, NextStep::ProcessPlayers, Some(*game_index))
+		})]
+		#[pallet::weight(Pallet::<T>::step_budget())]
+		#[pallet::weight_of_authorize(<T as Config>::WeightInfo::authorize_game_step())]
+		pub fn process_players(
+			origin: OriginFor<T>,
+			game_index: GameIdx,
+			_discriminator: BlockNumberFor<T>,
+		) -> DispatchResultWithPostInfo {
+			ensure_authorized(origin)?;
+			let game = Self::current_game(game_index)?;
+			let mut meter = Self::step_meter();
+			match game.state {
+				GameState::PlayerProcess {
+					step: PlayerProcessStep::Step1ProcessPlayers { .. },
+				} => Self::player_process_step1(&mut meter),
+				GameState::PlayerProcess { step: PlayerProcessStep::Step2ClearIndices } =>
+					Self::player_process_step2(&mut meter),
+				_ => return Err(Error::<T>::InvalidGameState.into()),
+			}
+			Ok(Self::step_post_info(&meter))
+		}
+
+		/// Runs the cancellation of game `game_index` for as long as the step budget allows.
+		/// The unused part of the budget is refunded.
+		///
+		/// Authorized game step, see the module documentation.
+		#[pallet::call_index(27)]
+		#[pallet::authorize(|source, game_index, _discriminator| {
+			Self::authorize_step(source, NextStep::AdvanceCancelling, Some(*game_index))
+		})]
+		#[pallet::weight(Pallet::<T>::step_budget())]
+		#[pallet::weight_of_authorize(<T as Config>::WeightInfo::authorize_game_step())]
+		pub fn advance_cancelling(
+			origin: OriginFor<T>,
+			game_index: GameIdx,
+			_discriminator: BlockNumberFor<T>,
+		) -> DispatchResultWithPostInfo {
+			ensure_authorized(origin)?;
+			Self::current_game(game_index)?;
+			let mut meter = Self::step_meter();
+			Self::process_cancelling(&mut meter);
+			Ok(Self::step_post_info(&meter))
+		}
+
+		/// Sets the [`TenureThresholds`].
+		///
+		/// ## Origin
+		/// Requires Root or [`Config::ManagerOrigin`].
+		///
+		/// ## Parameters
+		/// - `thresholds`: The tenures in [`GamesAttended`], in strictly ascending order. An empty
+		///   list awards no tenure credits.
+		#[pallet::call_index(28)]
+		#[pallet::weight(<T as Config>::WeightInfo::set_tenure_thresholds())]
+		pub fn set_tenure_thresholds(
+			origin: OriginFor<T>,
+			thresholds: TenureThresholdsOf<T>,
+		) -> DispatchResult {
+			<T as Config>::ManagerOrigin::ensure_origin_or_root(origin)?;
+			ensure!(thresholds.is_sorted_by(|a, b| a < b), Error::<T>::UnsortedTenureThresholds);
+
+			TenureThresholds::<T>::put(&thresholds);
+			Self::deposit_event(Event::<T>::TenureThresholdsSet { thresholds });
+
+			Ok(())
+		}
+
+		/// Claims the caller's tenure credits for the current game.
+		///
+		/// The caller receives one credit for each of the [`TenureThresholds`] their tenure
+		/// reaches. A person receives them at once, and an account that is not a person after the
+		/// game if it attends, see [Payout](crate#payout).
+		///
+		/// The game must be in its tenure claim window, from `tenure_claim_opens` until it starts,
+		/// and must not be cancelling. The caller must be signed up for it. On success the call
+		/// pays no fee.
+		///
+		/// ## Origin
+		/// Signed by an account, an alias, or signed with the `ScoreAsParticipant` extension.
+		#[pallet::call_index(29)]
+		#[pallet::weight(
+			<T as Config>::WeightInfo::claim_tenure_credits(T::MaxTenureThresholds::get())
+		)]
+		pub fn claim_tenure_credits(origin: OriginFor<T>) -> DispatchResultWithPostInfo {
+			// Every error occurs before the first award, so it costs at most the weight of one
+			// award. A bare `?` charges the full pre-dispatch weight instead.
+			let failed = |error: DispatchError| DispatchErrorWithPostInfo {
+				post_info: PostDispatchInfo {
+					actual_weight: Some(<T as Config>::WeightInfo::claim_tenure_credits(1)),
+					pays_fee: Pays::Yes,
+				},
+				error,
+			};
+			let player =
+				indiv_pallet_score::Pallet::<T>::ensure_signed_or_participant_or_person(origin)
+					.map_err(failed)?;
+
+			let awarded = Self::do_claim_tenure_credits(player).map_err(failed)?;
+
+			// The weight function counts a spill at every `n`, so `claim_tenure_credits(1)` covers
+			// a tenure claim that awards one credit or none.
+			Ok(PostDispatchInfo {
+				actual_weight: Some(<T as Config>::WeightInfo::claim_tenure_credits(
+					awarded.max(1),
+				)),
+				pays_fee: Pays::No,
+			})
+		}
+
+		/// Unregisters the caller from the current game.
+		///
+		/// The game must be in its registration phase, `registration_ends` has not passed and the
+		/// caller must be signed up for the game.
+		///
+		/// The caller stays a player and the game counts them as absent. They can neither sign up
+		/// again nor call [`Pallet::offboard`] until the game ends. The caller keeps their tenure
+		/// claim and their airdrop entries, see [Unregistering](crate#unregistering). The call
+		/// pays its fee.
+		#[pallet::call_index(30)]
+		#[pallet::weight(<T as Config>::WeightInfo::unregister())]
+		pub fn unregister(origin: OriginFor<T>) -> DispatchResult {
+			let who =
+				indiv_pallet_score::Pallet::<T>::ensure_signed_or_participant_or_person(origin)?;
+
+			let mut game = Self::require_open_game()?;
+			let GameState::Registration { next_player_index } = &mut game.state else {
+				return Err(Error::<T>::NoRegistration.into());
+			};
+
+			Players::<T>::try_mutate(&who, |maybe_player| {
+				let player = maybe_player
+					.as_mut()
+					.filter(|player| player.is_registered())
+					.ok_or(Error::<T>::NotRegistered)?;
+				player.registration = PlayerRegistration::Unregistered;
+				Ok::<_, Error<T>>(())
+			})?;
+
+			if next_player_index.is_zero() {
+				defensive!("indiv-pallet-game: a registered player is missing from the count");
+			}
+			next_player_index.saturating_dec();
+			Game::<T>::put(game);
+
+			log::trace!(target: LOG_TARGET, "Player {who:?} unregistered from game");
+
+			Self::deposit_event(Event::<T>::Unregistered { who });
 
 			Ok(())
 		}
 	}
 
 	impl<T: Config> Pallet<T> {
-		fn do_on_idle(n: BlockNumberFor<T>, weight_meter: &mut WeightMeter) {
-			if weight_meter.try_consume(<T as Config>::WeightInfo::get_game()).is_err() {
-				return;
+		/// Returns the bytes an account signs for `msg`: the game's signing context followed by
+		/// `msg`.
+		pub fn account_signing_payload(msg: &[u8]) -> Vec<u8> {
+			[&Self::signing_context()[..], msg].concat()
+		}
+
+		/// Check that `who` may sign up for the current game, as `account_sign_up` requires when
+		/// `who` is an account.
+		///
+		/// Returns the player record when `who` already plays, so the caller does not read it
+		/// again.
+		fn check_sign_up_eligibility(
+			who: &AccountOrPerson<T::AccountId>,
+			account_sign_up: Option<AccountSignUp>,
+		) -> Result<Option<Player>, Error<T>> {
+			let maybe_player = Players::<T>::get(who);
+			match account_sign_up {
+				Some(AccountSignUp::LiteInvite) =>
+					ensure!(maybe_player.is_none(), Error::<T>::UseInviteButAlreadyPlaying),
+				// Only a lite invite or an alias makes a new or archived player an active player.
+				Some(AccountSignUp::ActivePlayer) =>
+					ensure!(maybe_player.is_some(), Error::<T>::NotActivePlayer),
+				None => (),
 			}
-			if let Some(game) = Game::<T>::get() {
-				Self::process_game(weight_meter, n, game);
+			match maybe_player.as_ref().map(|player| player.registration) {
+				// The player must not be registered for the current game yet.
+				Some(PlayerRegistration::Registered) => Err(Error::<T>::AlreadyRegistered),
+				// A player unregisters from a game once and for all.
+				Some(PlayerRegistration::Unregistered) => Err(Error::<T>::UnregisteredFromGame),
+				Some(PlayerRegistration::NotRegistered) | None => Ok(maybe_player),
 			}
 		}
-		fn do_on_poll(n: BlockNumberFor<T>, weight_meter: &mut WeightMeter) {
-			if weight_meter.try_consume(<T as Config>::WeightInfo::get_game()).is_err() {
+
+		/// Return the current game, if it is open for registration.
+		fn require_open_game() -> Result<GameInfo<T::AccountId>, Error<T>> {
+			let game = Game::<T>::get().ok_or(Error::<T>::NoGame)?;
+			ensure!(
+				T::UnixTime::now() < Duration::from_secs(game.registration_ends as u64),
+				Error::<T>::NoRegistration
+			);
+			ensure!(
+				matches!(game.state, GameState::Registration { .. }),
+				Error::<T>::NoRegistration
+			);
+			Ok(game)
+		}
+
+		/// Checks that the shuffle and player_process phases are longer than
+		/// [`Config::MinStepPhaseDuration`].
+		pub(crate) fn validate_phase_durations(
+			phases: &PhaseDurationValues,
+		) -> Result<(), Error<T>> {
+			let minimum = T::MinStepPhaseDuration::get();
+			ensure!(phases.shuffle >= minimum, Error::<T>::PhaseTooShort);
+			ensure!(phases.player_process >= minimum, Error::<T>::PhaseTooShort);
+			Ok(())
+		}
+
+		/// The offchain worker budget. A metered step declares it as its weight.
+		/// The block builder reserves it at inclusion. The refund releases the unused part.
+		pub fn step_budget() -> Weight {
+			OcwWeightBudget::from_normal_max::<T>().weight()
+		}
+
+		/// The declared weight of `end_registration`: the heavier of its two branches.
+		pub fn end_registration_max_weight() -> Weight {
+			<T as Config>::WeightInfo::end_registration_shuffle()
+				.max(<T as Config>::WeightInfo::end_registration_cancel(MAX_GAME_AIRDROPS.into()))
+		}
+
+		/// A meter over the step budget with the call's own overhead already consumed. The refund
+		/// therefore accounts for that overhead.
+		fn step_meter() -> WeightMeter {
+			let mut meter = WeightMeter::with_limit(Self::step_budget());
+			meter.consume(<T as Config>::WeightInfo::game_step_base());
+			meter
+		}
+
+		/// The post-dispatch info of a metered step: the consumed weight, no fee.
+		fn step_post_info(meter: &WeightMeter) -> PostDispatchInfo {
+			PostDispatchInfo { actual_weight: Some(meter.consumed()), pays_fee: Pays::No }
+		}
+
+		/// The step that is due on the current state, if any.
+		pub fn next_step() -> Option<NextStep> {
+			let Some(game) = Game::<T>::get() else {
+				let scheduled = GameSchedules::<T>::decode_len().unwrap_or(0) > 0;
+				return scheduled.then_some(NextStep::StartGame);
+			};
+			let now = T::UnixTime::now();
+			match game.state {
+				GameState::Registration { .. } => (now >=
+					Duration::from_secs(game.registration_ends.into()))
+				.then_some(NextStep::EndRegistration),
+				GameState::Shuffle { .. } => Some(NextStep::AdvanceShuffle),
+				GameState::Reporting { .. } => (now >=
+					Duration::from_secs(game.report_ends.into()) ||
+					(now >= Duration::from_secs(game.game_date.into()) &&
+						game.pending_attendance == 0))
+					.then_some(NextStep::EndReporting),
+				GameState::PlayerProcess { .. } => Some(NextStep::ProcessPlayers),
+				GameState::Cancelling { .. } => Some(NextStep::AdvanceCancelling),
+			}
+		}
+
+		/// The call that runs `step`, for the offchain worker running on block `discriminator`.
+		pub fn next_step_call(step: NextStep, discriminator: BlockNumberFor<T>) -> Call<T> {
+			let game_index = GameIndex::<T>::get();
+			match step {
+				NextStep::StartGame => Call::start_game { discriminator },
+				NextStep::EndRegistration => Call::end_registration { game_index, discriminator },
+				NextStep::AdvanceShuffle => Call::advance_shuffle { game_index, discriminator },
+				NextStep::EndReporting => Call::end_reporting { game_index, discriminator },
+				NextStep::ProcessPlayers => Call::process_players { game_index, discriminator },
+				NextStep::AdvanceCancelling =>
+					Call::advance_cancelling { game_index, discriminator },
+			}
+		}
+
+		/// Submits the next step call from the offchain worker.
+		///
+		/// While the game waits on something outside this pallet, the step is not submitted,
+		/// otherwise a no-op transaction lands every block. Two states wait: the shuffle awaiting
+		/// the score session while it can neither start the session nor be cancelled, and the
+		/// player process while the credit buffers lack room for one player. The on-chain check
+		/// stays in `authorize`. This is only spam avoidance.
+		pub(crate) fn submit_next_step(block_number: BlockNumberFor<T>) {
+			let Some(step) = Self::next_step() else { return };
+			if Self::game_awaits() {
 				return;
 			}
-			let game = Game::<T>::get();
-			match game {
-				// If there's no ongoing game at a time, take the first scheduled game and make it
-				// the next one.
-				None => {
-					if weight_meter
-						.try_consume(<T as Config>::WeightInfo::get_game_schedules(
-							T::MaxGameSchedules::get(),
-						))
-						.is_err()
-					{
-						return;
-					}
-					let mut schedules = <GameSchedules<T>>::get();
-					if !schedules.is_empty() {
-						let schedule_airdrops =
-							schedules.first().map_or(0, |schedule| schedule.airdrops.len() as u32);
-						let weight = <T as Config>::WeightInfo::new_game(schedule_airdrops)
-							.saturating_add(<T as Config>::WeightInfo::put_game_schedules());
+			let call = Self::next_step_call(step, block_number);
+			let name = call.get_call_name();
+			submit_authorized::<T, _>(call, name, LOG_TARGET);
+		}
 
-						if weight_meter.try_consume(weight).is_err() {
-							return;
-						}
-
-						let schedule = schedules.remove(0);
-						let _ = Self::new_game(&schedule).inspect_err(|e| {
-							log::error!(
-								target: LOG_TARGET,
-								"Failed to start new game from schedule {e:?}",
-							);
-						});
-						// Regardless the outcome of new_game call, the next scheduled game is
-						// removed. If new_game call fails, regardless of the reason, that
-						// game must be removed from scheduled ones as the call will never
-						// succeed. The reason for failure may be that the previous game took
-						// longer to finish than expected.
-						GameSchedules::<T>::put(schedules);
-					}
-				},
-				Some(game) => Self::process_game(weight_meter, n, game),
+		/// Whether the game waits on a condition outside this pallet, so that its next step would
+		/// make no progress.
+		///
+		/// A shuffle in [`ShuffleStep::Step4AwaitSession`] waits while the score session is
+		/// unavailable and the shuffle deadline has not passed.
+		/// A player process in [`PlayerProcessStep::Step1ProcessPlayers`] waits while the credit
+		/// buffer has less space than one player can need.
+		fn game_awaits() -> bool {
+			let Some(game) = Game::<T>::get() else { return false };
+			match &game.state {
+				GameState::Shuffle { step: ShuffleStep::Step4AwaitSession { .. } } =>
+					!indiv_pallet_score::Pallet::<T>::can_start_attendance_report_session() &&
+						T::UnixTime::now() <= Duration::from_secs(game.shuffle_deadline.into()),
+				GameState::PlayerProcess {
+					step: PlayerProcessStep::Step1ProcessPlayers { .. },
+				} =>
+					T::NftClaimCredits::remaining_capacity(game.index) <
+						Self::max_credits_per_player(game.rounds.into(), game.max_group_size),
+				_ => false,
 			}
+		}
+
+		/// Validates a step call.
+		///
+		/// `source` must be local or in-block. `game_index`, when given, must be the current
+		/// game. `expected` must be the due step. The tag is the step and the game index. The
+		/// pool therefore holds one transaction per step per game at a time. A `start_game` call
+		/// is tagged with the index the new game takes.
+		pub(crate) fn authorize_step(
+			source: TransactionSource,
+			expected: NextStep,
+			game_index: Option<GameIdx>,
+		) -> TransactionValidityWithRefund {
+			ensure!(
+				matches!(source, TransactionSource::InBlock | TransactionSource::Local),
+				AuthorizeInvalidity::TransactionNotLocal
+			);
+			let current = GameIndex::<T>::get();
+			let tag_index = match game_index {
+				Some(index) => {
+					ensure!(index == current, AuthorizeInvalidity::WrongGame);
+					index
+				},
+				None => current.saturating_add(1),
+			};
+			ensure!(Self::next_step() == Some(expected), AuthorizeInvalidity::NotDue);
+
+			// One step is due per game at a time. The tag holds one transaction per step. At most
+			// one game step therefore lands per block. Propagation is off because peers validate
+			// gossiped transactions with a source of `External`, which this call rejects.
+			let validity = ValidTransaction::with_tag_prefix("indiv-pallet-game")
+				.and_provides((expected as u8, tag_index))
+				.priority(tx_priority::PROTOCOL_LIVENESS)
+				.longevity(TX_LONGEVITY)
+				.propagate(false)
+				.build()
+				.expect("tag prefix is not empty; qed");
+			Ok((validity, Weight::zero()))
+		}
+
+		/// The current game, which must be `game_index`.
+		pub(crate) fn current_game(
+			game_index: GameIdx,
+		) -> Result<GameInfo<T::AccountId>, DispatchError> {
+			ensure!(game_index == GameIndex::<T>::get(), Error::<T>::InvalidGameState);
+			Game::<T>::get().ok_or(Error::<T>::NoGame.into())
+		}
+
+		/// Takes the first scheduled game and starts it.
+		///
+		/// The schedule is removed regardless if the game starts or not.
+		/// A schedule that fails once, never succeeds later.
+		pub(crate) fn start_next_game() {
+			let mut schedules = GameSchedules::<T>::get();
+			if schedules.is_empty() {
+				return;
+			}
+			let schedule = schedules.remove(0);
+			let _ = Self::new_game(&schedule).inspect_err(|e| {
+				log::error!(
+					target: LOG_TARGET,
+					"Failed to start new game from schedule {e:?}",
+				);
+				Self::deposit_event(Event::<T>::GameScheduleDropped {
+					game_play_time: schedule.game_play_time,
+					error: *e,
+				});
+			});
+			GameSchedules::<T>::put(schedules);
+		}
+
+		/// Moves a game out of registration. The game goes to the shuffle phase when the player
+		/// count is acceptable, otherwise to cancellation. Returns the weight of the branch taken.
+		pub(crate) fn end_registration_inner(mut game: GameInfo<T::AccountId>) -> Weight {
+			let GameState::Registration { next_player_index } = game.state else {
+				defensive!("indiv-pallet-game: game state is not registration");
+				return Self::end_registration_max_weight();
+			};
+			let player_count = next_player_index;
+			let group_setting =
+				GroupsSetting { full_group_size: game.max_group_size, player_count };
+
+			let weight = if group_setting.acceptable_player_count::<T>() {
+				game.state =
+					GameState::Shuffle { step: ShuffleStep::Step1Insert { last_iteration: None } };
+				log::trace!(
+					target: LOG_TARGET,
+					"Game shuffle started, player count: {player_count:?}",
+				);
+				<T as Config>::WeightInfo::end_registration_shuffle()
+			} else {
+				Self::on_game_cancelled(&game, CancelReason::TooFewPlayers);
+				game.state = GameState::Cancelling { step: CancellingStep::Step1DrainShuffle };
+				log::trace!(
+					target: LOG_TARGET,
+					"Game cancelled due to unacceptable player count. player count: \
+					{player_count:?}, max group size: {:?}",
+					game.max_group_size,
+				);
+				<T as Config>::WeightInfo::end_registration_cancel(game.airdrops_scheduled.into())
+			};
+			Game::<T>::put(game);
+			weight
+		}
+
+		/// Asserts every step call fits the offchain worker budget.
+		fn integrity_test_steps() {
+			type W<T> = <T as Config>::WeightInfo;
+			let budget = OcwWeightBudget::from_normal_max::<T>();
+			let authorize = W::<T>::authorize_game_step();
+			budget.assert_fits("start_game", W::<T>::start_game().saturating_add(authorize));
+			budget.assert_fits(
+				"end_registration",
+				Self::end_registration_max_weight().saturating_add(authorize),
+			);
+			budget.assert_fits("end_reporting", W::<T>::end_reporting().saturating_add(authorize));
+
+			let max_rounds = T::MaxRounds::get();
+			let max_airdrops = u32::from(MAX_GAME_AIRDROPS);
+			let metered_overhead = W::<T>::game_step_base().saturating_add(authorize);
+			let shuffle_item = W::<T>::shuffle_step_insert(max_rounds)
+				.max(W::<T>::shuffle_step_retrieve(max_rounds))
+				.max(W::<T>::shuffle_step_compute_weights(
+					max_rounds.saturating_mul(T::MaxGroupSize::get()),
+				))
+				.max(W::<T>::shuffle_step_start_session());
+			budget.assert_fits(
+				"advance_shuffle",
+				W::<T>::shuffles_base()
+					.saturating_add(W::<T>::on_game_cancelled(max_airdrops))
+					.saturating_add(shuffle_item)
+					.saturating_add(metered_overhead),
+			);
+			budget.assert_fits(
+				"process_players",
+				W::<T>::player_process_step1()
+					.saturating_add(W::<T>::player_process_step1_inner_loop(max_rounds))
+					.max(
+						W::<T>::player_process_step2()
+							.saturating_add(W::<T>::player_process_step2_inner_loop()),
+					)
+					.saturating_add(metered_overhead),
+			);
+			budget.assert_fits(
+				"advance_cancelling",
+				W::<T>::process_cancelling()
+					.saturating_add(
+						W::<T>::process_cancelling_step_shuffle()
+							.max(W::<T>::process_cancelling_step_player(max_rounds)),
+					)
+					.saturating_add(metered_overhead),
+			);
 		}
 
 		/// Create a new game.
@@ -1813,10 +2321,7 @@ pub mod pallet {
 				u32::from(schedule.rounds) <= T::MaxRounds::get(),
 				Error::<T>::InvalidGameSetup
 			);
-			ensure!(
-				schedule.max_group_size >= T::MinGroupSize::get(),
-				Error::<T>::InvalidGameSetup
-			);
+			ensure!(schedule.max_group_size > T::MinGroupSize::get(), Error::<T>::InvalidGameSetup);
 			ensure!(
 				schedule.max_group_size <= T::MaxGroupSize::get(),
 				Error::<T>::InvalidGameSetup
@@ -1844,6 +2349,7 @@ pub mod pallet {
 				rounds: schedule.rounds,
 				pending_attendance: 0,
 				airdrops_scheduled,
+				tenure_claim_opens: game_play_time.saturating_sub(schedule.tenure_claim_window),
 			});
 			GameHistory::<T>::insert(index, game_play_time);
 
@@ -1906,6 +2412,7 @@ pub mod pallet {
 				let draw_time = game_play_time.saturating_add(airdrop.draw_offset as u64);
 				let end_time = draw_time.saturating_add(airdrop.claim_window as u64);
 				let info = AirdropEventInfo {
+					product_name: Self::product_name(),
 					prize: airdrop.prize.clone(),
 					registration_starts,
 					draw_time,
@@ -1944,39 +2451,25 @@ pub mod pallet {
 		/// Called from every transition to `GameState::Cancelling`.
 		/// * cancel the game's airdrop events (those that were scheduled).
 		/// * deposit event.
-		pub(crate) fn on_game_cancelled(game: &GameInfo<T::AccountId>) {
+		pub(crate) fn on_game_cancelled(game: &GameInfo<T::AccountId>, reason: CancelReason) {
 			for airdrop_index in 0..game.airdrops_scheduled {
 				let event_id = Self::airdrop_event_id(game.index, airdrop_index);
 				T::Airdrop::cancel(event_id);
 			}
-			Self::deposit_event(Event::<T>::GameCancelled { game_index: game.index });
+			Self::deposit_event(Event::<T>::GameCancelled { game_index: game.index, reason });
 		}
 
 		/// **Warning**: Storage must be rollbacked on error.
-		fn sign_up_inner(
+		pub(crate) fn sign_up_inner(
 			args: SignUpArgs<T::AccountId, T::AccountSignature, AirdropProofOf<T>>,
 		) -> DispatchResult {
-			// Some pre-condition here are duplicated in validation checks in `GameAsInvited`
-			// transaction extension. This is to prevent consuming the invite when it would fail.
-			// If further checks are needed, they might also need to be duplicated in the
-			// transaction exstension `GameAsInvited`.
-			// Signing up with an invite must never fail after the transaction extension validation,
-			// except, potentially, extreme conditions.
-			//
-			// TODO(paritytech/individuality#230): refactor to avoid duplicated checks and enforce
-			// the success of `sign_up_with_invite`.
-
-			// Check the game state.
-			let mut game = Game::<T>::get().ok_or(Error::<T>::NoGame)?;
-			ensure!(
-				T::UnixTime::now() < Duration::from_secs(game.registration_ends as u64),
-				Error::<T>::NoRegistration
-			);
+			let mut game = Self::require_open_game()?;
 			let GameState::Registration { next_player_index } = &mut game.state else {
+				// `require_open_game` checked the state. This guards against a later change.
 				return Err(Error::<T>::NoRegistration.into());
 			};
 
-			let (who, new_invited, airdrops) = match args {
+			let (who, account_sign_up, airdrops) = match args {
 				SignUpArgs::Alias {
 					who,
 					identifier_key,
@@ -1989,7 +2482,8 @@ pub mod pallet {
 					let msg = (Self::proof_of_ownership_msg_base(), &who)
 						.using_encoded(sp_io::hashing::blake2_256);
 					ensure!(
-						statement_account_signature.verify(&msg[..], &statement_account),
+						statement_account_signature
+							.verify(&Self::account_signing_payload(&msg)[..], &statement_account),
 						Error::<T>::InvalidStatementAccountSignature,
 					);
 
@@ -1997,10 +2491,7 @@ pub mod pallet {
 					if prev_stmt_account != Some(statement_account.clone()) {
 						if let Some(prev_stmt_account) = prev_stmt_account {
 							StmtAccountToAlias::<T>::remove(&prev_stmt_account);
-							decrease_allowance_by(
-								prev_stmt_account.clone().into(),
-								T::PlayerStatementLimit::get(),
-							);
+							PlayerStatementLimitManager::<T>::revoke(&prev_stmt_account);
 							Self::deposit_event(Event::<T>::StmtUsageRemoved {
 								who: prev_stmt_account.into(),
 							});
@@ -2019,16 +2510,13 @@ pub mod pallet {
 
 						StmtAccountToAlias::<T>::insert(&statement_account, who);
 						AliasToStmtAccount::<T>::insert(who, &statement_account);
-						increase_allowance_by(
-							statement_account.clone().into(),
-							T::PlayerStatementLimit::get(),
-						);
+						PlayerStatementLimitManager::<T>::grant(&statement_account);
 					}
 					CommunicationIdentifiers::<T>::insert(&statement_account, identifier_key);
 
-					(AccountOrPerson::Person(who), false, airdrops)
+					(AccountOrPerson::Person(who), None, airdrops)
 				},
-				SignUpArgs::Account { who, identifier_key, new_invited, airdrops } => {
+				SignUpArgs::Account { who, identifier_key, sign_up, airdrops } => {
 					// We prevent any overlap between statement accounts and player.
 					ensure!(
 						!StmtAccountToAlias::<T>::contains_key(&who),
@@ -2036,21 +2524,12 @@ pub mod pallet {
 					);
 					CommunicationIdentifiers::<T>::insert(&who, identifier_key);
 
-					(AccountOrPerson::Account(who.clone()), new_invited, airdrops)
+					(AccountOrPerson::Account(who.clone()), Some(sign_up), airdrops)
 				},
 			};
 
-			let maybe_player = Players::<T>::get(&who);
+			let maybe_player = Self::check_sign_up_eligibility(&who, account_sign_up)?;
 			let already_playing = maybe_player.is_some();
-
-			// Ensure the player is not playing if using an invite.
-			ensure!(!new_invited || !already_playing, Error::<T>::UseInviteButAlreadyPlaying);
-
-			// Ensure the player isn't registered yet for the game
-			ensure!(
-				maybe_player.as_ref().is_none_or(|player| !player.registered),
-				Error::<T>::AlreadyRegistered
-			);
 
 			let maybe_archived = ArchivedPlayers::<T>::take(&who);
 
@@ -2066,28 +2545,23 @@ pub mod pallet {
 				}
 			}
 
-			// Play credibility
-			let (first_game, credibility) = if let Some(player) = maybe_player {
-				(player.first_game, player.credibility)
-			} else if new_invited {
-				(game.index, PlayerCredibility::Invited)
-			} else {
-				let credibility = match &who {
-					AccountOrPerson::Account(account) => PlayerCredibility::Deposit(
-						T::PlayDeposit::new(account, PlayDepositAmount::<T>::get())?,
-					),
-					AccountOrPerson::Person(_) => PlayerCredibility::Recognized,
-				};
-				let first_game =
-					maybe_archived.map(|player| player.first_game()).unwrap_or(game.index);
-				(first_game, credibility)
+			let (first_game, credibility) = match (maybe_player, &who) {
+				(Some(player), _) => (player.first_game, player.credibility),
+				// `check_sign_up_eligibility` lets an account that is not an active player sign up
+				// only with a lite invite.
+				(None, AccountOrPerson::Account(_)) => (game.index, PlayerCredibility::Invited),
+				(None, AccountOrPerson::Person(_)) => {
+					let first_game =
+						maybe_archived.map(|player| player.first_game()).unwrap_or(game.index);
+					(first_game, PlayerCredibility::Recognized)
+				},
 			};
 
 			Players::<T>::insert(
 				&who,
 				Player {
 					first_game,
-					registered: true,
+					registration: PlayerRegistration::Registered,
 					sent_report: false,
 					early_attendance_enactment: None,
 					yes_person: 0,
@@ -2103,7 +2577,7 @@ pub mod pallet {
 			// An account-identified player gets allowance when signed up
 			if !already_playing {
 				if let Some(account) = who.account() {
-					increase_allowance_by(account.clone().into(), T::PlayerStatementLimit::get());
+					PlayerStatementLimitManager::<T>::grant(account);
 				}
 			}
 
@@ -2120,8 +2594,6 @@ pub mod pallet {
 			Ok(())
 		}
 
-		// This function is mirrored `validate_register_for_airdrop`, changes must be kept in sync.
-		//
 		// Registers the player into every scheduled airdrop event, one entry per event in
 		// airdrop-index order, return error on the first failure.
 		fn register_for_airdrop(
@@ -2133,18 +2605,25 @@ pub mod pallet {
 			let Some(airdrops) = airdrops else {
 				return Ok(());
 			};
+
+			let recognition = indiv_pallet_score::Participants::<T>::get(who)
+				.defensive_proof("pallet-game: registering account must be a participant")
+				.map(|p| p.recognition);
+			let recognized = recognition.as_ref().is_some_and(Recognition::is_recognized);
+			// A newly recognized player may supply either variant. See the module documentation.
+			let newly_recognized =
+				matches!(recognition, Some(Recognition::Recognized { newly_recognized: true, .. }));
 			ensure!(
 				airdrops.count() == usize::from(airdrops_scheduled),
 				Error::<T>::InvalidAirdropVrfCount
 			);
-
-			let recognized = indiv_pallet_score::Participants::<T>::get(who)
-				.defensive_proof("pallet-game: registering account must be a participant")
-				.is_some_and(|p| p.recognition.is_recognized());
 			match airdrops {
 				AirdropVrfs::Account(vrfs) => {
-					ensure!(!recognized, Error::<T>::InvalidAirdropVrfVariantForRecognition);
-					let AccountOrPerson::Account(acct) = &who else {
+					ensure!(
+						!recognized || newly_recognized,
+						Error::<T>::InvalidAirdropVrfVariantForRecognition
+					);
+					let AccountOrPerson::Account(acct) = who else {
 						return Err(Error::<T>::InvalidAirdropVrfVariantForAccount.into());
 					};
 					for (airdrop_index, sig) in vrfs.into_iter().enumerate() {
@@ -2170,101 +2649,6 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Validation-only counterpart of [`Self::register_for_airdrop`] used by the
-		/// `GameAsInvited` transaction extension.
-		// TODO(paritytech/individuality#230): ideally change the onboarding flow to first onboard
-		// and then register for the game so the check for onboarding only consists of checking
-		// the invitation. Or otherwise we may not want to check the validity of the VRF and maybe
-		// not even check the validity of the complete call, just let the invitation do 5 calls
-		// until being consumed, the invited being responsible for doing valid calls.
-		pub(crate) fn validate_register_for_airdrop(
-			airdrops: &Option<AirdropVrfs<AirdropProofOf<T>>>,
-			who: &AccountOrPerson<T::AccountId>,
-			game_index: GameIdx,
-			airdrops_scheduled: u8,
-		) -> Result<(), CustomError> {
-			use CustomError::*;
-			use TransactionOutcome::*;
-
-			let Some(airdrops) = airdrops.as_ref() else {
-				return Ok(());
-			};
-			if airdrops.count() != usize::from(airdrops_scheduled) {
-				return Err(InvalidAirdropVrfCount);
-			}
-
-			let recognized = indiv_pallet_score::Participants::<T>::get(who)
-				// When None, it will be onboarded as NotRecognized.
-				.is_some_and(|p| p.recognition.is_recognized());
-
-			let variant_ok = match airdrops {
-				AirdropVrfs::Alias { .. } => recognized,
-				AirdropVrfs::Account(_) => !recognized,
-			};
-			if !variant_ok {
-				return Err(InvalidAirdropVrfVariant);
-			}
-
-			let res = match airdrops {
-				AirdropVrfs::Account(vrfs) => {
-					let AccountOrPerson::Account(acct) = who else {
-						return Err(InvalidAirdropVrfVariant);
-					};
-					with_transaction(|| {
-						Rollback(Ok(vrfs.iter().enumerate().try_for_each(
-							|(airdrop_index, sig)| {
-								let event_id =
-									Self::airdrop_event_id(game_index, airdrop_index as u8);
-								T::Airdrop::participate_with_account(
-									acct.clone(),
-									event_id,
-									sig.clone(),
-								)
-							},
-						)))
-					})
-				},
-				AirdropVrfs::Alias { proofs, ring_index, revision } => {
-					let participant_origin = into_registration_entry(who.clone());
-					with_transaction(|| {
-						Rollback(Ok(proofs.iter().enumerate().try_for_each(
-							|(airdrop_index, proof)| {
-								let event_id =
-									Self::airdrop_event_id(game_index, airdrop_index as u8);
-								T::Airdrop::participate_with_alias(
-									event_id,
-									participant_origin.clone(),
-									proof.clone(),
-									*ring_index,
-									*revision,
-								)
-							},
-						)))
-					})
-				},
-			};
-
-			res
-				// The transactional layer should succeed.
-				.map_err(|err: DispatchError| {
-					log::debug!(
-						target: LOG_TARGET,
-						"Airdrop registration failed at transactional layer: {err:?}",
-					);
-					UnexpectedInvalidity
-				})?
-				// If the inner call failed, it means the airdrop registration is invalid.
-				.map_err(|err| {
-					log::debug!(
-						target: LOG_TARGET,
-						"Airdrop registration failed for account {who:?}: {err:?}",
-					);
-					InvalidAirdropRegistration
-				})?;
-
-			Ok(())
-		}
-
 		/// Writes into `ShuffleRecognized` and `ShuffleNotRecognized`.
 		/// Update the `last_player_key` to the inserted player.
 		/// Update the `pending_attendance` for the game when a registered player is inserted.
@@ -2287,7 +2671,7 @@ pub mod pallet {
 
 			// Ideally we should iterate on registered players only, or at least refund the weight
 			// when skipping this part.
-			if player_info.registered {
+			if player_info.is_registered() {
 				*pending_attendance = pending_attendance.saturating_add(1);
 
 				let player_recognized_as_person =
@@ -2424,7 +2808,7 @@ pub mod pallet {
 			rounds: u8,
 			player_count: u32,
 			recognized_count: u32,
-			max_per_group: u32,
+			full_group_size: u32,
 		) -> StepResult {
 			let mut remaining_players = match last_iteration.clone() {
 				None => PlayerToIndex::<T>::iter(),
@@ -2435,7 +2819,7 @@ pub mod pallet {
 				return StepResult::Finished;
 			};
 
-			let groups_setting = GroupsSetting { max_per_group, player_count };
+			let groups_setting = GroupsSetting { full_group_size, player_count };
 			let people_vote_weight = u32::from(T::PeopleVoteWeight::get());
 			let candidate_vote_weight = u32::from(T::CandidateVoteWeight::get());
 			let mut total_weight: u32 = 0;
@@ -2504,7 +2888,16 @@ pub mod pallet {
 
 			let now = T::UnixTime::now();
 			if now > Duration::from_secs(game.shuffle_deadline.into()) {
-				Self::on_game_cancelled(&game);
+				// The configured phases leave no room for the steps this shuffle needs, so this is
+				// an error introduced by an operator (who configured the pallet).
+				log::error!(
+					target: LOG_TARGET,
+					"game {}: shuffle deadline {} passed at {}, the shuffle phase is too short",
+					game.index,
+					game.shuffle_deadline,
+					now.as_secs(),
+				);
+				Self::on_game_cancelled(&game, CancelReason::ShuffleDeadlineMissed);
 				game.state = GameState::Cancelling { step: CancellingStep::Step1DrainShuffle };
 				Game::<T>::put(game);
 				return;
@@ -2651,32 +3044,19 @@ pub mod pallet {
 			Game::<T>::put(game);
 		}
 
-		/// Process the reporting phase: end the reporting when the conditions are met.
-		pub(crate) fn process_reporting(weight_meter: &mut WeightMeter) {
-			if weight_meter
-				.try_consume(<T as Config>::WeightInfo::process_reporting())
-				.is_err()
-			{
-				return;
-			}
-
-			let Some(mut game) = Game::<T>::get() else {
-				defensive!("game should exist while processing reporting");
-				return;
-			};
-
+		/// Ends the reporting phase once the deadline has passed or every attendance is settled.
+		pub(crate) fn end_reporting_inner(mut game: GameInfo<T::AccountId>) {
 			let GameState::Reporting { player_count } = game.state else {
-				defensive!("game state is not reporting phase");
+				defensive!("indiv-pallet-game: game state is not reporting phase");
 				return;
 			};
 
-			// Transition to player process either when the reporting window has closed
-			// or as soon as every registered player's attendance has already been
-			// enacted early (nothing left to wait for).
-			let now = T::UnixTime::now();
-			let reporting_ended = now >= Duration::from_secs(game.report_ends.into());
-			let nothing_pending = game.pending_attendance == 0;
-			if !reporting_ended && !nothing_pending {
+			// Reporting ends when the window closes, or earlier once the game has started and
+			// every registered player's attendance is settled.
+			let now = T::UnixTime::now().as_secs();
+			let window_closed = now >= u64::from(game.report_ends);
+			let settled_early = now >= u64::from(game.game_date) && game.pending_attendance == 0;
+			if !window_closed && !settled_early {
 				return;
 			}
 
@@ -2721,7 +3101,7 @@ pub mod pallet {
 			let result = Self::apply_attendance(
 				player_id,
 				attendance,
-				player.registered,
+				player.is_registered(),
 				game.index,
 				&mut game.pending_attendance,
 			);
@@ -2791,8 +3171,8 @@ pub mod pallet {
 		}
 
 		/// Determine the attendance status of a player given a partial vote state.
-		pub(crate) fn determine_attendance(player: &Player<T::PlayDeposit>) -> AttendanceStatus {
-			if !player.registered {
+		pub(crate) fn determine_attendance(player: &Player) -> AttendanceStatus {
+			if !player.is_registered() {
 				return AttendanceStatus::NotAttended;
 			}
 
@@ -2828,8 +3208,8 @@ pub mod pallet {
 		///
 		/// Side effects:
 		/// - May call into `indiv_pallet_score::Pallet::set_attendance`.
-		/// - Routes attendance NFT claim credits, archives or resets player state, and may drop a
-		///   play deposit.
+		/// - Routes attendance NFT claim credits, settles the player's tenure claim, and archives
+		///   or resets player state.
 		/// - Updates `last_iteration` and returns the next item from `iterator`.
 		/// - Adds the number of NFT claim credits recorded for this player to `credits_awarded`, so
 		///   the caller can debit the block capacity it reserved.
@@ -2840,11 +3220,11 @@ pub mod pallet {
 			pending_attendance: &mut u32,
 			player_count: u32,
 			last_iteration: &mut Option<AccountOrPerson<T::AccountId>>,
-			next_player: (AccountOrPerson<T::AccountId>, Player<T::PlayDeposit>),
-			iterator: &mut impl Iterator<Item = (AccountOrPerson<T::AccountId>, Player<T::PlayDeposit>)>,
+			next_player: (AccountOrPerson<T::AccountId>, Player),
+			iterator: &mut impl Iterator<Item = (AccountOrPerson<T::AccountId>, Player)>,
 			award_time: u32,
 			credits_awarded: &mut u32,
-		) -> Option<(AccountOrPerson<T::AccountId>, Player<T::PlayDeposit>)> {
+		) -> Option<(AccountOrPerson<T::AccountId>, Player)> {
 			let (player_id, player) = next_player;
 
 			let EarlyAttendanceEnactment { attendance, disposition } =
@@ -2852,12 +3232,12 @@ pub mod pallet {
 					cached
 				} else {
 					let half_plus_one = player.yes_person.saturating_sub(1) >= player.no_not_person;
-					let attendance = player.registered && player.sent_report && half_plus_one;
+					let attendance = player.is_registered() && player.sent_report && half_plus_one;
 
 					Self::apply_attendance(
 						&player_id,
 						attendance,
-						player.registered,
+						player.is_registered(),
 						game_index,
 						pending_attendance,
 					)
@@ -2878,6 +3258,15 @@ pub mod pallet {
 						award_time,
 					));
 			}
+			// A non-attendee can still receive tenure credits, so every player settles.
+			let attendance_outcome =
+				if attendance { Attendance::Attended } else { Attendance::Absent };
+			*credits_awarded = credits_awarded.saturating_add(Self::settle_tenure_claim(
+				game_index,
+				&player_id,
+				attendance_outcome,
+				award_time,
+			));
 
 			let archived_player = match disposition {
 				PlayerDisposition::ArchiveKickable => Some(ArchivedPlayer::Kickable {
@@ -2890,14 +3279,6 @@ pub mod pallet {
 			};
 
 			if let Some(archived_player) = archived_player {
-				if let PlayerCredibility::Deposit(deposit) = player.credibility {
-					if let AccountOrPerson::Account(account) = &player_id {
-						deposit.burn(account);
-					} else {
-						defensive!("person player should not have deposit");
-					}
-				}
-
 				let stmt_account = match &player_id {
 					AccountOrPerson::Person(alias) => AliasToStmtAccount::<T>::take(alias)
 						.defensive_proof(
@@ -2908,47 +3289,26 @@ pub mod pallet {
 				};
 
 				if let Some(stmt_account) = stmt_account {
-					decrease_allowance_by(
-						stmt_account.clone().into(),
-						T::PlayerStatementLimit::get(),
-					);
+					PlayerStatementLimitManager::<T>::revoke(&stmt_account);
 					Self::deposit_event(Event::<T>::StmtUsageRemoved { who: stmt_account.into() });
 				}
 
 				Players::<T>::remove(&player_id);
 				ArchivedPlayers::<T>::insert(&player_id, archived_player);
 			} else {
-				let credibility = match player.credibility {
-					PlayerCredibility::Deposit(deposit)
-						if indiv_pallet_score::Pallet::<T>::reached_personhood(&player_id) =>
-					{
-						match &player_id {
-							AccountOrPerson::Account(account) => {
-								let _ = deposit.drop(account).defensive_proof(
-									"indiv-pallet-game: deposit drop should not fail",
-								);
-							},
-							AccountOrPerson::Person(_) => {
-								defensive!("person player should not have deposit");
-							},
-						}
-						PlayerCredibility::Recognized
-					},
-					credibility => credibility,
-				};
-
+				PlayerStatementLimitManager::<T>::move_to_next(&player_id);
 				Players::<T>::insert(
 					&player_id,
 					Player {
 						first_game: player.first_game,
-						registered: false,
+						registration: PlayerRegistration::NotRegistered,
 						sent_report: false,
 						early_attendance_enactment: None,
 						yes_person: 0,
 						no_not_person: 0,
 						expected_max_vote_weight: 0,
 						vote_weight: 0,
-						credibility,
+						credibility: player.credibility,
 					},
 				);
 			}
@@ -2984,6 +3344,10 @@ pub mod pallet {
 				return;
 			};
 
+			if last_iteration.is_none() {
+				PlayerStatementLimitManager::<T>::stage_next();
+			}
+
 			let mut iterator = match last_iteration.clone() {
 				None => Players::<T>::iter(),
 				Some(last) => Players::<T>::iter_from_key(last),
@@ -2993,14 +3357,15 @@ pub mod pallet {
 				<T as Config>::WeightInfo::player_process_step1_inner_loop(game.rounds as u32);
 			let award_time = T::UnixTime::now().as_secs() as u32;
 			// A player's backfill cannot be split across blocks, so a player is only processed
-			// while its worst case still fits what the block can award and no credit ever has to
-			// be dropped. The remaining players are processed in a later block, which starts with
-			// its own awards. Only the credits really awarded are debited, so players that award
-			// nothing (non-attendees) or less than their worst case (credits already awarded
-			// during reporting) do not shorten the block.
+			// while its worst case still fits what the credit buffers can hold and no credit ever
+			// has to be dropped. The remaining players are processed in a later block, by which
+			// time a committed tree has freed a buffer. Only the credits really awarded are
+			// debited, so players that award nothing (most non-attendees) or less than their worst
+			// case (credits already awarded during reporting or by the tenure claim) do not shorten
+			// the block.
 			let max_credits_per_player =
-				Self::max_attestations(game.rounds as u32, game.max_group_size);
-			let mut credit_capacity = T::NftClaimCredits::remaining_capacity();
+				Self::max_credits_per_player(game.rounds.into(), game.max_group_size);
+			let mut credit_capacity = T::NftClaimCredits::remaining_capacity(game.index);
 			let mut next_player = iterator.next();
 
 			for _ in 0..OP_UPPER_BOUND {
@@ -3036,45 +3401,49 @@ pub mod pallet {
 						"indiv-pallet-game: session was started before the process players phase",
 					);
 
+				PlayerStatementLimitManager::<T>::apply_next();
+
 				game.state =
 					GameState::PlayerProcess { step: PlayerProcessStep::Step2ClearIndices };
 			}
 			Game::<T>::put(game);
 		}
 
-		/// Clear one bounded chunk from each per-game index <-> player map, and from the game's
-		/// [`AwardedNftClaimCredits`].
+		/// The chunks of weight `chunk_weight` that `weight_meter` can pay for, at most
+		/// [`OP_UPPER_BOUND`].
+		///
+		/// The count sizes the limit of one `clear` per map. A storage `clear` does not support
+		/// its cursor argument: a second `clear` of a map in the same block starts at the first
+		/// key again, so a loop of clears with a cursor does not advance.
+		pub(crate) fn affordable_chunks(weight_meter: &WeightMeter, chunk_weight: Weight) -> u32 {
+			weight_meter
+				.remaining()
+				.checked_div_per_component(&chunk_weight)
+				.map_or(OP_UPPER_BOUND, |chunks| {
+					u32::try_from(chunks).unwrap_or(u32::MAX).min(OP_UPPER_BOUND)
+				})
+		}
+
+		/// Clears up to `chunks` chunks of [`PLAYER_PROCESS_STEP2_CHUNK`] entries from each
+		/// per-game index <-> player map and from the game's [`AwardedNftClaimCredits`].
+		///
+		/// Call it at most once per block. A second call in the same block walks the same keys
+		/// again, so continue a [`StepResult::Continue`] in a later block.
 		///
 		/// The awarded-credit slots go with the maps, being positions in groups only those maps
 		/// resolve. Step 1 has finished the attendance backfill by now, so no award can name
 		/// this game again and the slots have no reader left.
-		pub(crate) fn player_process_step2_inner_loop(
-			game_index: GameIdx,
-			cursor1: &mut Option<Vec<u8>>,
-			cursor2: &mut Option<Vec<u8>>,
-			cursor3: &mut Option<Vec<u8>>,
-			done1: &mut bool,
-			done2: &mut bool,
-			done3: &mut bool,
-		) {
-			if !*done1 {
-				let r = IndexToPlayer::<T>::clear(PLAYER_PROCESS_STEP2_CHUNK, cursor1.as_deref());
-				*cursor1 = r.maybe_cursor;
-				*done1 = cursor1.is_none();
-			}
-			if !*done2 {
-				let r = PlayerToIndex::<T>::clear(PLAYER_PROCESS_STEP2_CHUNK, cursor2.as_deref());
-				*cursor2 = r.maybe_cursor;
-				*done2 = cursor2.is_none();
-			}
-			if !*done3 {
-				*cursor3 = T::NftClaimCredits::clear_game_credits(
-					game_index,
-					PLAYER_PROCESS_STEP2_CHUNK,
-					cursor3.as_deref(),
-				);
-				*done3 = cursor3.is_none();
-			}
+		pub(crate) fn clear_index_chunks(game_index: GameIdx, chunks: u32) -> ChunkedClear {
+			let limit = chunks.saturating_mul(PLAYER_PROCESS_STEP2_CHUNK);
+			ChunkedClear::from_removals(
+				&[
+					IndexToPlayer::<T>::clear(limit, None),
+					PlayerToIndex::<T>::clear(limit, None),
+					T::NftClaimCredits::clear_game_credits(game_index, limit),
+				],
+				PLAYER_PROCESS_STEP2_CHUNK,
+				chunks,
+			)
 		}
 
 		pub(crate) fn player_process_step2(weight_meter: &mut WeightMeter) {
@@ -3097,40 +3466,16 @@ pub mod pallet {
 				return;
 			};
 
-			let mut cursor1: Option<Vec<u8>> = None;
-			let mut cursor2: Option<Vec<u8>> = None;
-			let mut cursor3: Option<Vec<u8>> = None;
-			let mut done1 = false;
-			let mut done2 = false;
-			let mut done3 = false;
-			for _ in 0..OP_UPPER_BOUND {
-				if weight_meter
-					.try_consume(<T as Config>::WeightInfo::player_process_step2_inner_loop())
-					.is_err()
-				{
-					return;
-				}
-
-				Self::player_process_step2_inner_loop(
-					game.index,
-					&mut cursor1,
-					&mut cursor2,
-					&mut cursor3,
-					&mut done1,
-					&mut done2,
-					&mut done3,
-				);
-
-				if done1 && done2 && done3 {
-					break;
-				}
+			let chunk_weight = <T as Config>::WeightInfo::player_process_step2_inner_loop();
+			let affordable = Self::affordable_chunks(weight_meter, chunk_weight);
+			if affordable == 0 {
+				return;
 			}
+			let cleared = Self::clear_index_chunks(game.index, affordable);
+			weight_meter.consume(chunk_weight.saturating_mul(cleared.chunks.into()));
 
-			// If still not done continue later.
-			if !(done1 && done2 && done3) {
-				defensive!(
-					"indiv-pallet-game: player_process_step2 exhausted OP_UPPER_BOUND without draining; possible cursor bug or miscalibrated weight meter"
-				);
+			// A later call continues while a map still holds entries.
+			if cleared.result == StepResult::Continue {
 				return;
 			}
 
@@ -3155,7 +3500,7 @@ pub mod pallet {
 					&player_id,
 					Player {
 						first_game: player.first_game,
-						registered: false,
+						registration: PlayerRegistration::NotRegistered,
 						sent_report: false,
 						early_attendance_enactment: None,
 						yes_person: 0,
@@ -3169,6 +3514,7 @@ pub mod pallet {
 				// The credit mask names group positions, so it is only readable through the
 				// index maps and goes with them.
 				T::NftClaimCredits::forget_player_credits(game_index, &player_id);
+				TenureClaims::<T>::remove(&player_id);
 
 				// Clean index <-> player mapping.
 				if let Some(indices) = PlayerToIndex::<T>::take(&player_id) {
@@ -3208,51 +3554,38 @@ pub mod pallet {
 
 			let rounds = game.rounds;
 			let game_index = game.index;
+			if let CancellingStep::Step1DrainShuffle = step {
+				let chunk_weight = <T as Config>::WeightInfo::process_cancelling_step_shuffle();
+				let affordable = Self::affordable_chunks(weight_meter, chunk_weight);
+				if affordable == 0 {
+					return;
+				}
+				let cleared = Self::clear_shuffle_chunks(affordable);
+				weight_meter.consume(chunk_weight.saturating_mul(cleared.chunks.into()));
+
+				// A later call continues while a shuffle map still holds entries.
+				if cleared.result == StepResult::Continue {
+					return;
+				}
+				*step = CancellingStep::Step2DrainPlayers { last_iteration: None };
+			}
+
 			let mut finished = false;
-			let mut shuffle_cursor1: Option<Vec<u8>> = None;
-			let mut shuffle_cursor2: Option<Vec<u8>> = None;
-			let mut shuffle_done1 = false;
-			let mut shuffle_done2 = false;
-			for _ in 0..OP_UPPER_BOUND {
-				match step {
-					CancellingStep::Step1DrainShuffle => {
-						if weight_meter
-							.try_consume(
-								<T as Config>::WeightInfo::process_cancelling_step_shuffle(),
-							)
-							.is_err()
-						{
-							break;
-						}
-						Self::process_cancelling_step_shuffle(
-							&mut shuffle_cursor1,
-							&mut shuffle_cursor2,
-							&mut shuffle_done1,
-							&mut shuffle_done2,
-						);
-						// Once both shuffle maps are drained, move on to draining players.
-						if shuffle_done1 && shuffle_done2 {
-							*step = CancellingStep::Step2DrainPlayers { last_iteration: None };
-						}
-					},
-					CancellingStep::Step2DrainPlayers { last_iteration } => {
-						if weight_meter
-							.try_consume(<T as Config>::WeightInfo::process_cancelling_step_player(
-								rounds as u32,
-							))
-							.is_err()
-						{
-							break;
-						}
-						finished = Self::process_cancelling_step_player(
-							game_index,
-							last_iteration,
-							rounds,
-						);
-						if finished {
-							break;
-						}
-					},
+			if let CancellingStep::Step2DrainPlayers { last_iteration } = step {
+				for _ in 0..OP_UPPER_BOUND {
+					if weight_meter
+						.try_consume(<T as Config>::WeightInfo::process_cancelling_step_player(
+							rounds as u32,
+						))
+						.is_err()
+					{
+						break;
+					}
+					finished =
+						Self::process_cancelling_step_player(game_index, last_iteration, rounds);
+					if finished {
+						break;
+					}
 				}
 			}
 
@@ -3264,105 +3597,21 @@ pub mod pallet {
 			}
 		}
 
-		/// Clear one bounded chunk from each shuffle map ([`ShuffleRecognized`]
-		/// and [`ShuffleNotRecognized`]). The caller checks `done1 && done2`
-		/// after this call to detect overall completion.
-		pub(crate) fn process_cancelling_step_shuffle(
-			cursor1: &mut Option<Vec<u8>>,
-			cursor2: &mut Option<Vec<u8>>,
-			done1: &mut bool,
-			done2: &mut bool,
-		) {
-			if !*done1 {
-				let r = ShuffleRecognized::<T>::clear(CANCELLING_SHUFFLE_CHUNK, cursor1.as_deref());
-				*cursor1 = r.maybe_cursor;
-				*done1 = cursor1.is_none();
-			}
-			if !*done2 {
-				let r =
-					ShuffleNotRecognized::<T>::clear(CANCELLING_SHUFFLE_CHUNK, cursor2.as_deref());
-				*cursor2 = r.maybe_cursor;
-				*done2 = cursor2.is_none();
-			}
-		}
-
-		/// Process the game.
-		pub(crate) fn process_game(
-			weight_meter: &mut WeightMeter,
-			n: BlockNumberFor<T>,
-			mut game: GameInfo<T::AccountId>,
-		) {
-			// We skip some block as a defense mechanism if the game process is wrongly weighted.
-			//
-			// NOTE: This only defends against faulty weight if the block number can increase when
-			// block is overweight, which is the case if we use the relay chain block number.
-			// Using the parachain block number here makes this skipping useless: if the STF is
-			// stuck then the block number doesn't increase.
-			if n % GAME_PROCESS_SKIPPED_BLOCK.into() == 0u32.into() {
-				return;
-			}
-
-			match game.state {
-				GameState::Registration { next_player_index } => {
-					if weight_meter.try_consume(<T as Config>::WeightInfo::unix_time()).is_err() {
-						return;
-					}
-					let now = T::UnixTime::now();
-					if now >= Duration::from_secs(game.registration_ends.into()) {
-						let weight = <T as Config>::WeightInfo::put_game().saturating_add(
-							<T as Config>::WeightInfo::on_game_cancelled(
-								game.airdrops_scheduled.into(),
-							),
-						);
-						if weight_meter.try_consume(weight).is_err() {
-							return;
-						}
-
-						let player_count = next_player_index;
-
-						let group_setting =
-							GroupsSetting { max_per_group: game.max_group_size, player_count };
-
-						if group_setting.acceptable_player_count::<T>() {
-							game.state = GameState::Shuffle {
-								step: ShuffleStep::Step1Insert { last_iteration: None },
-							};
-							log::trace!(
-								target: LOG_TARGET,
-								"Game shuffle started, player count: {player_count:?}",
-							);
-						} else {
-							Self::on_game_cancelled(&game);
-							game.state =
-								GameState::Cancelling { step: CancellingStep::Step1DrainShuffle };
-							log::trace!(
-								target: LOG_TARGET,
-								"Game cancelled due to unacceptable player count. player count: \
-								{player_count:?}, max group size: {:?}",
-								game.max_group_size,
-							);
-						}
-						Game::<T>::put(game);
-					}
-				},
-				GameState::Shuffle { .. } => {
-					Self::shuffles(weight_meter, game);
-				},
-				GameState::Reporting { .. } => {
-					Self::process_reporting(weight_meter);
-				},
-				GameState::PlayerProcess { step } => match step {
-					PlayerProcessStep::Step1ProcessPlayers { .. } => {
-						Self::player_process_step1(weight_meter);
-					},
-					PlayerProcessStep::Step2ClearIndices => {
-						Self::player_process_step2(weight_meter);
-					},
-				},
-				GameState::Cancelling { .. } => {
-					Self::process_cancelling(weight_meter);
-				},
-			}
+		/// Clears up to `chunks` chunks of [`CANCELLING_SHUFFLE_CHUNK`] entries from each shuffle
+		/// map ([`ShuffleRecognized`] and [`ShuffleNotRecognized`]).
+		///
+		/// Call it at most once per block. A second call in the same block walks the same keys
+		/// again, so continue a [`StepResult::Continue`] in a later block.
+		pub(crate) fn clear_shuffle_chunks(chunks: u32) -> ChunkedClear {
+			let limit = chunks.saturating_mul(CANCELLING_SHUFFLE_CHUNK);
+			ChunkedClear::from_removals(
+				&[
+					ShuffleRecognized::<T>::clear(limit, None),
+					ShuffleNotRecognized::<T>::clear(limit, None),
+				],
+				CANCELLING_SHUFFLE_CHUNK,
+				chunks,
+			)
 		}
 
 		/// The number of attestations one player is involved in over a game with these
@@ -3376,6 +3625,16 @@ pub mod pallet {
 		/// ([`Self::max_received_votes`]).
 		pub(crate) fn max_attestations(rounds: u32, max_group_size: u32) -> u32 {
 			rounds.saturating_mul(max_group_size.saturating_sub(1))
+		}
+
+		/// The most NFT claim credits one player can receive while the players of a game with
+		/// these settings are processed: their attestations plus one credit per tenure threshold.
+		///
+		/// The processing loop and [`Self::game_awaits`] use the same bound, so that the offchain
+		/// worker does not submit a `process_players` call that processes no player.
+		pub(crate) fn max_credits_per_player(rounds: u32, max_group_size: u32) -> u32 {
+			Self::max_attestations(rounds, max_group_size)
+				.saturating_add(T::MaxTenureThresholds::get())
 		}
 
 		/// Add a game to a player's attendance historical record.

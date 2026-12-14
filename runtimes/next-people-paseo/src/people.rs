@@ -18,8 +18,6 @@ use super::*;
 use assets_common::local_and_foreign_assets::TargetFromLeft;
 use codec::{Decode, Encode};
 use cumulus_primitives_core::Junction::{GeneralIndex, PalletInstance, Parachain};
-#[cfg(feature = "runtime-benchmarks")]
-use frame_support::BoundedVec;
 use frame_support::{
 	pallet_prelude::PhantomData,
 	parameter_types,
@@ -27,7 +25,7 @@ use frame_support::{
 		fungible::{HoldConsideration, ItemOf},
 		ConstU128, ConstU32, ConstU8, ConstUint, Footprint, Get, LinearStoragePrice, Randomness,
 	},
-	PalletId,
+	BoundedVec, PalletId,
 };
 #[cfg(feature = "runtime-benchmarks")]
 use indiv_support::traits::PersonalId;
@@ -41,6 +39,7 @@ use indiv_support::{
 use paseo_runtime_constants::system_parachain::{
 	NextAssetHubParaId, ASSET_HUB_ID, NEXT_ASSET_HUB_ID,
 };
+use polkadot_parachain_primitives::primitives::Sibling;
 use sp_runtime::{
 	traits::{AccountIdConversion, ConstI8, ConstU16},
 	DispatchResult, MultiSignature, MultiSigner, Percent, SaturatedConversion,
@@ -50,13 +49,14 @@ use xcm::v5::{Location, WeightLimit};
 
 use crate::{
 	parameters::{
-		AccountsApiAllowance, LiteNotificationSlotsPerPeriod, LitePersonRegistrationFee,
+		AccountsApiAllowance, LiteNotificationSlotsPerPeriod, LitePaidRegistrationPeriod,
+		LitePaidRegistrationThreshold, LitePaidRegistrationsPerPeriod, LitePersonRegistrationFee,
 		LitePersonStatementLimit, LiteStmtStoreSlotsPerPeriod,
 		LongTermStorageAllowanceForLitePeople, LongTermStorageAllowanceForPeople,
 		LongTermStorageClaimsPerPeriod, LongTermStorageCleanupLimit, LongTermStorageGraceWindow,
-		LongTermStoragePeriodDuration, NotificationAllowance, NotificationPeriodDuration,
-		NotificationSlotsPerPeriod, PeopleAirdropsPrizeSource, PersonStatementLimit,
-		StmtStoreCleanupLimit, StmtStoreGraceWindow, StmtStoreReplacementCooldown,
+		LongTermStoragePeriodDuration, MaxLitePeople, NotificationAllowance,
+		NotificationPeriodDuration, NotificationSlotsPerPeriod, PeopleAirdropsPrizeSource,
+		PersonStatementLimit, PlayerStatementLimit, StmtStoreCleanupLimit, StmtStoreGraceWindow,
 		StmtStoreSlotsPerPeriod,
 	},
 	paseo_constants::{CENTS, UNITS},
@@ -121,13 +121,16 @@ pub type RuntimeClock = Timestamp;
 pub type RuntimeClock = BenchmarkClock;
 
 // The `AccountContexts` type, which must implement `trait Contains` and return true only for the
-// contexts the runtime supports.
+// contexts the runtime supports. Every pallet configured with
+// `indiv_pallet_people::EnsurePersonalAliasInContext` needs its context here, otherwise no account
+// can be bound to an alias in that context and the pallet's person origin is unreachable.
 pub struct AccountContexts;
 impl frame_support::traits::Contains<Context> for AccountContexts {
 	fn contains(l: &Context) -> bool {
 		l == &indiv_pallet_mob_rule::MOB_CONTEXT ||
 			l == &indiv_pallet_score::Pallet::<Runtime>::score_context() ||
-			l == &indiv_pallet_resources::Pallet::<Runtime>::resources_context()
+			l == &indiv_pallet_resources::Pallet::<Runtime>::resources_context() ||
+			l == &indiv_pallet_people_airdrops::Pallet::<Runtime>::people_airdrops_context()
 	}
 }
 
@@ -201,6 +204,7 @@ parameter_types! {
 impl indiv_pallet_people::Config for Runtime {
 	type WeightInfo = weights::indiv_pallet_people::WeightInfo<Runtime>;
 	type MemberService = Members;
+	type Clock = RuntimeClock;
 	type RingExponent = MembersFlexibleRingExponent;
 	type CollectionOwner = PeopleCollectionOwner;
 	type AccountContexts = AccountContexts;
@@ -324,15 +328,17 @@ pub mod benchmark_utils {
 			pallet_timestamp::Now::<Runtime>::put(now.as_millis() as u64);
 		}
 
+		/// Signs with sr25519 through the host keystore. The fixed seed derives the same key on
+		/// every call, so a benchmark that signs after looking up the account signs for that
+		/// account.
 		fn sign_message(message: &[u8]) -> (sp_runtime::AccountId32, MultiSignature) {
-			use sp_core::Pair;
+			use sp_io::crypto::{sr25519_generate, sr25519_sign};
 			use sp_runtime::traits::IdentifyAccount;
-			let entropy = [1u8; 32];
-			let pair = sp_core::ed25519::Pair::from_seed(&entropy);
-			let account = pair.public().into_account().into();
-			let secret = ed25519_zebra::SigningKey::from(entropy);
-			let signature = sp_core::ed25519::Signature::from_raw(secret.sign(message).into());
-			(account, signature.into())
+			let public = sr25519_generate(0.into(), Some(b"//ResourcesBenchHelper".to_vec()));
+			let account = sp_runtime::MultiSigner::Sr25519(public).into_account();
+			let signature = sr25519_sign(0.into(), &public, message)
+				.expect("the benchmark keystore signs with a key it generated; qed");
+			(account, MultiSignature::Sr25519(signature))
 		}
 	}
 
@@ -380,7 +386,7 @@ pub mod benchmark_utils {
 		}
 
 		fn setup_ring_roots(count: u32) {
-			use indiv_support::traits::Identifier;
+			use indiv_support::traits::{Identifier, RingExponent, RingMode};
 			use verifiable::ring::RingDomainSize;
 
 			// Creating a valid intermediate and root using the smallest domain size.
@@ -407,6 +413,19 @@ pub mod benchmark_utils {
 				<Runtime as indiv_pallet_members_notifier::Config>::MaxCollections::get();
 			for coll in 0..max_collections {
 				let identifier = test_identifier(coll);
+				// `RingRootsProvider` reports no roots for an identifier without a collection.
+				indiv_pallet_members::Collections::<Runtime>::insert(
+					identifier,
+					indiv_pallet_members::types::CollectionInfo {
+						owner: indiv_pallet_members::types::CollectionOwner::External(
+							PeopleCollectionOwner::get(),
+						),
+						mode: RingMode::Flexible,
+						// `R2e9` has the `Domain11` domain of the roots below.
+						ring_size: RingExponent::R2e9,
+						self_inclusion_delay: None,
+					},
+				);
 				for i in 0..count {
 					let ring_root = indiv_pallet_members::RingRoot::<Runtime> {
 						root: root.clone(),
@@ -605,16 +624,26 @@ impl indiv_pallet_score::Config for Runtime {
 }
 
 parameter_types! {
+	/// The hold reason of [`V2PlayDeposit`].
 	pub const PlayDepositReason: RuntimeHoldReason =
 		RuntimeHoldReason::Game(indiv_pallet_game::HoldReason::PlayDeposit);
-	pub const PlayDepositDefault: Balance = 2 * UNITS;
-	// TODO(paritytech/individuality#1124): find a reasonable value.
-	pub PlayerStatementLimit: StatementAllowance = StatementAllowance {
+	pub GameAirdropSource: AccountId = PalletId(*b"pop/gads").into_account_truncating();
+	/// The player allowance before `PlayerStatementLimit` became a dynamic parameter.
+	pub PlayerStatementLimitBeforeV2: StatementAllowance = StatementAllowance {
 		max_size: 1_000_000,
 		max_count: 1_000_000,
 	};
-	pub GameAirdropSource: AccountId = PalletId(*b"pop/gads").into_account_truncating();
 }
+
+/// The play deposit of storage version 2 of the game, which the game's migration to version 3
+/// releases.
+pub type V2PlayDeposit = HoldConsideration<
+	AccountId,
+	Balances,
+	PlayDepositReason,
+	sp_runtime::traits::Identity,
+	Balance,
+>;
 
 impl indiv_pallet_game::Config for Runtime {
 	const TESTNET: bool = true;
@@ -634,29 +663,24 @@ impl indiv_pallet_game::Config for Runtime {
 	#[cfg(feature = "runtime-benchmarks")]
 	type MaxRounds = ConstU32<10>;
 	type ManagerOrigin = EnsureRoot<Self::AccountId>;
-	type InviteIssuer = EnsureRoot<Self::AccountId>;
 	type EnsureLiteAlias = indiv_pallet_people_lite::EnsureLiteAliasInContext<Runtime>;
 	type NonPlayingKickoutTime = ConstU32<{ 90 * DAYS }>;
-	type NativeFungible = Balances;
-	type PlayDeposit = HoldConsideration<
-		AccountId,
-		Balances,
-		PlayDepositReason,
-		sp_runtime::traits::Identity,
-		Balance,
-	>;
-	type DefaultPlayDeposit = PlayDepositDefault;
-	type TicketSignature = MultiSignature;
 	type MaxGameSchedules = ConstU32<12>;
 	type MaxAttendanceHistoryDepth = ConstU32<12>;
 	type NftClaimCredits = NftCredits;
+	type MaxTenureThresholds = MaxTenureThresholds;
+	type DefaultTenureThresholds = DefaultTenureThresholds;
 	type DefaultPhaseDurations = GamePhaseDurations;
+	// Two 24-second jumps of the block timestamp. That covers the fewest steps a phase needs:
+	// `end_registration` then one `advance_shuffle` for the shuffle, `end_reporting` then two
+	// `process_players` for the player process.
+	type MinStepPhaseDuration = ConstU32<{ 2 * (SLOT_DURATION / 1_000) as u32 }>;
 	type AccountSignature = Signature;
 	type PlayerStatementLimit = PlayerStatementLimit;
 	type PeopleVoteWeight = ConstUint<2>;
 	type CandidateVoteWeight = ConstUint<1>;
 	// This is for the testnet, the value must be at least 2 in production.
-	type MinGroupSize = ConstUint<0>;
+	type MinGroupSize = ConstUint<1>;
 	type AirdropAssetId = <Runtime as pallet_assets::Config>::AssetId;
 	type AirdropAssetBalance = Balance;
 	type Airdrop = Airdrop;
@@ -672,6 +696,12 @@ pub struct NftCreditsBenchmarkHelper;
 
 #[cfg(feature = "runtime-benchmarks")]
 impl indiv_pallet_nft_credits::benchmarking::BenchmarkHelper for NftCreditsBenchmarkHelper {
+	fn set_unix_time(secs: u64) {
+		// `pallet_timestamp` holds the clock in milliseconds, and its `set` is an inherent, so this
+		// writes the value straight to storage.
+		pallet_timestamp::Now::<Runtime>::put(secs.saturating_mul(1_000));
+	}
+
 	fn open_nft_claims_channel(max_message_size: u32) {
 		use cumulus_pallet_parachain_system::RelevantMessagingState;
 		use cumulus_primitives_core::relay_chain::AbridgedHrmpChannel;
@@ -702,63 +732,99 @@ impl indiv_pallet_nft_credits::benchmarking::BenchmarkHelper for NftCreditsBench
 
 impl indiv_pallet_nft_credits::Config for Runtime {
 	type WeightInfo = weights::indiv_pallet_nft_credits::WeightInfo<Runtime>;
-	// Sized above what one block can award, so no `report` awards a credit the block has no room
-	// for, which would be committed to no root and lost. A worst-case report awards
-	// `(MaxGroupSize - 1) * MaxRounds = 15` credits and is charged the awards entry's
-	// `MaxEncodedLen` of `2 + 65 * MaxCreditsPerBlock` bytes, so at 1200 about 65 reports fit the
-	// 7,864,320-byte `Normal` proof budget, awarding 975 credits together. The game pallet's
-	// `integrity_test` recomputes that floor from the block limits and the generated `report`
-	// weight, so a value below it fails `runtime_integrity_tests`.
-	//
-	// The remaining fifth is margin against a regeneration that makes a report cheaper, fitting
-	// more per block and lifting the floor. It is cheap, since the charge that buys it lowers the
-	// floor in turn: at 1080 the floor was 1050, thin enough that any regeneration would have
-	// moved it past.
-	type MaxCreditsPerBlock = ConstU32<1200>;
 	type XcmRouter = crate::xcm_config::XcmRouter;
 	type NftClaimsParaId = NextAssetHubParaId;
 	// Matches the `NftClaims` index in next-asset-hub-paseo's `construct_runtime!`.
 	type NftClaimsPalletIndex = ConstU8<96>;
 	type ChannelInfo = ParachainSystem;
 	// One tree per block at most, and the offchain worker ships them every block, so the queue
-	// only fills while delivery to Asset Hub is down. Matched to `MaxRetainedAwardBlocks`, which
-	// counts the same award blocks: the oldest tree still queued is then one whose awards are
-	// also still in state, so a delivery that outlasts the outage needs no proof rebuilt from
-	// events. Eight full messages drain it.
+	// only fills while delivery to Asset Hub is down. Far fewer blocks than `AwardRetentionTtl`
+	// retains, so the oldest queued tree is one whose awards are still in state and a delivery that
+	// outlasts an outage needs no proof rebuilt from events. Eight full messages drain it. A
+	// `replay_credit_trees` during the outage breaks that: its tree is claimable on Asset Hub while
+	// the delivery is still queued here, so the last claim there asks for a deletion this entry
+	// then cannot deliver.
 	//
-	// An entry is 12 bytes and the queue is read at the value's `MaxEncodedLen`, so
-	// `authorize_send_credit_trees` pays about 3 KB of the `Normal` proof budget for it. A tree
-	// past the bound is dropped from delivery, not lost: its root stays on chain for
-	// `replay_credit_trees`.
+	// An entry is 12 bytes, read at the value's `MaxEncodedLen`, so
+	// `authorize_send_credit_trees` pays about 3 KB of the `Normal` proof budget.
 	type MaxQueuedCreditTrees = ConstU32<256>;
 	type MaxCreditTreesPerMessage = ConstU32<32>;
 	type ReplayCooldownSeconds = ConstU64<60>;
 	type NftClaimsRemoteWeight = NftClaimsRemoteWeight;
-	// Entries are the distinct blocks a claimant was awarded in, not a window of consecutive
-	// ones, so the bound counts games rather than time. One game awards a claimant at most
-	// `(MaxGroupSize - 1) * MaxRounds = 15` credits, one per co-player that reported `Person`
-	// on them, plus the attendance backfill, which awards the rest in a single call. Those
-	// land in 16 distinct blocks only if no two reports ever share one, out of the 300 blocks
-	// the 10-minute reporting phase spans; reports cluster, so a few per game is the norm.
+	// Entries are the tree blocks that hold a claimant's credits, so the bound counts games rather
+	// than time. A game puts a claimant's credits in at most 19 blocks: 15 for reports and up to
+	// two each for the attendance backfill and the tenure claim, whose credits can spill into the
+	// next block's buffer. At one game a week `AwardRetentionTtl` spans about 13 games, so the
+	// worst case is 247 blocks. The list costs 1 KB at this bound.
 	//
-	// A game cycle runs 17.5 minutes, so back to back games fill this in about two hours at
-	// the usual few entries each, and in two games if both hit the worst case. That is the
-	// intended horizon: the index is a lookup aid for trees recent enough to still be worth
-	// minting against, not a record for the chain's lifetime, and the oldest block drops out
-	// once it is full.
-	type MaxCreditBlocksPerClaimant = ConstU32<32>;
-	// The window in which a claim is provable from state alone, counted in award blocks. Reports
-	// cluster inside a game's 10-minute reporting phase, so a game contributes a few dozen award
-	// blocks and this covers several games, well past the two hours the per-claimant index spans.
-	//
-	// It is also the state the chain carries for them: at most this many entries of
-	// `MaxCreditsPerBlock` awards, an award being 65 bytes, so about 17 MB were every retained
-	// block saturated, and proportional to the mints actually outstanding otherwise. A block that
-	// drops out delays no mint, its root staying on chain, but its awards then have to come from
-	// the block's events.
-	type MaxRetainedAwardBlocks = ConstU32<256>;
+	// Being a count, the window shortens as games run more often. Governance sets the schedule and
+	// `new_game` only refuses a concurrent game, so back-to-back games would fill this in a day.
+	type MaxCreditBlocksPerClaimant = ConstU32<256>;
+	// The claims chain's own deadline, which is what the two have to agree on. What it costs this
+	// chain follows participation rather than a constant: a player earns at most
+	// `(MaxGroupSize - 1) * MaxRounds = 15` report credits and one tenure credit per
+	// `MaxTenureThresholds` entry a game, so at one game a week 90 days is about 299 credits,
+	// or 19 KB at 65 bytes an award. Retaining personhood needs one game per
+	// `NonPlayingKickoutTime` and costs a fraction of that.
+	type AwardRetentionTtl = ClaimsChainTreeTtl;
+	type EnsureClaimsChainOrigin = EnsureClaimsChainSibling;
+	// At least the claims pallet's `MaxTreeDeletionsPerMessage`. A larger message fails to decode
+	// here, and the root TTL then removes the roots its deletions named.
+	type MaxTreeDeletionsPerMessage = ConstU32<64>;
+	type ClaimsChainTreeTtl = ClaimsChainTreeTtl;
+	// One block records at most one root, so a day holds 43200 at 2 seconds a block, which 64 per
+	// block clears in about 20 minutes. The root TTL is the longer of the two, so a sweep only
+	// removes roots the claims chain has given up on, with a month of slack for a backlog.
+	type MaxRootsPerSweep = ConstU32<64>;
+	// A tree block's awards are `CHUNKS_PER_TREE` keys, each charged at a full chunk, so one block
+	// costs about 290 KB of the proof budget and eight of them about half of it. The
+	// `integrity_test` is what holds this to the budget. A block records at most one tree block, so
+	// a call per block removes them eight times faster than they are made.
+	type MaxAwardBlocksPerSweep = ConstU32<8>;
 	#[cfg(feature = "runtime-benchmarks")]
 	type BenchmarkHelper = NftCreditsBenchmarkHelper;
+}
+
+parameter_types! {
+	/// The claims chain's `TreeTtl`, duplicated here. The root TTL this chain sweeps by is
+	/// `ROOT_TTL_GRACE` past it, so a root outlives the tree built from it.
+	///
+	/// Keep it in step with `CreditTreeTtl` in next-asset-hub-paseo. A value below the real one keeps
+	/// roots for less time than the claims chain gives a claimant, which strands credits inside their
+	/// deadline. A value above it keeps roots after the last credit has expired.
+	pub const ClaimsChainTreeTtl: u64 = 90 * 24 * 60 * 60;
+	/// The tenure credits a player earns in one game at most. Each takes a credit slot after the
+	/// game's 18 report slots, out of the 128 a claimant has per game.
+	pub const MaxTenureThresholds: u32 = 8;
+	/// Thresholds at 0, 1, 2, 4, 8 and 13 games attended while recognised. A player earns one
+	/// tenure credit per game for each threshold their tenure reaches. Every player reaches the
+	/// first, and a person earns 6 credits a game from 13 games on.
+	pub DefaultTenureThresholds: BoundedVec<indiv_pallet_game::GamesAttended, MaxTenureThresholds> =
+		BoundedVec::truncate_from(vec![0, 1, 2, 4, 8, 13]);
+}
+
+/// Origin check for the parachain the credit trees are delivered to. Only that chain may name the
+/// roots this chain deletes.
+///
+/// Any origin that passes this check can strand a credit, so it accepts that one chain, not
+/// siblings in general.
+pub struct EnsureClaimsChainSibling;
+impl frame_support::traits::EnsureOrigin<RuntimeOrigin> for EnsureClaimsChainSibling {
+	type Success = ();
+
+	fn try_origin(o: RuntimeOrigin) -> Result<Self::Success, RuntimeOrigin> {
+		let claims_chain = <Runtime as indiv_pallet_nft_credits::Config>::NftClaimsParaId::get();
+		match o.clone().into() {
+			Ok(cumulus_pallet_xcm::Origin::SiblingParachain(id)) if id == claims_chain => Ok(()),
+			_ => Err(o),
+		}
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn try_successful_origin() -> Result<RuntimeOrigin, ()> {
+		let claims_chain = <Runtime as indiv_pallet_nft_credits::Config>::NftClaimsParaId::get();
+		Ok(cumulus_pallet_xcm::Origin::SiblingParachain(claims_chain).into())
+	}
 }
 
 parameter_types! {
@@ -776,7 +842,7 @@ impl indiv_pallet_honour::benchmarking::BenchmarkHelper<Runtime> for HonourBench
 	}
 
 	fn seed_and_create_proof(
-		vote: &indiv_pallet_honour::VoteData,
+		contexts: &[Context],
 		message: &[u8],
 	) -> indiv_pallet_honour::RingProofOf<Runtime> {
 		use alloc::{vec, vec::Vec};
@@ -800,8 +866,9 @@ impl indiv_pallet_honour::benchmarking::BenchmarkHelper<Runtime> for HonourBench
 		)
 		.expect("benchmark: people collection must be created");
 
-		let secret =
-			BandersnatchVrfVerifiable::new_secret(sp_core::twox_256(b"honour-bench-voter"));
+		let secret = BandersnatchVrfVerifiable::new_secret(sp_crypto_hashing::twox_256(
+			b"honour-bench-voter",
+		));
 		let member = BandersnatchVrfVerifiable::member_from_secret(&secret);
 
 		Members::add_members(indiv_pallet_people::PEOPLE_MEMBER_IDENTIFIER, vec![member])
@@ -821,7 +888,6 @@ impl indiv_pallet_honour::benchmarking::BenchmarkHelper<Runtime> for HonourBench
 		let commitment = BandersnatchVrfVerifiable::open(domain, &member, ring_members.into_iter())
 			.expect("benchmark: commitment must open");
 
-		let contexts = vote.get_contexts();
 		let contexts: Vec<&[u8]> = contexts.iter().map(|c| &c[..]).collect();
 		let (proof, _) = BandersnatchVrfVerifiable::create_multi_context(
 			commitment, &secret, &contexts, message,
@@ -848,6 +914,7 @@ parameter_types! {
 impl indiv_pallet_airdrop::Config for Runtime {
 	type WeightInfo = weights::indiv_pallet_airdrop::WeightInfo<Runtime>;
 	type MemberService = Members;
+	type Suffix = NetworkSuffix;
 	type Fungibles = AssetsWithHolder;
 	type ManagerOrigin = EnsureRoot<Self::AccountId>;
 	type PalletId = AirdropPalletId;
@@ -1044,6 +1111,7 @@ impl indiv_pallet_people_airdrops::benchmarking::BenchmarkHelper<Runtime>
 				Assets::mint_into(asset_id.clone(), source, BENCH_PRIZE)
 					.expect("fund prize source");
 				indiv_pallet_people_airdrops::AirdropEventInfoOf::<Runtime> {
+					product_name: Default::default(),
 					prize: indiv_pallet_airdrop::types::AirdropPrize {
 						asset_id,
 						asset_amount: BENCH_PRIZE,
@@ -1125,25 +1193,18 @@ impl GamePalletBenchmarkHelper {
 impl
 	indiv_pallet_game::BenchmarkHelper<
 		Signature,
-		MultiSignature,
-		AccountId,
 		AccountId,
 		<Runtime as pallet_assets::Config>::AssetId,
 	> for GamePalletBenchmarkHelper
 {
+	type V2PlayDepositFootprint = Balance;
+	type V2PlayDeposit = V2PlayDeposit;
+
 	fn create_account(seed: u64) -> AccountId {
 		Self::create_account_id(seed)
 	}
 
 	fn sign_account(seed: u64, msg: &[u8]) -> Signature {
-		Self::sign(seed, msg)
-	}
-
-	fn create_ticket(seed: u64) -> AccountId {
-		Self::create_account_id(seed)
-	}
-
-	fn sign_ticket(seed: u64, msg: &[u8]) -> MultiSignature {
 		Self::sign(seed, msg)
 	}
 
@@ -1154,12 +1215,6 @@ impl
 	fn set_time(now: core::time::Duration) {
 		// We don't call `set_timestamp` directly because it triggers checks such as aura slot
 		pallet_timestamp::Now::<Runtime>::put(now.as_millis() as u64);
-	}
-
-	fn fund_account(acc: AccountId) {
-		use frame_support::traits::Currency;
-		let balance = 1_000_000_000_000_000u128;
-		let _ = Balances::make_free_balance_be(&acc, balance);
 	}
 
 	fn airdrop_asset_id() -> <Runtime as pallet_assets::Config>::AssetId {
@@ -1252,6 +1307,11 @@ impl indiv_pallet_people_lite::Config for Runtime {
 	type Currency = Balances;
 	type PotId = LitePeoplePotId;
 	type RegistrationFee = LitePersonRegistrationFee;
+	type MaxLitePeople = MaxLitePeople;
+	type Clock = RuntimeClock;
+	type PaidRegistrationThreshold = LitePaidRegistrationThreshold;
+	type PaidRegistrationPeriod = LitePaidRegistrationPeriod;
+	type PaidRegistrationsPerPeriod = LitePaidRegistrationsPerPeriod;
 	type Suffix = NetworkSuffix;
 	type AttestationAllowanceManager = EnsureRoot<Self::AccountId>;
 	type MemberService = Members;
@@ -1266,23 +1326,19 @@ impl indiv_pallet_people_lite::Config for Runtime {
 }
 
 parameter_types! {
-	pub const MinUsernameLength: u32 = 6;
 	pub const PersonAuthDuration: u32 = 2 * 24 * 60 * 60; // 2 days
 	pub const MinPersonAuthUpdateInterval: u32 = 24 * 60 * 60; // 1 day
-	pub const MaxReservationQueueLength: u32 = 10;
 }
 
 impl indiv_pallet_resources::Config for Runtime {
 	type WeightInfo = weights::indiv_pallet_resources::WeightInfo<Runtime>;
 	type Suffix = NetworkSuffix;
 	type MemberService = Members;
-	type MinUsernameLength = MinUsernameLength;
 	type PersonAuthDuration = PersonAuthDuration;
 	type AccountsApiAllowance = AccountsApiAllowance;
 	type StmtStoreSlotsPerPeriod = StmtStoreSlotsPerPeriod;
 	type LiteStmtStoreSlotsPerPeriod = LiteStmtStoreSlotsPerPeriod;
 	type StmtStoreCleanupLimit = StmtStoreCleanupLimit;
-	type StmtStoreReplacementCooldown = StmtStoreReplacementCooldown;
 	type StmtStoreGraceWindow = StmtStoreGraceWindow;
 	type NotificationAllowance = NotificationAllowance;
 	type NotificationSlotsPerPeriod = NotificationSlotsPerPeriod;
@@ -1294,10 +1350,9 @@ impl indiv_pallet_resources::Config for Runtime {
 	type EnsureLitePerson = indiv_pallet_people_lite::EnsureLitePerson<Runtime>;
 	type Clock = RuntimeClock;
 	type OffchainSignature = Signature;
+	type OnStmtStoreSlotCleared = ClearStmtStoreHolderUsage;
 	type LitePersonStatementLimit = LitePersonStatementLimit;
 	type PersonStatementLimit = PersonStatementLimit;
-	type MaxReservationQueueLength = MaxReservationQueueLength;
-	type ManagerOrigin = EnsureRoot<AccountId>;
 	type LongTermStoragePeriodDuration = LongTermStoragePeriodDuration;
 	type LongTermStorageGraceWindow = LongTermStorageGraceWindow;
 	type LongTermStorageClaimsPerPeriod = LongTermStorageClaimsPerPeriod;
@@ -1472,7 +1527,7 @@ impl indiv_pallet_coinage::BenchmarkHelper<Runtime> for CoinageBenchHelper {
 		let ring_exponent = <Runtime as indiv_pallet_people::Config>::RingExponent::get();
 		indiv_pallet_members::Pallet::<Runtime>::initialize_chunks(ring_exponent);
 
-		let entropy = sp_core::twox_256(b"people_for_coinage:42");
+		let entropy = sp_crypto_hashing::twox_256(b"people_for_coinage:42");
 		let secret = BandersnatchVrfVerifiable::new_secret(entropy);
 		let member = BandersnatchVrfVerifiable::member_from_secret(&secret);
 
@@ -1648,14 +1703,20 @@ impl indiv_pallet_coinage::Config for Runtime {
 	type CoinFailureLockPeriod = ConstU64<60>;
 }
 
-/// Origin check that validates the caller is a sibling parachain and extracts its `ParaId`.
+/// Resolves the `ParaId` of a sibling parachain from its native origin or its signed sovereign
+/// account. A `Transact` with `OriginKind::SovereignAccount`, which `MembersSubscriber` sends,
+/// arrives as the signed sovereign account.
 pub struct EnsureSiblingParachain;
 impl frame_support::traits::EnsureOrigin<RuntimeOrigin> for EnsureSiblingParachain {
 	type Success = cumulus_primitives_core::ParaId;
 
 	fn try_origin(o: RuntimeOrigin) -> Result<Self::Success, RuntimeOrigin> {
+		if let Ok(cumulus_pallet_xcm::Origin::SiblingParachain(id)) = o.clone().into() {
+			return Ok(id);
+		}
 		match o.clone().into() {
-			Ok(cumulus_pallet_xcm::Origin::SiblingParachain(id)) => Ok(id),
+			Ok(frame_system::RawOrigin::Signed(who)) =>
+				Sibling::try_from_account(&who).map(Into::into).ok_or(o),
 			_ => Err(o),
 		}
 	}
@@ -1681,7 +1742,7 @@ impl indiv_pallet_members_notifier::Config for Runtime {
 	type MaxCollections = ConstU32<100>;
 	type UpdateTriggerBlocks = ConstU32<1>;
 	type UpdateTriggerThreshold = ConstU32<1>;
-	type RequestReplayRemoteWeight = ConstantWeight;
+	type RequestReplayRemoteWeight = MembersReplayRemoteWeight;
 	type OffchainWorkerInterval = ConstU32<1>;
 	type StuckBatchTimeout = ConstU32<100>;
 	type ReplayCooldownSeconds = ConstU64<60>;
@@ -1690,13 +1751,13 @@ impl indiv_pallet_members_notifier::Config for Runtime {
 }
 
 parameter_types! {
-	pub ConstantWeight: Weight = Weight::from_parts(10_000, 0);
-}
-
-parameter_types! {
-	pub AssetHubSubscriptionWhitelist:
-		alloc::vec::Vec<indiv_pallet_members_notifier::GenesisWhitelistEntry> =
-			asset_hub_subscription_whitelist();
+	/// Marginal cost of one ring root in a `process_ring_updates` batch on the subscriber chain.
+	/// `request_replay` charges it per requested index. It excludes the fixed cost of a batch.
+	///
+	/// Derived from the `process_ring_updates` weight on Asset Hub: the per-update execution term,
+	/// one `RingRoots` read and write, and the per-update proof size. Rounded up. Re-derive it
+	/// whenever the subscriber chain's `indiv_pallet_members_subscriber` weights are regenerated.
+	pub MembersReplayRemoteWeight: Weight = Weight::from_parts(1_350_000_000, 3_500);
 }
 
 /// Pallet index of `MembersSubscriber` in next-asset-hub-paseo's `construct_runtime!`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Grants DIM1 (ProofOfInk) and DIM2 (Game) invites to the attestation account.
+# Grants DIM1 (ProofOfInk) invites to the attestation account.
 set -euo pipefail
 source ./load-config.sh
 
@@ -20,4 +20,3 @@ setup_invites() {
 }
 
 setup_invites ProofOfInk "$DIM1_INVITES"
-setup_invites Game "$DIM2_INVITES"

@@ -14,7 +14,7 @@ default:
 
 # ---- network harness (zombienet/ — bash) ----
 
-# build/download the pinned node binaries into .tools/ (first run builds polkadot ~30-60 min)
+# build/download the pinned node binaries into .tools/ (first run builds polkadot ~15-30 min)
 install-binaries:
     "{{zn}}/scripts/00-install-binaries.sh"
 
@@ -46,7 +46,7 @@ spawn-snap:
 fetch-snapshot:
     "{{zn}}/scripts/07-fetch-snapshot.sh"
 
-# remove .tools/bin + .tools/cache (multi-GB; restore with `just install-binaries`, ~30–60 min cold)
+# remove .tools/bin + .tools/cache (multi-GB; restore with `just install-binaries`, ~15-30 min cold)
 clean-binaries:
     rm -rf "{{zn}}/.tools/bin" "{{zn}}/.tools/cache"
     @echo "removed .tools/bin and .tools/cache. Run 'just install-binaries' to restore."

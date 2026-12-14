@@ -34,6 +34,7 @@ indiv-pallet-network-suffix = { workspace = true }
 indiv-pallet-nft-claims = { workspace = true }
 indiv-pallet-origin-restriction = { workspace = true }
 indiv-pallet-pgas = { workspace = true }
+indiv-pallet-scarcity = { workspace = true }
 indiv-precompile-nft-claims = { workspace = true }
 indiv-precompile-personhood = { workspace = true }
 indiv-precompile-scarcity = { workspace = true }
@@ -74,12 +75,12 @@ pallet-message-queue = { workspace = true }
 pallet-multi-asset-bounties = { workspace = true }
 pallet-multisig = { workspace = true }
 pallet-nfts = { workspace = true }
-pallet-scarcity = { workspace = true }
 pallet-nfts-runtime-api = { workspace = true }
 pallet-parameters = { workspace = true }
 pallet-pgas-allowance = { workspace = true }
 pallet-preimage = { workspace = true }
 pallet-proxy = { workspace = true }
+pallet-psm = { workspace = true }
 pallet-referenda = { workspace = true }
 pallet-scheduler = { workspace = true }
 pallet-migrations = { workspace = true }
@@ -100,6 +101,7 @@ pallet-treasury = { workspace = true }
 pallet-uniques = { workspace = true }
 pallet-utility = { workspace = true }
 pallet-vesting = { workspace = true }
+pallet-verify-signature = { workspace = true }
 pallet-whitelist = { workspace = true }
 sp-api = { workspace = true }
 sp-arithmetic = { workspace = true }
@@ -169,6 +171,7 @@ snowbridge-runtime-common = { workspace = true }
 approx = { workspace = true }
 asset-test-utils = { workspace = true }
 binary-merkle-tree = { workspace = true, features = ["std"] }
+frame-metadata = { workspace = true, features = ["std"] }
 pallet-revive-fixtures = { workspace = true }
 parachains-runtimes-test-utils = { workspace = true }
 sp-keyring = { workspace = true }
@@ -183,6 +186,7 @@ default = ["std"]
 paseo-ahm = [
 ]
 runtime-benchmarks = [
+	"asset-test-utils/runtime-benchmarks",
 	"assets-common/runtime-benchmarks",
 	"bp-asset-hub-paseo/runtime-benchmarks",
 	"bp-bridge-hub-paseo/runtime-benchmarks",
@@ -204,6 +208,7 @@ runtime-benchmarks = [
 	"indiv-pallet-nft-claims/runtime-benchmarks",
 	"indiv-pallet-origin-restriction/runtime-benchmarks",
 	"indiv-pallet-pgas/runtime-benchmarks",
+	"indiv-pallet-scarcity/runtime-benchmarks",
 	"indiv-precompile-nft-claims/runtime-benchmarks",
 	"indiv-precompile-personhood/runtime-benchmarks",
 	"indiv-precompile-scarcity/runtime-benchmarks",
@@ -237,9 +242,9 @@ runtime-benchmarks = [
 	"pallet-pgas-allowance/runtime-benchmarks",
 	"pallet-preimage/runtime-benchmarks",
 	"pallet-proxy/runtime-benchmarks",
+	"pallet-psm/runtime-benchmarks",
 	"pallet-referenda/runtime-benchmarks",
 	"pallet-revive/runtime-benchmarks",
-	"pallet-scarcity/runtime-benchmarks",
 	"pallet-scheduler/runtime-benchmarks",
 	"pallet-session/runtime-benchmarks",
 	"pallet-staking-async-rc-client/runtime-benchmarks",
@@ -252,6 +257,7 @@ runtime-benchmarks = [
 	"pallet-treasury/runtime-benchmarks",
 	"pallet-uniques/runtime-benchmarks",
 	"pallet-utility/runtime-benchmarks",
+	"pallet-verify-signature/runtime-benchmarks",
 	"pallet-vesting/runtime-benchmarks",
 	"pallet-whitelist/runtime-benchmarks",
 	"pallet-xcm-benchmarks/runtime-benchmarks",
@@ -259,6 +265,7 @@ runtime-benchmarks = [
 	"pallet-xcm-precompiles/runtime-benchmarks",
 	"pallet-xcm/runtime-benchmarks",
 	"parachains-common/runtime-benchmarks",
+	"parachains-runtimes-test-utils/runtime-benchmarks",
 	"paseo-runtime-constants/runtime-benchmarks",
 	"polkadot-parachain-primitives/runtime-benchmarks",
 	"polkadot-primitives/runtime-benchmarks",
@@ -297,6 +304,7 @@ try-runtime = [
 	"indiv-pallet-nft-claims/try-runtime",
 	"indiv-pallet-origin-restriction/try-runtime",
 	"indiv-pallet-pgas/try-runtime",
+	"indiv-pallet-scarcity/try-runtime",
 	"indiv-precompile-nft-claims/try-runtime",
 	"indiv-precompile-personhood/try-runtime",
 	"indiv-precompile-scarcity/try-runtime",
@@ -329,9 +337,9 @@ try-runtime = [
 	"pallet-pgas-allowance/try-runtime",
 	"pallet-preimage/try-runtime",
 	"pallet-proxy/try-runtime",
+	"pallet-psm/try-runtime",
 	"pallet-referenda/try-runtime",
 	"pallet-revive/try-runtime",
-	"pallet-scarcity/try-runtime",
 	"pallet-scheduler/try-runtime",
 	"pallet-session/try-runtime",
 	"pallet-staking-async-rc-client/try-runtime",
@@ -344,6 +352,7 @@ try-runtime = [
 	"pallet-treasury/try-runtime",
 	"pallet-uniques/try-runtime",
 	"pallet-utility/try-runtime",
+	"pallet-verify-signature/try-runtime",
 	"pallet-vesting/try-runtime",
 	"pallet-whitelist/try-runtime",
 	"pallet-xcm-bridge-hub-router/try-runtime",
@@ -351,6 +360,7 @@ try-runtime = [
 	"pallet-xcm/try-runtime",
 	"parachain-info/try-runtime",
 	"parachains-common/try-runtime",
+	"parachains-runtimes-test-utils/try-runtime",
 	"polkadot-runtime-common/try-runtime",
 	"snowbridge-inbound-queue-primitives/try-runtime",
 	"snowbridge-pallet-system-frontend/try-runtime",
@@ -381,6 +391,7 @@ std = [
 	"frame-election-provider-support/std",
 	"frame-executive/std",
 	"frame-metadata-hash-extension/std",
+	"frame-metadata/std",
 	"frame-support/std",
 	"frame-system-benchmarking?/std",
 	"frame-system-rpc-runtime-api/std",
@@ -393,6 +404,7 @@ std = [
 	"indiv-pallet-nft-claims/std",
 	"indiv-pallet-origin-restriction/std",
 	"indiv-pallet-pgas/std",
+	"indiv-pallet-scarcity/std",
 	"indiv-precompile-nft-claims/std",
 	"indiv-precompile-personhood/std",
 	"indiv-precompile-scarcity/std",
@@ -430,9 +442,9 @@ std = [
 	"pallet-pgas-allowance/std",
 	"pallet-preimage/std",
 	"pallet-proxy/std",
+	"pallet-psm/std",
 	"pallet-referenda/std",
 	"pallet-revive/std",
-	"pallet-scarcity/std",
 	"pallet-scheduler/std",
 	"pallet-session/std",
 	"pallet-staking-async-rc-client/std",
@@ -447,6 +459,7 @@ std = [
 	"pallet-treasury/std",
 	"pallet-uniques/std",
 	"pallet-utility/std",
+	"pallet-verify-signature/std",
 	"pallet-vesting/std",
 	"pallet-whitelist/std",
 	"pallet-xcm-benchmarks?/std",
@@ -499,6 +512,12 @@ std = [
 	"xcm-runtime-apis/std",
 	"xcm/std",
 ]
+
+# Build the ring VRF suite with the RFC-163 EC host functions instead of the default
+# in-runtime arkworks code. A runtime built with this only runs on validators that
+# expose those host functions (executor param `EccRfc163`). Weights in this repository
+# are measured against the default in-runtime backend.
+ec-crypto-hostcalls = ["indiv-support/ec-crypto-hostcalls"]
 
 # Enable metadata hash generation at compile time for the `CheckMetadataHash` extension.
 metadata-hash = ["substrate-wasm-builder?/metadata-hash"]

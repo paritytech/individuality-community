@@ -90,14 +90,10 @@ mv "$SPECS/ah-local.json.tmp" "$SPECS/ah-local.json"
 
 # Prebuild raw specs so zombienet doesn't try to derive both parachains from the
 # same generic `custom` staging path.
-polkadot-omni-node build-spec \
-	--chain "$SPECS/people-local.json" \
-	--disable-default-bootnode \
-	--raw > "$SPECS/people-local.raw.json"
+polkadot-omni-node chain-spec-builder -c "$SPECS/people-local.raw.json" \
+	convert-to-raw "$SPECS/people-local.json"
 
-polkadot-omni-node build-spec \
-	--chain "$SPECS/ah-local.json" \
-	--disable-default-bootnode \
-	--raw > "$SPECS/ah-local.raw.json"
+polkadot-omni-node chain-spec-builder -c "$SPECS/ah-local.raw.json" \
+	convert-to-raw "$SPECS/ah-local.json"
 
 echo "wrote $SPECS/people-local.json, $SPECS/people-local.raw.json, $SPECS/ah-local.json, and $SPECS/ah-local.raw.json"

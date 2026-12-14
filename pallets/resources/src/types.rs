@@ -20,6 +20,7 @@ use super::*;
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use frame_support::{CloneNoBound, DebugNoBound, EqNoBound, PartialEqNoBound};
+use indiv_support::statement_allowance::BoundedStatementAllowance;
 use scale_info::TypeInfo;
 
 pub type SignatureOf<T> =
@@ -56,6 +57,8 @@ pub struct NotificationRegistration<Account> {
 	pub account_id: Account,
 	/// Notification slot used in the registration context.
 	pub reference: NotificationReference,
+	/// The allowance granted to `account_id`.
+	pub allowance: BoundedStatementAllowance,
 }
 
 /// Value stored per anonymous statement store allowance entry.
@@ -77,8 +80,10 @@ pub struct StmtStoreAllowanceEntry<T: Config> {
 	/// The slot sequence number within the period.
 	pub seq: u32,
 	/// Timestamp (seconds since Unix epoch) when this entry was last set.
-	/// Used to enforce a cooldown before the same alias can replace it within the same period.
+	/// A replacement needs a later timestamp and signs over this value.
 	pub since: u64,
+	/// The allowance granted to `account_id`.
+	pub allowance: BoundedStatementAllowance,
 }
 
 /// The information related to a particular consumer.
@@ -88,12 +93,13 @@ pub struct StmtStoreAllowanceEntry<T: Config> {
 pub struct ConsumerInfo {
 	/// An opaque key type which will be used in E2E encrypted communication between consumers.
 	pub identifier_key: CommunicationIdentifier,
-	/// The username associated with the consumer if they are a full person.
-	pub full_username: Option<Username>,
-	/// The username associated with this consumer's lite person identity.
-	pub lite_username: Username,
 	/// The credibility of a consumer.
 	pub credibility: Credibility,
+	/// The personhood statement allowance that the pallet granted to the consumer.
+	///
+	/// A change of credibility revokes this amount, not the current limit, because
+	/// `LitePersonStatementLimit` and `PersonStatementLimit` can change in between.
+	pub allowance: BoundedStatementAllowance,
 }
 
 /// The credibility of a consumer.
@@ -108,32 +114,6 @@ pub enum Credibility {
 	/// this consumer using the person authentication.
 	Person { alias: Alias, last_update: u64, demoted: bool },
 }
-
-/// The username configuration for a full person's registration.
-#[derive(
-	Encode, Decode, DecodeWithMemTracking, Clone, PartialEq, Eq, Debug, TypeInfo, MaxEncodedLen,
-)]
-pub enum PersonalUsernameChoice {
-	/// Use a new username.
-	Standalone(Username),
-	/// Use the reserved username of the submitter.
-	Reservation(Username),
-}
-
-/// An entry in the username reservation queue. The queue is ordered: index 0 is the active
-/// holder who may claim the username, while subsequent entries are waiters promoted in order.
-#[derive(
-	Encode, Decode, DecodeWithMemTracking, Clone, PartialEq, Eq, Debug, TypeInfo, MaxEncodedLen,
-)]
-pub struct ReservationQueueEntry<Account> {
-	/// The account that holds this position in the reservation queue.
-	pub account: Account,
-	/// The time the account joined the queue, used to determine reservation expiry.
-	pub joined_at: u64,
-}
-
-/// [`ReservationQueueEntry`] bound to the runtime's `AccountId`.
-pub type ReservationQueueEntryOf<T> = ReservationQueueEntry<<T as frame_system::Config>::AccountId>;
 
 /// Selects which member collection to verify a ring-VRF proof against.
 ///

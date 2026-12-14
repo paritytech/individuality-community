@@ -16,14 +16,14 @@
 
 import { describe, expect, test } from "vitest";
 
-import { xxhashAsHex } from "@polkadot/util-crypto";
+import { hexToBigInt } from "@polkadot/util";
 
+import { type Block, getAuraSlotDuration } from "@acala-network/chopsticks-core";
 import { setupContext } from "@acala-network/chopsticks-testing";
 
 import { constants as fsConstants } from "node:fs";
 import { access, mkdir, readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { Bytes, Struct, Tuple, u8, Vector } from "scale-ts";
 
 const UPGRADE_TEST_TIMEOUT = 20 * 60_000;
 const ENABLE_RUNTIME_UPGRADE_TESTS = process.env.RUN_RUNTIME_UPGRADE_TESTS === "1";
@@ -35,37 +35,19 @@ const e2eRoot = resolve(import.meta.dirname, "../..");
 const SPEC_NAME = "next-people-paseo";
 const DEFAULT_ENDPOINT = "wss://paseo-people-next-system-rpc.polkadot.io";
 
-/** r2e9 (3 pages) + r2e10 (5 pages) at the runtime's `ChunkPageSize`. */
-const EXPECTED_CHUNK_PAGE_HASHES = 8;
-
-// The expected outcome of the SeedSubscriptionWhitelist migration, mirroring
-// people::asset_hub_subscription_whitelist() in runtimes/next-people-paseo.
-const ASSET_HUB_PARA_ID = 1500;
-const SUBSCRIBER_PALLET_INDEX = 97;
-const PEOPLE_IDENTIFIER = "pop:polkadot.network/people     ";
-const PEOPLE_LITE_IDENTIFIER = "pop:polkadot.network/people-lite";
-// RingExponent::R2e9 encodes as its explicit discriminant.
-const PEOPLE_RING_EXPONENT = 9;
-
-// SCALE layout of indiv_pallet_members_notifier::WhitelistedSubscription.
-const whitelistedSubscriptionCodec = Struct({
-  collections: Vector(Tuple(Bytes(32), u8)),
-  palletIndex: u8,
-});
-
 /**
- * `twox128(pallet) ++ twox128(item)` — the full key of a plain storage value and the key prefix
- * of a map. `pallet` is the name as declared in `construct_runtime!`.
+ * Seeds the chopsticks Aura slot duration cache with the value from the runtime in `block`.
+ *
+ * Chopsticks reads the slot duration with unresolved imports disallowed. The runtime imports
+ * statement store host functions that chopsticks does not provide, so that read fails and
+ * chopsticks uses 12s for the slot digest and the timestamp inherent. `Block.call` allows
+ * unresolved imports, so it reads the real value.
  */
-function storagePrefix(pallet: string, item: string) {
-  return `${xxhashAsHex(pallet, 128)}${xxhashAsHex(item, 128).slice(2)}` as `0x${string}`;
-}
-
-function subscriptionWhitelistKey(paraId: number): string {
-  const paraIdLe = Buffer.alloc(4);
-  paraIdLe.writeUInt32LE(paraId, 0);
-  // Identity-hashed map key: the storage prefix followed by the ParaId as u32 LE.
-  return `${storagePrefix("MembersNotifier", "SubscriptionWhitelist")}${paraIdLe.toString("hex")}`;
+async function seedAuraSlotDuration(block: Block) {
+  const { result } = await block.call("AuraApi_slot_duration", []);
+  // `SlotDuration` is a SCALE `u64`: eight little-endian bytes.
+  const slotDuration = Number(hexToBigInt(result, { isLe: true }));
+  getAuraSlotDuration.cache.set(await block.wasm, Promise.resolve(slotDuration));
 }
 
 async function isReadable(path: string) {
@@ -124,7 +106,7 @@ function resolveBlockOption() {
 
 describeRuntimeUpgrade("Paseo next-people-paseo -> local next-people-paseo runtime upgrade", () => {
   test(
-    "builds a block and seeds the subscription whitelist after injecting local next-people-paseo runtime",
+    "builds a block after injecting local next-people-paseo runtime",
     async () => {
       const runtimeWasm = await resolveNextPeoplePaseoRuntimeWasm();
       const dbPath = resolve(
@@ -152,64 +134,19 @@ describeRuntimeUpgrade("Paseo next-people-paseo -> local next-people-paseo runti
         const oldVersion = await block.runtimeVersion;
         expect(oldVersion.specName).toBe(SPEC_NAME);
 
-        // The seeding migration assumes it runs on a chain whose whitelist was never
-        // seeded. When this fails, the upgrade carrying SeedSubscriptionWhitelist is
-        // live: remove the migration from the Migrations tuple and this section with it.
-        const whitelistKey = subscriptionWhitelistKey(ASSET_HUB_PARA_ID);
-        expect(await block.get(whitelistKey)).toBeFalsy();
-
         // This is the simulated runtime upgrade: inject the local
         // next-people-paseo runtime WASM into the block.
         const wasm = await readFile(runtimeWasm);
         block.setWasm(`0x${wasm.toString("hex")}`);
+        await seedAuraSlotDuration(block);
 
-        // Build a block with the injected runtime.
+        // Build a block with the injected runtime. Executive runs the migrations
+        // only when the spec version changed.
         const upgradedBlock = await ctx.chain.newBlock();
         const newVersion = await upgradedBlock.runtimeVersion;
         expect(newVersion.specName).toBe(SPEC_NAME);
-        expect(upgradedBlock.number).toBeGreaterThan(block.number);
-
-        // Executive only runs migrations when the spec version changed, so without
-        // a bump over the live chain the seeding migration would silently not run.
         expect(newVersion.specVersion).toBeGreaterThan(oldVersion.specVersion);
-
-        // SeedSubscriptionWhitelist ran in the upgrade block and seeded asset hub.
-        const rawSubscription = await upgradedBlock.get(whitelistKey);
-        expect(rawSubscription, "the migration seeds the asset hub whitelist entry").toBeTruthy();
-        const subscription = whitelistedSubscriptionCodec.dec(rawSubscription as string);
-        expect(subscription.palletIndex).toBe(SUBSCRIBER_PALLET_INDEX);
-        const textDecoder = new TextDecoder();
-        expect(
-          subscription.collections.map(([identifier, exponent]) => [
-            textDecoder.decode(identifier),
-            exponent,
-          ]),
-        ).toEqual([
-          [PEOPLE_IDENTIFIER, PEOPLE_RING_EXPONENT],
-          [PEOPLE_LITE_IDENTIFIER, PEOPLE_RING_EXPONENT],
-        ]);
-
-        // The bootstrap migrations run in the upgrade block. They log errors rather than
-        // panicking, so without these assertions a failed migration is invisible here.
-        const [peopleCollection, liteCollection] = await upgradedBlock.getMany([
-          storagePrefix("People", "PeopleCollectionCreated"),
-          storagePrefix("PeopleLite", "LitePeopleCollectionCreated"),
-        ]);
-        // `bool` encodes as a single byte; ValueQuery means absent == false.
-        expect(peopleCollection).toBe("0x01");
-        expect(liteCollection).toBe("0x01");
-
-        // Chunk page hashes for the configured ring exponents (r2e9: 3 pages, r2e10: 5).
-        // `getKeysPaged` returns a single page, so ask for one more than expected: a short
-        // page would truncate the count, a longer one would hide extra entries.
-        const chunkPageHashKeys = await upgradedBlock.getKeysPaged({
-          prefix: storagePrefix("ChunksManager", "ChunkPageHashes"),
-          // `pageSize` truncates entries to its set value.
-          // To detect misconfigurations we make room for 9 hashes
-          pageSize: EXPECTED_CHUNK_PAGE_HASHES + 1,
-          startKey: "0x",
-        });
-        expect(chunkPageHashKeys.length).toBe(EXPECTED_CHUNK_PAGE_HASHES);
+        expect(upgradedBlock.number).toBeGreaterThan(block.number);
       } finally {
         await ctx.teardown();
       }

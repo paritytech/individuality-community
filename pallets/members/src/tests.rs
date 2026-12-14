@@ -18,7 +18,7 @@ use crate::{mock::*, *};
 use frame_support::{assert_noop, assert_ok};
 use indiv_support::traits::{
 	AppendOnlyMembers, FlexibleMembers, MembershipProver, RingExponent, RingMembershipProof,
-	RingStatus,
+	RingRootsProvider, RingStatus,
 };
 use sp_runtime::transaction_validity::InvalidTransaction;
 use verifiable::GenerateVerifiable;
@@ -664,7 +664,7 @@ mod removal_session_tests {
 	}
 
 	#[test]
-	fn remove_suspended_keys_clears_root_and_increments_revision() {
+	fn remove_suspended_keys_clears_root_and_notifies_next_revision() {
 		TestExt::new().execute_with(|| {
 			create_test_collection(TEST_IDENTIFIER, 5);
 			let members = generate_members(TEST_IDENTIFIER, 1, 10);
@@ -683,6 +683,7 @@ mod removal_session_tests {
 				Root::<Test>::get(TEST_IDENTIFIER, 0).expect("root should exist after build_ring");
 			assert!(!root_before.root.is_empty(), "root should have members after build_ring");
 			let revision_before = root_before.revision;
+			take_ring_root_changes();
 
 			// Find an included member to remove
 			let included_member = members
@@ -716,6 +717,16 @@ mod removal_session_tests {
 				root_after.revision,
 				revision_before + 1,
 				"revision should be incremented after removing suspended keys"
+			);
+
+			// `OnRingRootChange` receives the empty root before the ring is rebuilt.
+			assert_eq!(
+				take_ring_root_changes(),
+				vec![(
+					TEST_IDENTIFIER,
+					0,
+					RingRootOp::Built { revision: root_after.revision, root: root_after.root }
+				)]
 			);
 
 			// Ring should be marked as stale for rebuild
@@ -798,7 +809,8 @@ mod removal_session_tests {
 		TestExt::new().execute_with(|| {
 			// Setup: create a collection, onboard members, and build the ring.
 			let members = setup_collection_with_built_ring(TEST_IDENTIFIER, 10);
-			assert!(Root::<Test>::contains_key(TEST_IDENTIFIER, 0));
+			let root_before = Root::<Test>::get(TEST_IDENTIFIER, 0).expect("ring is built");
+			take_ring_root_changes();
 
 			// StaleRings should be clear after a successful build.
 			assert!(!StaleRings::<Test>::contains_key(TEST_IDENTIFIER, 0));
@@ -833,6 +845,54 @@ mod removal_session_tests {
 				!StaleRings::<Test>::contains_key(TEST_IDENTIFIER, 0),
 				"empty ring should not be marked as stale"
 			);
+
+			// A ring without members is not rebuilt, so only `remove_suspended_keys` reports it to
+			// `OnRingRootChange`.
+			let root_after = Root::<Test>::get(TEST_IDENTIFIER, 0).expect("root is kept");
+			assert!(root_after.root.is_empty());
+			assert_eq!(root_after.revision, root_before.revision + 1);
+			assert_eq!(
+				take_ring_root_changes(),
+				vec![(
+					TEST_IDENTIFIER,
+					0,
+					RingRootOp::Built { revision: root_after.revision, root: root_after.root }
+				)]
+			);
+
+			// The old root stays valid for the retention period.
+			assert_eq!(
+				OldRoots::<Test>::get((TEST_IDENTIFIER, 0, BigEndianU32(root_before.revision)))
+					.map(|old| old.root),
+				Some(root_before.root)
+			);
+		});
+	}
+
+	#[test]
+	fn remove_suspended_keys_without_root_does_not_notify() {
+		TestExt::new().execute_with(|| {
+			create_test_collection(TEST_IDENTIFIER, 5);
+			let members = generate_members(TEST_IDENTIFIER, 1, 10);
+			// Onboarding moves the members into the ring but does not build a root.
+			assert_ok!(MembersPallet::onboard_members(&TEST_IDENTIFIER, false));
+			assert!(!Root::<Test>::contains_key(TEST_IDENTIFIER, 0));
+
+			let (suspended, _) = members[0];
+			assert!(matches!(
+				Members::<Test>::get(TEST_IDENTIFIER, suspended),
+				Some(RingPosition::Included { ring_index: 0, .. })
+			));
+			assert_ok!(<MembersPallet as FlexibleMembers>::start_removal_session(&TEST_IDENTIFIER));
+			assert_ok!(<MembersPallet as FlexibleMembers>::remove_members(
+				&TEST_IDENTIFIER,
+				&[suspended]
+			));
+			assert_ok!(<MembersPallet as FlexibleMembers>::end_removal_session(&TEST_IDENTIFIER));
+			MembersPallet::remove_suspended_keys(&TEST_IDENTIFIER, 0);
+
+			assert!(!Root::<Test>::contains_key(TEST_IDENTIFIER, 0));
+			assert_eq!(take_ring_root_changes(), vec![]);
 		});
 	}
 }
@@ -1790,6 +1850,72 @@ fn manually_advance_to_ring(identifier: &Identifier, new_ring: RingIndex) {
 	CurrentRingIndex::<Test>::insert(identifier, new_ring);
 }
 
+#[cfg(feature = "runtime-benchmarks")]
+mod benchmark_ring_sealing_tests {
+	use super::*;
+
+	#[test]
+	fn seal_current_ring_preserves_the_previous_root_and_proof() {
+		TestExt::new().execute_with(|| {
+			let identifier = TEST_IDENTIFIER;
+			create_append_only_collection(identifier, 1);
+
+			let first_members = generate_members(identifier, 1, 2);
+			assert_ok!(<MembersPallet as AppendOnlyMembers>::onboard_all_and_build_ring(
+				&identifier,
+				0,
+			));
+			let first_ring_members =
+				<MembersPallet as AppendOnlyMembers>::ring_members(&identifier, 0);
+			let first_revision =
+				<MembersPallet as MembershipProver>::ring_revision(&identifier, 0).unwrap();
+
+			let context = [42; 32];
+			let message = b"sealed-ring-proof";
+			let (first_member, first_secret) = &first_members[0];
+			let commitment =
+				MockCrypto::open((), first_member, first_ring_members.iter().cloned()).unwrap();
+			let (first_proof, _) =
+				MockCrypto::create(commitment, first_secret, &context, message).unwrap();
+
+			assert_ok!(<MembersPallet as AppendOnlyMembers>::seal_current_ring(&identifier));
+			assert_eq!(CurrentRingIndex::<Test>::get(identifier), 1);
+
+			let second_members = generate_members_with_offset(identifier, 1, 2, 0xB2);
+			assert_ok!(<MembersPallet as AppendOnlyMembers>::onboard_all_and_build_ring(
+				&identifier,
+				1,
+			));
+
+			assert_eq!(
+				<MembersPallet as AppendOnlyMembers>::ring_members(&identifier, 0),
+				first_ring_members,
+			);
+			assert_eq!(
+				<MembersPallet as MembershipProver>::ring_revision(&identifier, 0),
+				Some(first_revision),
+			);
+			assert_ne!(
+				<MembersPallet as AppendOnlyMembers>::ring_members(&identifier, 1),
+				first_ring_members,
+			);
+			assert_eq!(
+				<MembersPallet as AppendOnlyMembers>::ring_members(&identifier, 1),
+				second_members.iter().map(|(member, _)| *member).collect::<Vec<_>>(),
+			);
+
+			assert_ok!(<MembersPallet as MembershipProver>::verify_membership(
+				&identifier,
+				&first_proof,
+				0,
+				first_revision,
+				context,
+				message,
+			));
+		});
+	}
+}
+
 mod ring_removal_tests {
 	use super::*;
 
@@ -2704,6 +2830,77 @@ mod collection_deletion_tests {
 			assert!(!IdentifiersOf::<Test>::get(&owner_key)
 				.unwrap_or_default()
 				.contains(&DELETION_IDENTIFIER));
+		});
+	}
+
+	/// A marked collection reports no roots, so the notifier sends its queued rings as deleted.
+	#[test]
+	fn a_marked_collection_reports_no_roots() {
+		TestExt::new().execute_with(|| {
+			let owner = MockLocation(1);
+			create_owned_collection(DELETION_IDENTIFIER, owner.clone(), 5);
+			setup_collection_with_members(DELETION_IDENTIFIER, 10, true);
+			let paginated = || {
+				<MembersPallet as RingRootsProvider<MembersOf<Test>>>::get_ring_roots_paginated(
+					DELETION_IDENTIFIER,
+					None,
+					10,
+				)
+			};
+			let indices = paginated().into_iter().map(|(index, _, _)| index).collect::<Vec<_>>();
+			let by_index = || {
+				<MembersPallet as RingRootsProvider<MembersOf<Test>>>::get_ring_roots(
+					DELETION_IDENTIFIER,
+					&indices,
+				)
+			};
+			assert!(!indices.is_empty(), "the collection has a built ring");
+			assert_eq!(by_index().len(), indices.len());
+
+			assert_ok!(<MembersPallet as AppendOnlyMembers>::delete_collection(
+				owner,
+				&DELETION_IDENTIFIER
+			));
+
+			assert!(paginated().is_empty());
+			assert!(by_index().is_empty());
+		});
+	}
+
+	#[test]
+	fn deleted_collection_identifier_cannot_be_reused() {
+		TestExt::new().execute_with(|| {
+			System::set_block_number(1);
+			let owner = MockLocation(1);
+			create_owned_collection(DELETION_IDENTIFIER, owner.clone(), 5);
+
+			assert_ok!(<MembersPallet as AppendOnlyMembers>::delete_collection(
+				owner.clone(),
+				&DELETION_IDENTIFIER
+			));
+			assert!(RetiredIdentifiers::<Test>::contains_key(DELETION_IDENTIFIER));
+
+			advance_to_block(10);
+			assert!(!SuspendedCollections::<Test>::contains_key(DELETION_IDENTIFIER));
+			assert!(RetiredIdentifiers::<Test>::contains_key(DELETION_IDENTIFIER));
+
+			assert_noop!(
+				<MembersPallet as AppendOnlyMembers>::create_collection(
+					owner.clone(),
+					&DELETION_IDENTIFIER,
+					5,
+					RingMode::Flexible,
+					indiv_support::traits::RingExponent::R2e9,
+					None,
+				),
+				Error::<Test>::IdentifierRetired
+			);
+
+			let mut other = DELETION_IDENTIFIER;
+			other[31] ^= 1;
+			assert!(!RetiredIdentifiers::<Test>::contains_key(other));
+			create_owned_collection(other, owner, 5);
+			assert!(Collections::<Test>::contains_key(other));
 		});
 	}
 

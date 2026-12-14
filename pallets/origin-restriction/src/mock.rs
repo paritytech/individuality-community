@@ -28,13 +28,18 @@ use pallet_transaction_payment::ConstFeeMultiplier;
 use sp_core::{ConstU64, H256};
 use sp_runtime::{
 	testing::UintAuthorityId,
-	traits::{Applyable, BlakeTwo256, Checkable, ConstUint, IdentityLookup},
+	traits::{Applyable, BlakeTwo256, BlockNumberProvider, Checkable, ConstUint, IdentityLookup},
 	transaction_validity::{InvalidTransaction, TransactionSource},
 	BuildStorage, DispatchError, FixedU128, TransactionOutcome,
 };
 
 pub type AccountId = <Test as frame_system::Config>::AccountId;
 pub type BlockNumber = u64;
+pub type RelayBlockNumber = u64;
+
+/// The mock relay chain block number at genesis. It is not zero, so a test that reads
+/// [`Usage::at_block`] fails if the pallet takes the parachain block number instead.
+pub const RELAY_BLOCK_GENESIS: RelayBlockNumber = 1_000;
 
 pub type TransactionExtension = (RestrictOrigin<Test>,);
 
@@ -50,11 +55,13 @@ pub type UncheckedExtrinsic = sp_runtime::generic::UncheckedExtrinsic<
 pub const CALL_WEIGHT: u64 = 15;
 pub const CALL_WEIGHT_EXCESS: u64 = 150;
 pub const CALL_WEIGHT_LESS: u64 = 5;
+/// A weight whose fee does not fit in a `u32`.
+pub const CALL_WEIGHT_HEAVY: u64 = 10_000_000_000;
 
 /// A small mock pallet to test calls from within the runtime.
 #[frame_support::pallet(dev_mode)]
 pub mod mock_pallet {
-	use super::{CALL_WEIGHT, CALL_WEIGHT_EXCESS, CALL_WEIGHT_LESS};
+	use super::{CALL_WEIGHT, CALL_WEIGHT_EXCESS, CALL_WEIGHT_HEAVY, CALL_WEIGHT_LESS};
 	use frame_support::pallet_prelude::*;
 	use frame_system::pallet_prelude::*;
 
@@ -94,6 +101,12 @@ pub mod mock_pallet {
 				// Use lower weight than estimated to test the logic
 				actual_weight: Some(Weight::from_parts(CALL_WEIGHT_LESS, 0)),
 			})
+		}
+
+		#[pallet::call_index(4)]
+		#[pallet::weight(Weight::from_parts(CALL_WEIGHT_HEAVY, 0))]
+		pub fn do_something_heavy(_origin: OriginFor<T>) -> DispatchResult {
+			Ok(())
 		}
 	}
 }
@@ -148,7 +161,7 @@ pub enum RuntimeRestrictedEntity {
 
 impl RestrictedEntity<OriginCaller, u64> for RuntimeRestrictedEntity {
 	fn allowance(&self) -> Allowance<u64> {
-		Allowance { max: MAX_ALLOWANCE, recovery_per_block: ALLOWANCE_RECOVERY_PER_BLOCK }
+		Allowance { max: MockAllowanceMax::get(), recovery_per_block: MockRecoveryPerBlock::get() }
 	}
 
 	fn restricted_entity(caller: &OriginCaller) -> Option<RuntimeRestrictedEntity> {
@@ -190,8 +203,40 @@ impl crate::BenchmarkHelper<OriginCaller, RuntimeCall> for TestBenchmarkHelper {
 pub const MAX_ALLOWANCE: u64 = 124;
 pub const ALLOWANCE_RECOVERY_PER_BLOCK: u64 = 5;
 
+frame_support::parameter_types! {
+	pub storage MockRelayBlockNumber: RelayBlockNumber = RELAY_BLOCK_GENESIS;
+	pub storage MockAllowanceMax: u64 = MAX_ALLOWANCE;
+	pub storage MockRecoveryPerBlock: u64 = ALLOWANCE_RECOVERY_PER_BLOCK;
+}
+
+/// Stands in for the relay chain block number, moved by [`advance_by`] and [`advance_relay_by`].
+pub struct MockRelayBlockNumberProvider;
+impl BlockNumberProvider for MockRelayBlockNumberProvider {
+	type BlockNumber = RelayBlockNumber;
+
+	fn current_block_number() -> RelayBlockNumber {
+		MockRelayBlockNumber::get()
+	}
+
+	fn set_block_number(block: RelayBlockNumber) {
+		MockRelayBlockNumber::set(&block);
+	}
+}
+
+pub struct MockWeightInfo;
+impl crate::WeightInfo for MockWeightInfo {
+	fn clean_usage() -> Weight {
+		Weight::zero()
+	}
+
+	fn restrict_origin_tx_ext() -> Weight {
+		Weight::zero()
+	}
+}
+
 impl crate::Config for Test {
-	type WeightInfo = ();
+	type WeightInfo = MockWeightInfo;
+	type BlockNumberProvider = MockRelayBlockNumberProvider;
 	type RestrictedEntity = RuntimeRestrictedEntity;
 	type OperationAllowedOneTimeExcess = TestOperationAllowedOneTimeExcess;
 	#[cfg(feature = "runtime-benchmarks")]
@@ -259,20 +304,24 @@ impl pallet_transaction_payment::Config for Test {
 
 impl mock_pallet::Config for Test {}
 
-/// Advance the chain to a certain block number.
-#[allow(dead_code)]
-pub fn advance_to(b: BlockNumber) {
-	while System::block_number() < b {
-		System::set_block_number(System::block_number() + 1);
-	}
+/// Advance the parachain by a certain number of blocks, and the relay chain by as many blocks.
+pub fn advance_by(b: BlockNumber) {
+	System::set_block_number(System::block_number() + b);
+	MockRelayBlockNumberProvider::set_block_number(
+		MockRelayBlockNumberProvider::current_block_number() + b,
+	);
 }
 
-/// Advance the chain by a certain number of blocks.
-pub fn advance_by(b: BlockNumber) {
-	let initial_block = System::block_number();
-	while System::block_number() < b + initial_block {
-		System::set_block_number(System::block_number() + 1);
-	}
+/// Advance only the relay chain by a certain number of blocks.
+pub fn advance_relay_by(b: RelayBlockNumber) {
+	MockRelayBlockNumberProvider::set_block_number(
+		MockRelayBlockNumberProvider::current_block_number() + b,
+	);
+}
+
+/// Advance only the parachain by a certain number of blocks.
+pub fn advance_para_by(b: BlockNumber) {
+	System::set_block_number(System::block_number() + b);
 }
 
 /// Builds a new `TestExternalities`.
