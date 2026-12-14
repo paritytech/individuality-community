@@ -16,9 +16,6 @@ jobs:
     runs-on: parity-ubuntu
     timeout-minutes: 40
     steps:
-      - name: Install updates and protobuf-compiler
-        run: sudo apt update && sudo apt install --assume-yes cmake protobuf-compiler build-essential
-
       - name: Checkout
         uses: actions/checkout@v7
 
