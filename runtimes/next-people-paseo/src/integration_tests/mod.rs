@@ -17,23 +17,20 @@
 //! Integration-style tests for the next-people-paseo runtime.
 
 use crate::{
-	people::{
-		ExternalAssetLocation, FungibleExternalAsset, GameAirdropSource, PlayDepositDefault,
-		COINAGE_ASSET_UNIT,
-	},
-	Address, Balances, Executive, Runtime, RuntimeCall, TransactionExtension, UncheckedExtrinsic,
-	*,
+	people::{ExternalAssetLocation, FungibleExternalAsset, GameAirdropSource, COINAGE_ASSET_UNIT},
+	Balances, Executive, Runtime, RuntimeCall, TxExtensionOtherVersions, TxExtensionV1,
+	UncheckedExtrinsic, *,
 };
 use codec::Encode;
+use cumulus_primitives_core::relay_chain::BlockNumber as RelayBlockNumber;
 use frame_support::{
 	traits::{
 		fungible::{Inspect, InspectHold, Mutate},
-		Get as _, Hooks, OffchainWorker, OnIdle,
+		Get, Hooks, OffchainWorker, OnIdle,
 	},
 	weights::{Weight, WeightMeter},
 };
 use indiv_pallet_airdrop::{
-	context_for_event,
 	types::{AirdropPrize, RegistrationEntry, Status},
 	vrf::transcript_for_event,
 };
@@ -55,7 +52,7 @@ use sp_runtime::{
 		testing::{PoolState, TestOffchainExt, TestTransactionPoolExt},
 		OffchainDbExt, OffchainWorkerExt, TransactionPoolExt,
 	},
-	traits::{TransactionExtension as _, Zero},
+	traits::{BlockNumberProvider as _, TransactionExtension as _, Zero},
 	AccountId32, BoundedVec, BuildStorage, MultiSignature,
 };
 use std::{
@@ -71,21 +68,44 @@ mod coinage_non_anonymous_flow;
 mod coinage_paid_flow;
 mod coinage_people_flow;
 mod coinage_token_allowance;
+// The benchmarking build widens `MaxGroupSize` and `MaxRounds` to fit the game's linear
+// regressions, which would size the index for a runtime that is never deployed.
+#[cfg(not(feature = "runtime-benchmarks"))]
+mod credit_index_window;
+mod credit_root_deletion;
 mod external_asset_teleport;
+mod game_processing_time;
 mod lite_people_free_tx;
 mod lite_people_game_flow;
+mod members_notifier_subscriber_xcm;
 mod members_notifier_whitelist;
 mod migrations;
 mod network_suffix;
+mod nft_credits_integrity;
 mod parameters;
-mod score_game_deposit_flow;
-mod score_game_invitation_flow;
+mod people_airdrops_flow;
+mod score_game_account_flow;
 mod score_game_person_flow;
+mod score_threshold_before_first_session;
 mod statement_allowance;
 mod transaction_era;
+mod trusted_query;
+mod tx_extension_pipeline;
 mod tx_payment_external_asset;
+mod xcm_aliases;
+mod xcm_asset_rate_trader;
+mod xcm_fee_api;
 
 type VrfSecret = <Crypto as GenerateVerifiable>::Secret;
+
+fn asset_hub() -> ParaId {
+	ParaId::from(paseo_runtime_constants::system_parachain::NEXT_ASSET_HUB_ID)
+}
+
+/// The call is feeless and authorized, so it carries no signature.
+fn authorized_origin() -> RuntimeOrigin {
+	RuntimeOrigin::from(frame_system::RawOrigin::Authorized)
+}
 
 fn score_context() -> Context {
 	indiv_pallet_score::Pallet::<Runtime>::score_context()
@@ -166,7 +186,9 @@ fn register_lite_person_for_integration(
 			})
 		});
 
-		let candidate_signature = MultiSignature::from(pair.sign(&msg));
+		let candidate_signature = MultiSignature::from(
+			pair.sign(&indiv_pallet_people_lite::Pallet::<Runtime>::account_signing_payload(&msg)),
+		);
 		let proof = Crypto::sign(&ring_secret, &msg)
 			.expect("ring key can sign the lite attestation payload");
 
@@ -330,6 +352,7 @@ fn new_test_ext() -> TestExternalities {
 
 	ext.execute_with(|| {
 		frame_system::Pallet::<Runtime>::set_block_number(1);
+		RelaychainDataProvider::<Runtime>::set_block_number(relay_block_for(1));
 		pallet_timestamp::Now::<Runtime>::put(1_000u64);
 		create_lite_people_collection();
 		setup_external_asset();
@@ -347,12 +370,17 @@ fn exec_unsigned(call: RuntimeCall) {
 		.expect("dispatch succeeds");
 }
 
-fn finalize_uxt(call: RuntimeCall, tx_ext: TransactionExtension) -> UncheckedExtrinsic {
-	UncheckedExtrinsic::new_transaction(call, tx_ext)
+fn finalize_uxt(call: RuntimeCall, tx_ext: TxExtensionV1) -> UncheckedExtrinsic {
+	UncheckedExtrinsic::from_parts(
+		call,
+		generic::Preamble::General(sp_runtime::traits::ExtensionVariant::Other(
+			TxExtensionOtherVersions::new(tx_ext),
+		)),
+	)
 }
 
 // Some basic transaction extension to be modified as needed.
-fn base_tx_ext(_call: RuntimeCall) -> TransactionExtension {
+fn base_tx_ext(_call: RuntimeCall) -> TxExtensionV1 {
 	(
 		(
 			(),
@@ -360,7 +388,6 @@ fn base_tx_ext(_call: RuntimeCall) -> TransactionExtension {
 			indiv_pallet_people::extension::AsPerson::<Runtime>::new(None),
 			indiv_pallet_proof_of_ink::extension::AsProofOfInkParticipant::<Runtime>::new(None),
 			indiv_pallet_score::ScoreAsParticipant::<Runtime>::new(None),
-			indiv_pallet_game::GameAsInvited::<Runtime>::new(None),
 			indiv_pallet_people_lite::extension::PeopleLiteAuth::<Runtime>::new(None),
 			indiv_pallet_members::extension::AsMember::<Runtime>::new(None),
 			indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(None),
@@ -376,10 +403,8 @@ fn base_tx_ext(_call: RuntimeCall) -> TransactionExtension {
 		frame_system::CheckEra::<Runtime>::from(generic::Era::Immortal),
 		frame_system::CheckNonce::<Runtime>::from(0),
 		frame_system::CheckWeight::<Runtime>::new(),
-		pallet_skip_feeless_payment::SkipCheckIfFeeless::<
-			Runtime,
-			pallet_asset_tx_payment::ChargeAssetTxPayment<Runtime>,
-		>::from(pallet_asset_tx_payment::ChargeAssetTxPayment::<Runtime>::from(0u128, None)),
+		pallet_asset_tx_payment::ChargeAssetTxPayment::<Runtime>::from(0u128, None),
+		frame_metadata_hash_extension::CheckMetadataHash::<Runtime>::new(false),
 	)
 		.into()
 }
@@ -420,10 +445,11 @@ fn build_as_alias_with_proof_ext(
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
 	let msg = {
-		let implication_base = (0u8, &call);
+		let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 		let implication_explicit = &rest_ext;
 		let implication_implicit = &rest_ext.implicit().unwrap();
 		let encoded_implications =
@@ -480,7 +506,7 @@ fn build_notification_registration_ext(
 		});
 
 	let rest_ext = (
-		(tx_ext.0 .0 .10.clone(),),
+		(tx_ext.0 .0 .9.clone(), tx_ext.0 .0 .10.clone()),
 		tx_ext.0 .1.clone(),
 		tx_ext.0 .2.clone(),
 		tx_ext.0 .3.clone(),
@@ -490,10 +516,11 @@ fn build_notification_registration_ext(
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
 	let msg = {
-		let implication_base = (0u8, &call);
+		let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 		let implication_explicit = &rest_ext;
 		let implication_implicit = &rest_ext.implicit().unwrap();
 		let encoded_implications =
@@ -520,7 +547,7 @@ fn build_notification_registration_ext(
 	let proof = Crypto::create(commitment, who_secret, &context[..], &msg[..]).unwrap().0;
 	let revision = ring_revision(indiv_pallet_people::PEOPLE_MEMBER_IDENTIFIER, ring_index);
 
-	tx_ext.0 .0 .9 = indiv_pallet_resources::extension::AsResources::new(Some(
+	tx_ext.0 .0 .8 = indiv_pallet_resources::extension::AsResources::new(Some(
 		indiv_pallet_resources::extension::AsResourcesInfo::RegisterNotificationWithProof(
 			proof, ring_index, revision,
 		),
@@ -545,7 +572,7 @@ fn build_notification_for_collection_ext(
 		});
 
 	let rest_ext = (
-		(tx_ext.0 .0 .10.clone(),),
+		(tx_ext.0 .0 .9.clone(), tx_ext.0 .0 .10.clone()),
 		tx_ext.0 .1.clone(),
 		tx_ext.0 .2.clone(),
 		tx_ext.0 .3.clone(),
@@ -555,10 +582,11 @@ fn build_notification_for_collection_ext(
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
 	let msg = {
-		let implication_base = (0u8, &call);
+		let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 		let implication_explicit = &rest_ext;
 		let implication_implicit = &rest_ext.implicit().unwrap();
 		let encoded_implications =
@@ -578,7 +606,7 @@ fn build_notification_for_collection_ext(
 	let proof = Crypto::create(commitment, who_secret, &context[..], &msg[..]).unwrap().0;
 	let revision = ring_revision(identifier, ring_index);
 
-	tx_ext.0 .0 .9 = indiv_pallet_resources::extension::AsResources::new(Some(
+	tx_ext.0 .0 .8 = indiv_pallet_resources::extension::AsResources::new(Some(
 		indiv_pallet_resources::extension::AsResourcesInfo::RegisterNotificationForCollection(
 			proof, ring_index, revision, collection,
 		),
@@ -651,10 +679,11 @@ fn build_set_personal_id_account_ext(
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
 	let msg = {
-		let implication_base = (0u8, &call);
+		let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 		let implication_explicit = &rest_ext;
 		let implication_implicit = &rest_ext.implicit().unwrap();
 		let encoded_implications =
@@ -716,10 +745,11 @@ fn build_signed_as_personal_id_ext(who: &sr25519::Pair, call: RuntimeCall) -> Un
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
 	let msg = {
-		let implication_base = (0u8, &call);
+		let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 		let implication_explicit = &rest_ext;
 		let implication_implicit = &rest_ext.implicit().unwrap();
 		let encoded_implications =
@@ -785,9 +815,10 @@ fn build_signed_as_alias_with_account_revised_ext(
 			tx_ext.0 .7.clone(),
 			tx_ext.0 .8.clone(),
 			tx_ext.0 .9.clone(),
+			tx_ext.0 .10.clone(),
 		);
 		let msg = {
-			let implication_base = (0u8, &call);
+			let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 			let implication_explicit = &rest_ext;
 			let implication_implicit = &rest_ext.implicit().unwrap();
 			let inherited_implication =
@@ -848,10 +879,11 @@ fn build_signed_as_alias_with_account_revised_ext(
 			tx_ext.0 .7.clone(),
 			tx_ext.0 .8.clone(),
 			tx_ext.0 .9.clone(),
+			tx_ext.0 .10.clone(),
 		);
 
 		let msg = {
-			let implication_base = (0u8, &call);
+			let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 			let implication_explicit = &rest_ext;
 			let implication_implicit = &rest_ext.implicit().unwrap();
 			let encoded_implications =
@@ -927,10 +959,11 @@ fn build_signed_as_alias_with_account_ext(
 			tx_ext.0 .7.clone(),
 			tx_ext.0 .8.clone(),
 			tx_ext.0 .9.clone(),
+			tx_ext.0 .10.clone(),
 		);
 
 		let msg = {
-			let implication_base = (0u8, &call);
+			let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 			let implication_explicit = &rest_ext;
 			let implication_implicit = &rest_ext.implicit().unwrap();
 			let encoded_implications =
@@ -959,6 +992,15 @@ fn exec_signed_as_alias_with_account(who: &sr25519::Pair, call: RuntimeCall) {
 }
 
 fn build_signed_ext(who: &sr25519::Pair, call: RuntimeCall) -> UncheckedExtrinsic {
+	build_signed_ext_at_version(who, call, INDIVIDUALITY_EXTENSION_VERSION)
+}
+
+/// Builds a V1 transaction with a signature over the supplied implication version.
+fn build_signed_ext_at_version(
+	who: &sr25519::Pair,
+	call: RuntimeCall,
+	implication_version: u8,
+) -> UncheckedExtrinsic {
 	let mut tx_ext = base_tx_ext(call.clone());
 
 	let who_account = pair_to_account_id(who);
@@ -992,10 +1034,11 @@ fn build_signed_ext(who: &sr25519::Pair, call: RuntimeCall) -> UncheckedExtrinsi
 			tx_ext.0 .7.clone(),
 			tx_ext.0 .8.clone(),
 			tx_ext.0 .9.clone(),
+			tx_ext.0 .10.clone(),
 		);
 
 		let msg = {
-			let implication_base = (0u8, &call);
+			let implication_base = (implication_version, &call);
 			let implication_explicit = &rest_ext;
 			let implication_implicit = &rest_ext.implicit().unwrap();
 			let encoded_implications =
@@ -1023,93 +1066,54 @@ fn exec_signed(who: &sr25519::Pair, call: RuntimeCall) {
 		.expect("dispatch succeeds");
 }
 
-fn build_signed_game_invited_ext(
+/// Build a transaction dispatching `call` from the lite alias the account `who` is bound to,
+/// authenticated by `who`'s signature and nonce.
+fn build_as_lite_alias_with_account_ext(
 	who: &sr25519::Pair,
-	ticket: &sr25519::Pair,
 	call: RuntimeCall,
 ) -> UncheckedExtrinsic {
-	let mut tx_ext = base_tx_ext(call.clone());
-
-	let who_account = pair_to_account_id(who);
-	let nonce = frame_system::Pallet::<Runtime>::account_nonce(&who_account);
-
-	// update CheckNonce (although unnecessary)
-	{
-		tx_ext.0 .7 = frame_system::CheckNonce::<Runtime>::from(nonce);
-	}
-
-	// update GameAsInvited
-	{
-		let inviter = Sr25519Keyring::Alice.to_account_id();
-		let ticket_account = pair_to_account_id(ticket);
-		let signature = ticket.sign(&who_account.encode()[..]).into();
-
-		tx_ext.0 .0 .5 = indiv_pallet_game::GameAsInvited::<Runtime>::new(Some(
-			indiv_pallet_game::GameAsInvitedData {
-				nonce,
-				inviter,
-				ticket: ticket_account,
-				signature,
-			},
-		));
-	}
-
-	// update VerifySignature
-	{
-		let rest_ext = (
-			(
-				tx_ext.0 .0 .2.clone(),
-				tx_ext.0 .0 .3.clone(),
-				tx_ext.0 .0 .4.clone(),
-				tx_ext.0 .0 .5.clone(),
-				tx_ext.0 .0 .6.clone(),
-				tx_ext.0 .0 .7.clone(),
-				tx_ext.0 .0 .8.clone(),
-				tx_ext.0 .0 .9.clone(),
-				tx_ext.0 .0 .10.clone(),
-			),
-			tx_ext.0 .1.clone(),
-			tx_ext.0 .2.clone(),
-			tx_ext.0 .3.clone(),
-			tx_ext.0 .4.clone(),
-			tx_ext.0 .5.clone(),
-			tx_ext.0 .6.clone(),
-			tx_ext.0 .7.clone(),
-			tx_ext.0 .8.clone(),
-			tx_ext.0 .9.clone(),
-		);
-
-		let msg = {
-			let implication_base = (0u8, &call);
-			let implication_explicit = &rest_ext;
-			let implication_implicit = &rest_ext.implicit().unwrap();
-			let encoded_implications =
-				(implication_base, implication_explicit, implication_implicit).encode();
-			sp_io::hashing::blake2_256(&encoded_implications)
-		};
-
-		// Sign the message with the sr25519 key.
-		let raw_sig = who.sign(&msg);
-
-		tx_ext.0 .0 .1 = pallet_verify_signature::VerifySignature::<Runtime>::new_with_signature(
-			MultiSignature::from(raw_sig),
-			who_account,
-		);
-	}
-
-	finalize_uxt(call, tx_ext)
+	build_people_lite_auth_ext(
+		who,
+		indiv_pallet_people_lite::PeopleLiteAuthData::AsLiteAliasWithAccount,
+		call,
+	)
 }
 
-#[track_caller]
-fn exec_signed_game_invited(who: &sr25519::Pair, ticket: &sr25519::Pair, call: RuntimeCall) {
-	let uxt = build_signed_game_invited_ext(who, ticket, call);
+/// Registers the lite person `lite_pair` and binds the account of `player` to their alias in the
+/// score context.
+///
+/// `player` can then sign itself up for a game with [`exec_lite_invite`].
+fn bind_player_to_lite_person(lite_pair: &sr25519::Pair, player: &sr25519::Pair) {
+	let lite_secret = register_lite_person_for_integration(lite_pair);
+	let set_alias = indiv_pallet_people_lite::Call::<Runtime>::set_alias_account {
+		account: pair_to_account_id(player),
+		valid_at_block: frame_system::Pallet::<Runtime>::block_number(),
+	};
+	let uxt = build_as_lite_alias_with_proof_ext(&lite_secret, score_context(), set_alias.into());
 	Executive::apply_extrinsic(uxt)
-		.expect("transaction is valid")
-		.expect("dispatch succeeds");
+		.expect("the alias setup transaction is valid")
+		.expect("the alias setup dispatch succeeds");
 }
 
-/// Build a transaction dispatching `call` from the lite alias of `lite_secret` in `context`, with
-/// a fresh membership proof of the lite people collection and no signer.
+/// Signs `player` up for the current game with a lite invite.
+///
+/// A lite person must have bound `player` to their alias in the score context, see
+/// [`bind_player_to_lite_person`].
+#[track_caller]
+fn exec_lite_invite(player: &sr25519::Pair, identifier_key: [u8; 65]) {
+	let lite_invite = indiv_pallet_game::Call::<Runtime>::sign_up_with_account_lite_invite {
+		account: pair_to_account_id(player),
+		identifier_key,
+		airdrops: None,
+	};
+	let uxt = build_as_lite_alias_with_account_ext(player, lite_invite.into());
+	Executive::apply_extrinsic(uxt)
+		.expect("the lite invite transaction is valid")
+		.expect("the lite invite dispatch succeeds");
+}
+
+/// Build a transaction dispatching `call` from the lite alias of `lite_secret` in `context`, with a
+/// fresh membership proof of the lite people collection and no signer.
 fn build_as_lite_alias_with_proof_ext(
 	lite_secret: &VrfSecret,
 	context: Context,
@@ -1120,6 +1124,7 @@ fn build_as_lite_alias_with_proof_ext(
 	// The implication of the `PeopleLiteAuth` extension: every extension after it.
 	let rest_ext = (
 		(
+			tx_ext.0 .0 .6.clone(),
 			tx_ext.0 .0 .7.clone(),
 			tx_ext.0 .0 .8.clone(),
 			tx_ext.0 .0 .9.clone(),
@@ -1134,10 +1139,11 @@ fn build_as_lite_alias_with_proof_ext(
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
 	let msg = {
-		let implication_base = (0u8, &call);
+		let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 		let implication_explicit = &rest_ext;
 		let implication_implicit = &rest_ext.implicit().unwrap();
 		let encoded_implications =
@@ -1159,7 +1165,7 @@ fn build_as_lite_alias_with_proof_ext(
 		.0;
 	let revision = ring_revision(identifier, ring_index);
 
-	tx_ext.0 .0 .6 = indiv_pallet_people_lite::extension::PeopleLiteAuth::<Runtime>::new(Some(
+	tx_ext.0 .0 .5 = indiv_pallet_people_lite::extension::PeopleLiteAuth::<Runtime>::new(Some(
 		indiv_pallet_people_lite::PeopleLiteAuthData::AsLiteAliasWithProof(
 			proof, ring_index, revision, context,
 		),
@@ -1181,7 +1187,7 @@ fn build_people_lite_auth_ext(
 	let nonce = frame_system::Pallet::<Runtime>::account_nonce(&who_account);
 
 	tx_ext.0 .7 = frame_system::CheckNonce::<Runtime>::from(nonce);
-	tx_ext.0 .0 .6 =
+	tx_ext.0 .0 .5 =
 		indiv_pallet_people_lite::extension::PeopleLiteAuth::<Runtime>::new(Some(auth_data(nonce)));
 
 	// The implication of the `VerifySignature` extension: every extension after it.
@@ -1206,10 +1212,11 @@ fn build_people_lite_auth_ext(
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
 	let msg = {
-		let implication_base = (0u8, &call);
+		let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 		let implication_explicit = &rest_ext;
 		let implication_implicit = &rest_ext.implicit().unwrap();
 		let encoded_implications =
@@ -1261,10 +1268,11 @@ fn build_signed_as_participant_ext(who: &sr25519::Pair, call: RuntimeCall) -> Un
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
 	let msg = {
-		let implication_base = (0u8, &call);
+		let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 		let implication_explicit = &rest_ext;
 		let implication_implicit = &rest_ext.implicit().unwrap();
 		let encoded_implications =
@@ -1295,8 +1303,8 @@ fn build_as_coin_ext(who_pair: &sr25519::Pair, call: RuntimeCall) -> UncheckedEx
 	let mut tx_ext = base_tx_ext(call.clone());
 	let who_account = pair_to_account_id(who_pair);
 
-	// 1. Set the extension to AsCoin (Index 0.0.8)
-	tx_ext.0 .0 .8 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(
+	// 1. Set the extension to AsCoin (Index 0.0.7)
+	tx_ext.0 .0 .7 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(
 		indiv_pallet_coinage::extension::AsCoinageInfo::AsCoin,
 	));
 
@@ -1333,10 +1341,11 @@ fn build_as_coin_ext(who_pair: &sr25519::Pair, call: RuntimeCall) -> UncheckedEx
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
 	let msg = {
-		let implication_base = (0u8, &call);
+		let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 		let implication_explicit = &rest_ext;
 		let implication_implicit = &rest_ext.implicit().unwrap();
 		let encoded_implications =
@@ -1364,6 +1373,16 @@ fn exec_as_coin(who_pair: &sr25519::Pair, call: RuntimeCall) {
 		.expect("dispatch succeeds");
 }
 
+/// The relay chain block number the parachain sees at parachain block `para_block`.
+///
+/// The parachain produces `BLOCK_PROCESSING_VELOCITY` blocks per relay chain block. Both chains
+/// start at zero here: [`indiv_pallet_relay_randomness::RandomnessEntry::moment`] is written below
+/// with the parachain block number, so an offset between the two clocks shifts the randomness
+/// timing the game flows depend on.
+fn relay_block_for(para_block: BlockNumber) -> RelayBlockNumber {
+	para_block / BLOCK_PROCESSING_VELOCITY
+}
+
 /// Advance the chain to `target_block`
 fn advance_to_block(target_block: frame_system::pallet_prelude::BlockNumberFor<Runtime>) {
 	loop {
@@ -1388,6 +1407,9 @@ fn advance_to_block(target_block: frame_system::pallet_prelude::BlockNumberFor<R
 			&Default::default(),
 		);
 
+		// Simulate the parachain-system inherent moving the relay chain forward.
+		RelaychainDataProvider::<Runtime>::set_block_number(relay_block_for(next));
+
 		// Simulate the parachain-system inherent refreshing the relay randomness, with a
 		// value that varies per block like the relay per-block VRF does.
 		indiv_pallet_relay_randomness::Randomness::<Runtime>::mutate(|values| {
@@ -1400,8 +1422,6 @@ fn advance_to_block(target_block: frame_system::pallet_prelude::BlockNumberFor<R
 		// Run on_poll for pallets that drive state forward
 		let mut wm_people = WeightMeter::with_limit(Weight::MAX);
 		indiv_pallet_people::Pallet::<Runtime>::on_poll(next, &mut wm_people);
-		let mut wm_game = WeightMeter::with_limit(Weight::MAX);
-		indiv_pallet_game::Pallet::<Runtime>::on_poll(next, &mut wm_game);
 		let mut wm_score = WeightMeter::with_limit(Weight::MAX);
 		indiv_pallet_score::Pallet::<Runtime>::on_poll(next, &mut wm_score);
 
@@ -1444,6 +1464,12 @@ fn set_time(secs: u64) {
 /// The coinage instance created by [`setup_external_asset`].
 const COINAGE_INSTANCE_ID: indiv_pallet_coinage::InstanceId = 0;
 
+/// The native-per-external-asset rate [`setup_external_asset`] registers with `pallet-asset-rate`.
+///
+/// Native has 10 decimals, the external asset has 6, and the two are notionally worth the same, so
+/// the rate only reconciles the scales: 1 raw external asset ($10^-6) = 10^4 raw native ($10^-10).
+const EXTERNAL_ASSET_RATE: u32 = 10_000;
+
 /// Setup the external asset used by many pallets.
 fn setup_external_asset() {
 	Assets::force_create(
@@ -1456,12 +1482,10 @@ fn setup_external_asset() {
 	.expect("create asset should work");
 
 	// Set up the asset rate for native <-> external asset conversion.
-	// Native has 10 decimals, external asset has 6 decimals.
-	// 1 raw external asset ($10^-6) = 10^4 raw native ($10^-10), so rate = 10^4.
 	AssetRate::create(
 		RuntimeOrigin::root(),
 		alloc::boxed::Box::new(ExternalAssetLocation::get()),
-		sp_runtime::FixedU128::from_u32(10_000),
+		sp_runtime::FixedU128::from_u32(EXTERNAL_ASSET_RATE),
 	)
 	.expect("create asset rate should work");
 
@@ -1589,22 +1613,27 @@ fn setup_people(count: u32) {
 	}
 }
 
-const GAME_PHASE_SPEEDUP: u32 = 5;
-const IN_BETWEEN_GAMES: u32 = 1_200 / GAME_PHASE_SPEEDUP; // 240 seconds
-const PAYOUT_DURATION: u32 = 300 / GAME_PHASE_SPEEDUP; // 60 blocks (120 seconds)
+const GAME_PHASE_SPEEDUP: u32 = 3;
+const IN_BETWEEN_GAMES: u32 = 1_200 / GAME_PHASE_SPEEDUP; // 400 seconds
+const PAYOUT_DURATION: u32 = 300 / GAME_PHASE_SPEEDUP; // 100 blocks (200 seconds)
 
 /// Reduce game phase durations to speed up game integration tests.
 fn reduce_game_phase_durations() {
 	let durations = crate::people::GamePhaseDurations::get();
+	let minimum = <<Runtime as indiv_pallet_game::Config>::MinStepPhaseDuration as Get<u32>>::get();
+	let shuffle = (durations.shuffle / GAME_PHASE_SPEEDUP).max(minimum);
+	let player_process = (durations.player_process / GAME_PHASE_SPEEDUP).max(minimum);
+	let floor_surplus = (shuffle - durations.shuffle / GAME_PHASE_SPEEDUP) +
+		(player_process - durations.player_process / GAME_PHASE_SPEEDUP);
 
 	Game::set_game_phases(
 		RuntimeOrigin::root(),
 		indiv_pallet_game::PhaseDurationValues {
-			registration: durations.registration / GAME_PHASE_SPEEDUP,
-			shuffle: durations.shuffle / GAME_PHASE_SPEEDUP,
+			registration: durations.registration / GAME_PHASE_SPEEDUP - floor_surplus,
+			shuffle,
 			post_shuffle_margin: durations.post_shuffle_margin / GAME_PHASE_SPEEDUP,
 			reporting: durations.reporting / GAME_PHASE_SPEEDUP,
-			player_process: durations.player_process / GAME_PHASE_SPEEDUP,
+			player_process,
 		},
 	)
 	.unwrap();
@@ -1729,7 +1758,13 @@ fn build_alias_airdrop_vrfs(
 				members.into_iter(),
 			)
 			.expect("opening the ring commitment for the alias signer must succeed");
-			let context = context_for_event(event_id);
+			// The proof is scoped to the product the scheduler stored with the event.
+			let product_name = indiv_pallet_airdrop::Events::<Runtime>::get(event_id)
+				.expect("the airdrop event must have been scheduled")
+				.info
+				.product_name;
+			let context =
+				indiv_pallet_airdrop::Pallet::<Runtime>::context_for_event(&product_name, event_id);
 			Crypto::create(commitment, who_secret, &context[..], &msg[..])
 				.expect("creating the alias airdrop proof must succeed")
 				.0
@@ -1741,9 +1776,9 @@ fn build_alias_airdrop_vrfs(
 }
 
 /// Advance blocks until the airdrop event reaches `Status::Registering`. Tolerates the
-/// event not yet existing — `do_schedule_airdrop` runs inside `Game::on_poll` once a slot
-/// in `GameSchedules` becomes the active game, which takes at least one block after
-/// `Game::schedule_games`.
+/// event not yet existing. `do_schedule_airdrop` runs inside the `start_game` step once a slot
+/// in `GameSchedules` becomes the active game. That takes at least two blocks after
+/// `Game::schedule_games`: the offchain worker submits the step, the next block applies it.
 fn drive_airdrop_to_registering(event_id: [u8; 32]) {
 	const MAX_BLOCKS: u32 = 20_000;
 	let mut seen = false;

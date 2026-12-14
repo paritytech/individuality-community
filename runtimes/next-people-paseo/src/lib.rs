@@ -40,12 +40,12 @@ use assets_common::local_and_foreign_assets::{ForeignAssetReserveData, TargetFro
 use assets_common::migrations::foreign_assets_reserves::ForeignAssetsReservesMigration;
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use cumulus_pallet_parachain_system::{RelayNumberMonotonicallyIncreases, RelaychainDataProvider};
-use cumulus_primitives_core::{AggregateMessageOrigin, ParaId};
+use cumulus_primitives_core::{AggregateMessageOrigin, ParaId, VerifySchedulingSignature};
 #[cfg(not(feature = "runtime-benchmarks"))]
 use frame_support::traits::NeverEnsureOrigin;
 use frame_support::{
 	construct_runtime, derive_impl,
-	dispatch::DispatchClass,
+	dispatch::{DispatchClass, GetDispatchInfo},
 	genesis_builder_helper::{build_state, get_preset},
 	parameter_types,
 	traits::{
@@ -53,7 +53,7 @@ use frame_support::{
 		AsEnsureOriginWithArg, ConstBool, ConstU128, ConstU32, ConstU64, ConstU8, ContainsPair,
 		EitherOfDiverse, InstanceFilter, TransformOrigin,
 	},
-	weights::{ConstantMultiplier, Weight, WeightToFee as _},
+	weights::{ConstantMultiplier, Weight, WeightToFee as WeightToFeeT},
 	PalletId,
 };
 use frame_system::{
@@ -80,13 +80,11 @@ use sp_core::{crypto::KeyTypeId, OpaqueMetadata};
 pub use sp_runtime::BuildStorage;
 use sp_runtime::{
 	generic, impl_opaque_keys,
-	traits::{AccountIdLookup, BlakeTwo256, Block as BlockT},
+	traits::{AccountIdLookup, BlakeTwo256, Block as BlockT, ExtensionVariant},
 	transaction_validity::{TransactionSource, TransactionValidity},
 	ApplyExtrinsicResult, MultiSignature, MultiSigner,
 };
 pub use sp_runtime::{MultiAddress, Perbill, Permill};
-#[cfg(feature = "std")]
-use sp_version::NativeVersion;
 use sp_version::RuntimeVersion;
 /// Paseo network constants - defined locally to avoid version conflicts
 pub mod paseo_constants {
@@ -150,6 +148,7 @@ use xcm_config::{
 	FellowshipLocation, GovernanceLocation, PriceForSiblingParachainDelivery, XcmConfig,
 	XcmOriginToTransactDispatchOrigin,
 };
+use xcm_executor::traits::MatchesFungibles;
 use xcm_runtime_apis::{
 	dry_run::{CallDryRunEffects, Error as XcmDryRunApiError, XcmDryRunEffects},
 	fees::Error as XcmPaymentApiError,
@@ -163,7 +162,7 @@ pub mod async_backing {
 
 	/// The average expected block time that we are targeting.
 	pub const MILLISECS_PER_BLOCK: u64 = 2_000;
-	pub const SLOT_DURATION: u64 = 12_000;
+	pub const SLOT_DURATION: u64 = 24_000;
 
 	// Time is measured by number of blocks.
 	pub const MINUTES: BlockNumber = 60_000 / (MILLISECS_PER_BLOCK as BlockNumber);
@@ -199,8 +198,31 @@ pub type SignedBlock = generic::SignedBlock<Block>;
 /// BlockId type as expected by this runtime.
 pub type BlockId = generic::BlockId<Block>;
 
-/// The extension to the basic transaction logic.
-pub type TransactionExtension = cumulus_pallet_weight_reclaim::StorageWeightReclaim<
+/// The Individuality transaction extension pipeline version.
+pub const INDIVIDUALITY_EXTENSION_VERSION: u8 = 1;
+
+/// The frozen standard transaction extension pipeline version 0.
+/// This follows the fellowship People Polkadot runtime implementation.
+pub type TxExtensionV0 = cumulus_pallet_weight_reclaim::StorageWeightReclaim<
+	Runtime,
+	(
+		frame_system::AuthorizeCall<Runtime>,
+		frame_system::CheckNonZeroSender<Runtime>,
+		frame_system::CheckSpecVersion<Runtime>,
+		frame_system::CheckTxVersion<Runtime>,
+		frame_system::CheckGenesis<Runtime>,
+		frame_system::CheckEra<Runtime>,
+		frame_system::CheckNonce<Runtime>,
+		frame_system::CheckWeight<Runtime>,
+		pallet_asset_tx_payment::ChargeAssetTxPayment<Runtime>,
+		frame_metadata_hash_extension::CheckMetadataHash<Runtime>,
+	),
+>;
+
+/// The transaction extension pipeline version 1 carries the Individuality extensions.
+/// This follows the fellowship People Polkadot runtime implementation with the Paseo
+/// authorization extensions.
+pub type TxExtensionV1 = cumulus_pallet_weight_reclaim::StorageWeightReclaim<
 	Runtime,
 	(
 		// Origin modifiers
@@ -210,7 +232,6 @@ pub type TransactionExtension = cumulus_pallet_weight_reclaim::StorageWeightRecl
 			indiv_pallet_people::extension::AsPerson<Runtime>,
 			indiv_pallet_proof_of_ink::extension::AsProofOfInkParticipant<Runtime>,
 			indiv_pallet_score::ScoreAsParticipant<Runtime>,
-			indiv_pallet_game::GameAsInvited<Runtime>,
 			indiv_pallet_people_lite::extension::PeopleLiteAuth<Runtime>,
 			indiv_pallet_members::extension::AsMember<Runtime>,
 			indiv_pallet_coinage::extension::AsCoinage<Runtime>,
@@ -227,34 +248,32 @@ pub type TransactionExtension = cumulus_pallet_weight_reclaim::StorageWeightRecl
 		frame_system::CheckEra<Runtime>,
 		frame_system::CheckNonce<Runtime>,
 		frame_system::CheckWeight<Runtime>,
-		pallet_skip_feeless_payment::SkipCheckIfFeeless<
-			Runtime,
-			pallet_asset_tx_payment::ChargeAssetTxPayment<Runtime>,
-		>,
+		pallet_asset_tx_payment::ChargeAssetTxPayment<Runtime>,
+		frame_metadata_hash_extension::CheckMetadataHash<Runtime>,
 	),
 >;
 
+/// The transaction extension pipelines a general transaction may select other than version 0.
+pub type TxExtensionOtherVersions =
+	sp_runtime::traits::PipelineAtVers<INDIVIDUALITY_EXTENSION_VERSION, TxExtensionV1>;
+
 /// Unchecked extrinsic type as expected by this runtime.
-pub type UncheckedExtrinsic =
-	generic::UncheckedExtrinsic<Address, RuntimeCall, Signature, TransactionExtension>;
+pub type UncheckedExtrinsic = generic::UncheckedExtrinsic<
+	Address,
+	RuntimeCall,
+	Signature,
+	TxExtensionV0,
+	TxExtensionOtherVersions,
+>;
 
 /// Migrations to apply on runtime upgrade.
 pub type Migrations = (
-	pallet_collator_selection::migration::v2::MigrationToV2<Runtime>,
-	cumulus_pallet_xcmp_queue::migration::v6::MigrateV5ToV6<Runtime>,
 	// Single use! - remove once the upgrade carrying it is live.
-	indiv_pallet_members_notifier::migration::SeedSubscriptionWhitelist<
-		Runtime,
-		people::AssetHubSubscriptionWhitelist,
-	>,
+	indiv_pallet_score::migration::MigrateV1ToV2<Runtime>,
+	// Single use! - remove once the upgrade carrying it is live.
+	indiv_pallet_game::migration::MigrateV1ToV2<Runtime, people::PlayerStatementLimitBeforeV2>,
 	// permanent
 	pallet_xcm::migration::MigrateToLatestXcmVersion<Runtime>,
-	// permanent, a no-op once the chunk page hashes are set (via genesis on this runtime)
-	migrations::ChunkPageHashesInitialization<Runtime, indiv_support::crypto::BandersnatchSuite>,
-	// permanent, a no-op once the people collection exists
-	indiv_pallet_people::migration::CreatePeopleCollection<Runtime>,
-	// permanent, a no-op once the lite people collection exists
-	indiv_pallet_people_lite::migration::CreateLitePeopleCollection<Runtime>,
 );
 
 /// Executive: handles dispatch to the various modules.
@@ -278,18 +297,12 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_name: alloc::borrow::Cow::Borrowed("next-people-paseo"),
 	impl_name: alloc::borrow::Cow::Borrowed("next-people-paseo"),
 	authoring_version: 1,
-	spec_version: 1_000_036,
+	spec_version: 3_007_000,
 	impl_version: 0,
 	apis: RUNTIME_API_VERSIONS,
-	transaction_version: 5,
+	transaction_version: 8,
 	system_version: 1,
 };
-
-/// The version information used to identify this runtime when compiled natively.
-#[cfg(feature = "std")]
-pub fn native_version() -> NativeVersion {
-	NativeVersion { runtime_version: VERSION, can_author_with: Default::default() }
-}
 
 parameter_types! {
 	pub const Version: RuntimeVersion = VERSION;
@@ -377,8 +390,6 @@ impl pallet_balances::Config for Runtime {
 	type ReserveIdentifier = [u8; 8];
 	type RuntimeFreezeReason = RuntimeFreezeReason;
 	type RuntimeHoldReason = RuntimeHoldReason;
-	type FreezeIdentifier = ();
-	type MaxFreezes = ConstU32<0>;
 	type DoneSlashHandler = ();
 }
 
@@ -459,10 +470,6 @@ impl pallet_transaction_payment::Config for Runtime {
 	type WeightInfo = weights::pallet_transaction_payment::WeightInfo<Runtime>;
 }
 
-impl pallet_skip_feeless_payment::Config for Runtime {
-	type RuntimeEvent = RuntimeEvent;
-}
-
 impl pallet_sudo::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
 	type RuntimeCall = RuntimeCall;
@@ -488,6 +495,7 @@ impl cumulus_pallet_parachain_system::Config for Runtime {
 	type ConsensusHook = ConsensusHook;
 	type WeightInfo = weights::cumulus_pallet_parachain_system::WeightInfo<Runtime>;
 	type RelayParentOffset = ConstU32<RELAY_PARENT_OFFSET>;
+	type SchedulingSignatureVerifier = ();
 }
 
 impl indiv_pallet_relay_randomness::Config for Runtime {
@@ -548,7 +556,7 @@ impl pallet_verify_signature::BenchmarkHelper<MultiSignature, AccountId>
 impl pallet_verify_signature::Config for Runtime {
 	type Signature = MultiSignature;
 	type AccountIdentifier = MultiSigner;
-	type WeightInfo = ();
+	type WeightInfo = weights::pallet_verify_signature::WeightInfo<Runtime>;
 	#[cfg(feature = "runtime-benchmarks")]
 	type BenchmarkHelper = VerifySignatureBenchmarkHelper;
 }
@@ -783,6 +791,14 @@ impl pallet_migrations::Config for Runtime {
 	#[cfg(not(feature = "runtime-benchmarks"))]
 	type Migrations = (
 		ForeignAssetsReservesMigration<Runtime, (), migrations::PeoplePaseoAssetsReservesProvider>,
+		// Single use! - remove once the upgrade carrying it is live.
+		indiv_pallet_honour::migration::v1::MigratePointsToActive<Runtime>,
+		// Single use! - remove once the upgrade carrying it is live.
+		indiv_pallet_resources::migration::v2::RecordConsumerAllowances<Runtime>,
+		// Single use! - remove once the upgrade carrying it is live, with `people::V2PlayDeposit`,
+		// `people::PlayDepositReason` and the items in the code debt of `indiv_pallet_game`.
+		// Check first that no account holds `people::PlayDepositReason`.
+		indiv_pallet_game::migration::v3::MigrateV2ToV3<Runtime, people::V2PlayDeposit, Balance>,
 	);
 	// Benchmarks need mocked migrations to guarantee that they succeed.
 	#[cfg(feature = "runtime-benchmarks")]
@@ -801,11 +817,11 @@ impl cumulus_pallet_weight_reclaim::Config for Runtime {
 
 // TODO(paritytech/individuality#1124): choose good value.
 const PEOPLE_IDENTITY_AND_ALIAS_ALLOWANCE_MAX: Balance = UNITS;
-const PEOPLE_IDENTITY_AND_ALIAS_ALLOWANCE_RECOVERY: Balance = CENTS;
-const POI_CANDIDATE_RECOVERY: Balance = CENTS;
-const ACCOUNT_PARTICIPANT_RECOVERY: Balance = CENTS;
+const PEOPLE_IDENTITY_AND_ALIAS_ALLOWANCE_RECOVERY: Balance = CENTS * 3;
+const POI_CANDIDATE_RECOVERY: Balance = CENTS * 3;
+const ACCOUNT_PARTICIPANT_RECOVERY: Balance = CENTS * 3;
 const LITE_PERSON_AND_ALIAS_ALLOWANCE_MAX: Balance = UNITS;
-const LITE_PERSON_AND_ALIAS_ALLOWANCE_RECOVERY: Balance = MILLICENTS;
+const LITE_PERSON_AND_ALIAS_ALLOWANCE_RECOVERY: Balance = MILLICENTS * 3;
 
 #[derive(
 	Clone,
@@ -826,6 +842,78 @@ pub enum RestrictedEntity {
 	InvitedCandidate(AccountId),
 	LitePerson(AccountId),
 	LiteAlias(Alias),
+	/// The holder of the statement store slot of an alias. Usage is tracked per alias, so it
+	/// follows the slot across replacements.
+	StmtStoreHolder(Alias),
+}
+
+/// Drops the usage record of a statement store slot holder once the slot entry is removed.
+pub struct ClearStmtStoreHolderUsage;
+impl indiv_pallet_resources::OnStmtStoreSlotCleared for ClearStmtStoreHolderUsage {
+	fn on_cleared(alias: &Alias) {
+		indiv_pallet_origin_restriction::Usages::<Runtime>::remove(
+			RestrictedEntity::StmtStoreHolder(*alias),
+		);
+	}
+}
+
+/// Relay chain blocks over which a statement store slot holder recovers the fee of one
+/// replacement (15 minutes, 450 parachain blocks).
+const STMT_STORE_HOLDER_RECOVERY_RELAY_BLOCKS: u32 = 150;
+
+/// The fee the origin restriction charges for one statement store slot replacement.
+///
+/// It is the weight and length fee of a replacement transaction with an sr25519 signature, the
+/// scheme the benchmark signs with, and a mortal era. An ecdsa signature costs slightly more.
+fn stmt_store_replacement_fee() -> Balance {
+	let call =
+		RuntimeCall::Resources(indiv_pallet_resources::Call::replace_statement_store_account {
+			period: 0,
+			alias: [0u8; 32],
+			new_account: AccountId::new([0u8; 32]),
+			since: 0,
+		});
+	let signature = MultiSignature::Sr25519(sp_core::sr25519::Signature::from_raw([0u8; 64]));
+	let tx_ext: TxExtensionV1 = (
+		(
+			(),
+			pallet_verify_signature::VerifySignature::<Runtime>::Disabled,
+			indiv_pallet_people::extension::AsPerson::<Runtime>::new(None),
+			indiv_pallet_proof_of_ink::extension::AsProofOfInkParticipant::<Runtime>::new(None),
+			indiv_pallet_score::ScoreAsParticipant::<Runtime>::new(None),
+			indiv_pallet_people_lite::extension::PeopleLiteAuth::<Runtime>::new(None),
+			indiv_pallet_members::extension::AsMember::<Runtime>::new(None),
+			indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(None),
+			indiv_pallet_resources::extension::AsResources::<Runtime>::new(Some(
+				indiv_pallet_resources::extension::AsResourcesInfo::ReplaceStatementStoreAccount(
+					signature,
+				),
+			)),
+			indiv_pallet_honour::extension::VoterAuth::<Runtime>::new(None),
+			frame_system::AuthorizeCall::<Runtime>::new(),
+		),
+		indiv_pallet_origin_restriction::RestrictOrigin::<Runtime>::new(true),
+		frame_system::CheckNonZeroSender::<Runtime>::new(),
+		frame_system::CheckSpecVersion::<Runtime>::new(),
+		frame_system::CheckTxVersion::<Runtime>::new(),
+		frame_system::CheckGenesis::<Runtime>::new(),
+		frame_system::CheckEra::<Runtime>::from(generic::Era::mortal(64, 0)),
+		frame_system::CheckNonce::<Runtime>::from(0),
+		frame_system::CheckWeight::<Runtime>::new(),
+		pallet_asset_tx_payment::ChargeAssetTxPayment::<Runtime>::from(0, None),
+		frame_metadata_hash_extension::CheckMetadataHash::<Runtime>::new(false),
+	)
+		.into();
+	let extrinsic = UncheckedExtrinsic::from_parts(
+		call,
+		generic::Preamble::General(ExtensionVariant::Other(TxExtensionOtherVersions::new(tx_ext))),
+	);
+	let weight_fee = WeightToFee::weight_to_fee(&extrinsic.get_dispatch_info().total_weight());
+	let length_fee = <LengthToFee as WeightToFeeT>::weight_to_fee(&Weight::from_parts(
+		extrinsic.encoded_size() as u64,
+		0,
+	));
+	weight_fee.saturating_add(length_fee)
 }
 
 impl indiv_pallet_origin_restriction::RestrictedEntity<OriginCaller, Balance> for RestrictedEntity {
@@ -846,6 +934,14 @@ impl indiv_pallet_origin_restriction::RestrictedEntity<OriginCaller, Balance> fo
 				max: LITE_PERSON_AND_ALIAS_ALLOWANCE_MAX,
 				recovery_per_block: LITE_PERSON_AND_ALIAS_ALLOWANCE_RECOVERY,
 			},
+			// With `max: 0`, a replacement runs only as a one-time excess at zero usage, so at most
+			// once per recovery of its fee.
+			RestrictedEntity::StmtStoreHolder(_) => Allowance {
+				max: 0,
+				recovery_per_block: stmt_store_replacement_fee()
+					.div_ceil(Balance::from(STMT_STORE_HOLDER_RECOVERY_RELAY_BLOCKS))
+					.max(1),
+			},
 		}
 	}
 	fn restricted_entity(origin_caller: &OriginCaller) -> Option<Self> {
@@ -864,6 +960,8 @@ impl indiv_pallet_origin_restriction::RestrictedEntity<OriginCaller, Balance> fo
 			PeopleLite(LitePerson(account_id)) =>
 				Some(RestrictedEntity::LitePerson(account_id.clone())),
 			PeopleLite(LiteAlias(rev_ca)) => Some(RestrictedEntity::LiteAlias(rev_ca.ca.alias)),
+			Resources(indiv_pallet_resources::Origin::StmtStoreHolder(alias)) =>
+				Some(RestrictedEntity::StmtStoreHolder(*alias)),
 			_ => None,
 		}
 	}
@@ -904,6 +1002,8 @@ impl ContainsPair<RestrictedEntity, RuntimeCall> for OperationAllowedOneTimeExce
 						RuntimeCall::Score(register { .. }) |
 						RuntimeCall::Game(sign_up_with_account { .. }) |
 						RuntimeCall::Game(report { .. }) |
+						RuntimeCall::Game(claim_tenure_credits { .. }) |
+						RuntimeCall::Game(unregister { .. }) |
 						RuntimeCall::Game(offboard { .. }) |
 						RuntimeCall::Game(claim_airdrop { .. })
 				)
@@ -913,6 +1013,12 @@ impl ContainsPair<RestrictedEntity, RuntimeCall> for OperationAllowedOneTimeExce
 				matches!(call, RuntimeCall::Game(sign_up_with_account_lite_invite { .. }))
 			},
 			RestrictedEntity::LitePerson(_) => false,
+			RestrictedEntity::StmtStoreHolder(_) => matches!(
+				call,
+				RuntimeCall::Resources(
+					indiv_pallet_resources::Call::replace_statement_store_account { .. }
+				)
+			),
 		}
 	}
 }
@@ -923,18 +1029,24 @@ pub struct OriginRestrictionBenchmarkHelper;
 impl indiv_pallet_origin_restriction::BenchmarkHelper<OriginCaller, RuntimeCall>
 	for OriginRestrictionBenchmarkHelper
 {
+	/// The statement store holder pair, whose allowance computes the replacement fee estimate
+	/// on every validation, so the extension weight covers that cost.
 	fn excess_pair() -> (OriginCaller, RuntimeCall) {
 		(
-			OriginCaller::Score(indiv_pallet_score::Origin::AccountParticipant(
-				sp_runtime::AccountId32::new([0u8; 32]),
-			)),
-			RuntimeCall::Score(indiv_pallet_score::Call::cash_out {}),
+			OriginCaller::Resources(indiv_pallet_resources::Origin::StmtStoreHolder([0u8; 32])),
+			RuntimeCall::Resources(indiv_pallet_resources::Call::replace_statement_store_account {
+				period: 0,
+				alias: [0u8; 32],
+				new_account: AccountId::new([0u8; 32]),
+				since: 0,
+			}),
 		)
 	}
 }
 
 impl indiv_pallet_origin_restriction::Config for Runtime {
 	type WeightInfo = weights::indiv_pallet_origin_restriction::WeightInfo<Runtime>;
+	type BlockNumberProvider = RelaychainDataProvider<Runtime>;
 	type RestrictedEntity = RestrictedEntity;
 	type OperationAllowedOneTimeExcess = OperationAllowedOneTimeExcess;
 	#[cfg(feature = "runtime-benchmarks")]
@@ -996,6 +1108,7 @@ impl pallet_assets::Config for Runtime {
 	type Extra = ();
 	type WeightInfo = weights::pallet_assets_assets::WeightInfo<Runtime>;
 	type CallbackHandle = ();
+	type AssetIdAllocator = ();
 	type AssetAccountDeposit = AssetAccountDeposit;
 	type RemoveItemsLimit = frame_support::traits::ConstU32<1000>;
 	#[cfg(feature = "runtime-benchmarks")]
@@ -1036,6 +1149,7 @@ impl pallet_assets::Config<PoolAssetsInstance> for Runtime {
 	type Holder = ();
 	type Extra = ();
 	type CallbackHandle = ();
+	type AssetIdAllocator = ();
 	type WeightInfo = weights::pallet_assets_pool::WeightInfo<Runtime>;
 	#[cfg(feature = "runtime-benchmarks")]
 	type BenchmarkHelper = ();
@@ -1056,6 +1170,8 @@ parameter_types! {
 	pub StakingPotAccount: AccountId =
 		<pallet_collator_selection::StakingPotAccountId<Runtime> as frame_support::traits::TypedGet>::get();
 	pub LpFee: Permill = Permill::from_rational(3u32, 1_000u32); // 0.3%
+	/// The highest swap fee `AdminOrigin` can set on a single pool.
+	pub MaxSwapFee: Permill = Permill::from_percent(2);
 	/// Storage deposit for the pool entry and for its liquidity token, plus the deposit an asset
 	/// costs to register, so that creating a pool is no cheaper than creating the asset it pairs.
 	pub const PoolSetupFee: Balance = deposit(1, 4) + AssetDeposit::get();
@@ -1101,6 +1217,8 @@ impl pallet_asset_conversion::Config for Runtime {
 	type PoolSetupFeeTarget = ResolveAssetTo<StakingPotAccount, Self::Assets>;
 	type LiquidityWithdrawalFee = LiquidityWithdrawalFee;
 	type LPFee = LpFee;
+	type AdminOrigin = EnsureRoot<AccountId>;
+	type MaxSwapFee = MaxSwapFee;
 	type PalletId = AssetConversionPalletId;
 	// Every pool holds the native asset on one side (see `PoolLocator`), so swapping one asset for
 	// another takes two hops through native. Coinage itself only ever swaps an asset for native,
@@ -1166,7 +1284,7 @@ impl<LocalCall> CreateTransaction<LocalCall> for Runtime
 where
 	RuntimeCall: From<LocalCall>,
 {
-	type Extension = TransactionExtension;
+	type Extension = TxExtensionV0;
 	fn create_transaction(
 		call: <Self as frame_system::offchain::CreateTransactionBase<LocalCall>>::RuntimeCall,
 		extension: Self::Extension,
@@ -1194,21 +1312,7 @@ where
 {
 	fn create_extension() -> Self::Extension {
 		(
-			(
-				(),
-				pallet_verify_signature::VerifySignature::<Runtime>::Disabled,
-				indiv_pallet_people::extension::AsPerson::<Runtime>::new(None),
-				indiv_pallet_proof_of_ink::extension::AsProofOfInkParticipant::<Runtime>::new(None),
-				indiv_pallet_score::ScoreAsParticipant::<Runtime>::new(None),
-				indiv_pallet_game::GameAsInvited::<Runtime>::new(None),
-				indiv_pallet_people_lite::extension::PeopleLiteAuth::<Runtime>::new(None),
-				indiv_pallet_members::extension::AsMember::<Runtime>::new(None),
-				indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(None),
-				indiv_pallet_resources::extension::AsResources::<Runtime>::new(None),
-				indiv_pallet_honour::extension::VoterAuth::<Runtime>::new(None),
-				frame_system::AuthorizeCall::<Runtime>::new(),
-			),
-			indiv_pallet_origin_restriction::RestrictOrigin::<Runtime>::new(false),
+			frame_system::AuthorizeCall::<Runtime>::new(),
 			frame_system::CheckNonZeroSender::<Runtime>::new(),
 			frame_system::CheckSpecVersion::<Runtime>::new(),
 			frame_system::CheckTxVersion::<Runtime>::new(),
@@ -1222,10 +1326,8 @@ where
 			)),
 			frame_system::CheckNonce::<Runtime>::from(0),
 			frame_system::CheckWeight::<Runtime>::new(),
-			pallet_skip_feeless_payment::SkipCheckIfFeeless::<
-				Runtime,
-				pallet_asset_tx_payment::ChargeAssetTxPayment<Runtime>,
-			>::from(pallet_asset_tx_payment::ChargeAssetTxPayment::<Runtime>::from(0u128, None)),
+			pallet_asset_tx_payment::ChargeAssetTxPayment::<Runtime>::from(0u128, None),
+			frame_metadata_hash_extension::CheckMetadataHash::<Runtime>::new(false),
 		)
 			.into()
 	}
@@ -1248,7 +1350,6 @@ construct_runtime!(
 		// Monetary stuff.
 		Balances: pallet_balances = 10,
 		TransactionPayment: pallet_transaction_payment = 11,
-		SkipFeelessPayment: pallet_skip_feeless_payment = 12,
 		OriginRestriction: indiv_pallet_origin_restriction = 13,
 		Assets: pallet_assets = 14,
 		AssetsHolder: pallet_assets_holder = 15,
@@ -1316,6 +1417,7 @@ mod benches {
 		[pallet_session, SessionBench::<Runtime>]
 		[pallet_proxy, Proxy]
 		[pallet_utility, Utility]
+		[pallet_verify_signature, VerifySignature]
 		[pallet_timestamp, Timestamp]
 		[pallet_migrations, MultiBlockMigrations]
 		[pallet_parameters, Parameters]
@@ -1371,6 +1473,16 @@ impl_runtime_apis! {
 	impl cumulus_primitives_core::RelayParentOffsetApi<Block> for Runtime {
 		fn relay_parent_offset() -> u32 {
 			RELAY_PARENT_OFFSET
+		}
+
+		fn max_claim_queue_offset() -> u8 {
+			cumulus_pallet_parachain_system::Pallet::<Runtime>::max_claim_queue_offset()
+		}
+	}
+
+	impl cumulus_primitives_core::SchedulingV3EnabledApi<Block> for Runtime {
+		fn scheduling_v3_enabled() -> bool {
+			<Runtime as cumulus_pallet_parachain_system::Config>::SchedulingSignatureVerifier::V3_SCHEDULING_ENABLED
 		}
 	}
 
@@ -1518,25 +1630,24 @@ impl_runtime_apis! {
 
 	impl xcm_runtime_apis::fees::XcmPaymentApi<Block> for Runtime {
 		fn query_acceptable_payment_assets(xcm_version: xcm::Version) -> Result<Vec<VersionedAssetId>, XcmPaymentApiError> {
-			let acceptable_assets = alloc::vec![AssetId(xcm_config::AssetHubLocation::get())];
+			// PAS and existing rated assets accepted by the same matcher as the trader.
+			let acceptable_assets = core::iter::once(AssetId(xcm_config::RelayLocation::get()))
+				.chain(
+					pallet_asset_rate::ConversionRateToNative::<Runtime>::iter_keys()
+						.filter(|location| {
+							xcm_config::AssetsConvertedConcreteId::matches_fungibles(
+								&(location.clone(), 1u128).into(),
+							).is_ok() && pallet_assets::Asset::<Runtime>::contains_key(location)
+						})
+						.map(AssetId),
+				)
+				.collect::<Vec<_>>();
 			PolkadotXcm::query_acceptable_payment_assets(xcm_version, acceptable_assets)
 		}
 
 		fn query_weight_to_asset_fee(weight: Weight, asset: VersionedAssetId) -> Result<u128, XcmPaymentApiError> {
-			match asset.try_as::<AssetId>() {
-				Ok(asset_id) if asset_id.0 == xcm_config::AssetHubLocation::get() => {
-					// for native token
-					Ok(WeightToFee::weight_to_fee(&weight))
-				},
-				Ok(asset_id) => {
-					log::trace!(target: "xcm::xcm_runtime_apis", "query_weight_to_asset_fee - unhandled asset_id: {asset_id:?}!");
-					Err(XcmPaymentApiError::AssetNotFound)
-				},
-				Err(_) => {
-					log::trace!(target: "xcm::xcm_runtime_apis", "query_weight_to_asset_fee - failed to convert asset: {asset:?}!");
-					Err(XcmPaymentApiError::VersionedConversionFailed)
-				}
-			}
+			type Trader = <XcmConfig as xcm_executor::Config>::Trader;
+			PolkadotXcm::query_weight_to_asset_fee::<Trader>(weight, asset)
 		}
 
 		fn query_xcm_weight(message: VersionedXcm<()>) -> Result<Weight, XcmPaymentApiError> {
@@ -1548,7 +1659,8 @@ impl_runtime_apis! {
 			message: VersionedXcm<()>,
 			asset_id: VersionedAssetId,
 		) -> Result<VersionedAssets, XcmPaymentApiError> {
-			PolkadotXcm::query_delivery_fees::<()>(destination, message, asset_id)
+			type AssetExchanger = <xcm_config::XcmConfig as xcm_executor::Config>::AssetExchanger;
+			PolkadotXcm::query_delivery_fees::<AssetExchanger>(destination, message, asset_id)
 		}
 	}
 
@@ -1574,6 +1686,31 @@ impl_runtime_apis! {
 		}
 	}
 
+	impl xcm_runtime_apis::authorized_aliases::AuthorizedAliasersApi<Block> for Runtime {
+		fn authorized_aliasers(target: VersionedLocation) -> Result<
+			Vec<xcm_runtime_apis::authorized_aliases::OriginAliaser>,
+			xcm_runtime_apis::authorized_aliases::Error
+		> {
+			PolkadotXcm::authorized_aliasers(target)
+		}
+
+		fn is_authorized_alias(origin: VersionedLocation, target: VersionedLocation) -> Result<
+			bool,
+			xcm_runtime_apis::authorized_aliases::Error
+		> {
+			PolkadotXcm::is_authorized_alias(origin, target)
+		}
+	}
+
+	impl xcm_runtime_apis::trusted_query::TrustedQueryApi<Block> for Runtime {
+		fn is_trusted_reserve(asset: VersionedAsset, location: VersionedLocation) -> xcm_runtime_apis::trusted_query::XcmTrustedQueryResult {
+			PolkadotXcm::is_trusted_reserve(asset, location)
+		}
+		fn is_trusted_teleporter(asset: VersionedAsset, location: VersionedLocation) -> xcm_runtime_apis::trusted_query::XcmTrustedQueryResult {
+			PolkadotXcm::is_trusted_teleporter(asset, location)
+		}
+	}
+
 	impl indiv_pallet_mob_rule::runtime_api::MobRuleApi<Block, AccountId, Balance> for Runtime {
 		fn voted_on(voter: &Alias, done_only: bool) -> Vec<indiv_pallet_mob_rule::CaseIndex> {
 			MobRule::voted_on(voter, done_only)
@@ -1588,12 +1725,15 @@ impl_runtime_apis! {
 		}
 	}
 
-	impl indiv_pallet_game::runtime_api::PalletGameApi<Block, Balance> for Runtime {
-		fn play_deposit() -> Balance {
-			indiv_pallet_game::PlayDepositAmount::<Runtime>::get()
+	impl indiv_pallet_game::runtime_api::PalletGameApi<Block, AccountId> for Runtime {
+		fn tenure_credits(
+			player: indiv_support::identity::AccountOrPerson<AccountId>,
+		) -> Result<u32, sp_runtime::DispatchError> {
+			Game::tenure_credits(player)
 		}
 	}
 
+	#[api_version(2)]
 	impl indiv_pallet_nft_credits::runtime_api::NftCreditsApi<Block, AccountId, BlockNumber> for Runtime {
 		fn nft_claim_credit_roots(
 			claimant: indiv_support::identity::AccountOrPerson<AccountId>,
@@ -1602,18 +1742,24 @@ impl_runtime_apis! {
 		}
 
 		fn nft_claim_credit_proofs(
-			award_block: BlockNumber,
+			tree_block: BlockNumber,
 			claimant: indiv_support::identity::AccountOrPerson<AccountId>,
 		) -> Result<Vec<indiv_pallet_nft_credits::NftClaimCreditProof>, indiv_pallet_nft_credits::NftClaimCreditProofError> {
-			NftCredits::nft_claim_credit_proofs(award_block, &claimant)
+			NftCredits::nft_claim_credit_proofs(tree_block, &claimant)
 		}
 
 		fn nft_claim_credit_proof_from_awards(
-			award_block: BlockNumber,
+			tree_block: BlockNumber,
 			awards: Vec<indiv_pallet_nft_credits::NftClaimCreditAward<AccountId>>,
 			leaf_index: u32,
 		) -> Result<indiv_pallet_nft_credits::NftClaimCreditProof, indiv_pallet_nft_credits::NftClaimCreditProofError> {
-			NftCredits::nft_claim_credit_proof_from_awards(award_block, awards, leaf_index)
+			NftCredits::nft_claim_credit_proof_from_awards(tree_block, awards, leaf_index)
+		}
+
+		fn nft_claim_credit_blocks(
+			claimant: indiv_support::identity::AccountOrPerson<AccountId>,
+		) -> Vec<(BlockNumber, indiv_pallet_nft_credits::NftClaimCreditBlockState)> {
+			NftCredits::nft_claim_credit_blocks(&claimant)
 		}
 	}
 
@@ -1762,6 +1908,39 @@ impl_runtime_apis! {
 						fun: Fungible(ExistentialDeposit::get()),
 					}
 				}
+
+				fn get_assets(n: u32) -> XcmAssets {
+					use frame_support::traits::tokens::fungible;
+					let account: AccountId = frame_benchmarking::whitelisted_caller();
+					frame_support::assert_ok!(<Balances as fungible::Mutate<_>>::mint_into(
+						&account,
+						ExistentialDeposit::get(),
+					));
+					let amount = 1_000_000u128;
+					// Worst case: `n` distinct foreign assets, which `AssetTransactors` matches
+					// after the native token.
+					let assets = (0..n)
+						.map(|i| {
+							let asset_location = Location::new(
+								1,
+								[Parachain(3000), PalletInstance(53), GeneralIndex((1984 + i).into())],
+							);
+							frame_support::assert_ok!(Assets::force_create(
+								RuntimeOrigin::root(),
+								asset_location.clone(),
+								account.clone().into(),
+								true,
+								1u128,
+							));
+							Asset { id: AssetId(asset_location), fun: Fungible(amount) }
+						})
+						.collect::<Vec<_>>();
+					assets.into()
+				}
+
+				fn batch_call(calls: Vec<RuntimeCall>) -> Option<RuntimeCall> {
+					Some(RuntimeCall::Utility(pallet_utility::Call::batch { calls }))
+				}
 			}
 
 			impl pallet_xcm_benchmarks::Config for Runtime {
@@ -1875,7 +2054,7 @@ impl_runtime_apis! {
 				}
 
 				fn alias_origin() -> Result<(Location, Location), BenchmarkError> {
-					Err(BenchmarkError::Skip)
+					Ok(system_parachains_common::benchmarking::set_up_worst_case_authorized_alias::<Runtime>())
 				}
 			}
 

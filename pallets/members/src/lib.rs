@@ -188,6 +188,11 @@ pub mod pallet {
 	pub type Collections<T: Config> =
 		StorageMap<_, Identity, Identifier, CollectionInfo<T::AccountId, T::Location>>;
 
+	/// Identifiers of collections marked for deletion. No new collection can use them. Entries
+	/// are never removed.
+	#[pallet::storage]
+	pub type RetiredIdentifiers<T: Config> = StorageMap<_, Identity, Identifier, ()>;
+
 	/// Collections that have been marked for deletion and are being processed.
 	/// Once a collection is moved here, normal operations will fail with CollectionNotFound.
 	#[pallet::storage]
@@ -407,6 +412,8 @@ pub mod pallet {
 		CollectionNotFound,
 		/// The collection already exists.
 		CollectionAlreadyExists,
+		/// The identifier belonged to a deleted collection and cannot be reused.
+		IdentifierRetired,
 		/// Too many collections for this owner.
 		TooManyCollections,
 		/// Flexible collections must use the MaxFlexibleRingExponent ring size.
@@ -846,7 +853,7 @@ pub mod pallet {
 		) -> DispatchResultWithPostInfo {
 			let origin_member = match origin.into_caller().try_into() {
 				Ok(Origin::<T>::SelfInclude(m)) => m,
-				_ => return Err(frame_support::error::BadOrigin.into()),
+				_ => return Err(sp_runtime::traits::BadOrigin.into()),
 			};
 			ensure!(origin_member == member, Error::<T>::NotMember);
 
@@ -2060,22 +2067,26 @@ pub mod pallet {
 				RingKeys::<T>::insert((*identifier, ring_index, 0u32), new_keys);
 			}
 
-			Root::<T>::mutate(identifier, ring_index, |maybe_root| {
-				if let Some(root) = maybe_root {
-					// Store the old root for the retention period.
-					OldRoots::<T>::insert(
-						(*identifier, ring_index, BigEndianU32(root.revision)),
-						OldRoot { root: root.root.clone(), archived_at: T::Clock::now().as_secs() },
-					);
+			if let Some(mut root) = Root::<T>::get(identifier, ring_index) {
+				// Store the old root for the retention period.
+				OldRoots::<T>::insert(
+					(*identifier, ring_index, BigEndianU32(root.revision)),
+					OldRoot { root: root.root, archived_at: T::Clock::now().as_secs() },
+				);
 
-					// The revision will be incremented on the next call of `build_ring` when at
-					// least `OnboardingSize` members are built into the root.
-					let empty_intermediate = T::Crypto::start_members(capacity);
-					root.intermediate = empty_intermediate.clone();
-					root.root = T::Crypto::finish_members(empty_intermediate);
-					root.revision = root.revision.saturating_add(1);
-				}
-			});
+				// Replace the root with an empty root at the next revision.
+				let empty_intermediate = T::Crypto::start_members(capacity);
+				root.root = T::Crypto::finish_members(empty_intermediate.clone());
+				root.intermediate = empty_intermediate;
+				root.revision = root.revision.saturating_add(1);
+				Root::<T>::insert(identifier, ring_index, &root);
+
+				T::OnRingRootChange::on_ring_root_change(
+					*identifier,
+					ring_index,
+					RingRootOp::Built { revision: root.revision, root: &root.root },
+				);
+			}
 
 			if retained_keys_count > 0 {
 				StaleRings::<T>::insert(identifier, ring_index, ());
@@ -2964,6 +2975,12 @@ pub mod pallet {
 					!SuspendedCollections::<T>::contains_key(identifier),
 				Error::<T>::CollectionAlreadyExists
 			);
+			// Reuse restarts the ring revisions at zero, so a mapping from the deleted collection
+			// would verify against the new one.
+			ensure!(
+				!RetiredIdentifiers::<T>::contains_key(identifier),
+				Error::<T>::IdentifierRetired
+			);
 			// Flexible collections can only use sizes less than or equal to the
 			// `MaxFlexibleRingExponent` ring size. This ensures they never need more than one page
 			// for ring keys storage.
@@ -3084,7 +3101,7 @@ pub mod pallet {
 			identifier: &Identifier,
 			ring_index: RingIndex,
 		) -> DispatchResult {
-			// Keep onboarding batches until the queue is exhausted.
+			// Respects the onboarding size: leftover members stay queued.
 			while Self::onboard_members(identifier, true).is_ok() {}
 			// Build the ring including all onboarded-but-not-yet-included members.
 			let collection =
@@ -3093,6 +3110,34 @@ pub mod pallet {
 			while let Some(to_include) = Self::should_build_ring(identifier, ring_index, limit) {
 				Self::build_ring(identifier, ring_index, to_include)?;
 			}
+			Ok(())
+		}
+
+		#[cfg(feature = "runtime-benchmarks")]
+		fn seal_current_ring(identifier: &Identifier) -> DispatchResult {
+			let collection =
+				Collections::<T>::get(identifier).ok_or(Error::<T>::CollectionNotFound)?;
+			ensure!(collection.mode == RingMode::AppendOnly, Error::<T>::InvalidRing);
+			ensure!(!SuspendedCollections::<T>::contains_key(identifier), Error::<T>::InvalidRing);
+
+			let current_ring = CurrentRingIndex::<T>::get(identifier);
+			ensure!(Root::<T>::contains_key(identifier, current_ring), Error::<T>::InvalidRing);
+			RingKeysStatus::<T>::try_mutate(
+				identifier,
+				current_ring,
+				|status| -> DispatchResult {
+					ensure!(
+						status.total > 0 && status.total == status.included,
+						Error::<T>::InvalidRing
+					);
+					ensure!(status.immutable_since.is_none(), Error::<T>::InvalidRing);
+					status.immutable_since = Some(T::Clock::now().as_secs());
+					Ok(())
+				},
+			)?;
+
+			let next_ring = current_ring.checked_add(1).ok_or(ArithmeticError::Overflow)?;
+			CurrentRingIndex::<T>::insert(identifier, next_ring);
 			Ok(())
 		}
 
@@ -3113,6 +3158,7 @@ pub mod pallet {
 			// Move collection from Collections to SuspendedCollections
 			Collections::<T>::remove(identifier);
 			SuspendedCollections::<T>::insert(identifier, collection_info);
+			RetiredIdentifiers::<T>::insert(identifier, ());
 
 			Self::deposit_event(Event::CollectionMarkedForDeletion { identifier: *identifier });
 
@@ -3164,6 +3210,9 @@ impl<T: Config> RingRootsProvider<MembersOf<T>> for Pallet<T> {
 		identifier: Identifier,
 		indices: &[RingIndex],
 	) -> Vec<(RingIndex, MembersOf<T>, RevisionIndex)> {
+		if !Collections::<T>::contains_key(identifier) {
+			return Vec::new();
+		}
 		indices
 			.iter()
 			.filter_map(|&idx| Root::<T>::get(identifier, idx).map(|r| (idx, r.root, r.revision)))
@@ -3184,6 +3233,9 @@ impl<T: Config> RingRootsProvider<MembersOf<T>> for Pallet<T> {
 		after_key: Option<RingIndex>,
 		limit: u32,
 	) -> Vec<(RingIndex, MembersOf<T>, RevisionIndex)> {
+		if !Collections::<T>::contains_key(identifier) {
+			return Vec::new();
+		}
 		match after_key {
 			Some(key) => {
 				let raw_key = Root::<T>::hashed_key_for(identifier, key);

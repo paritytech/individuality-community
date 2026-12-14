@@ -137,7 +137,6 @@ impl pallet_balances::Config for Test {
 	type ReserveIdentifier = [u8; 8];
 	type RuntimeHoldReason = RuntimeHoldReason;
 	type RuntimeFreezeReason = RuntimeFreezeReason;
-	type FreezeIdentifier = ();
 }
 
 // The TestAccountContexts type, which must implement trait Contains and return true only for the
@@ -270,6 +269,7 @@ impl indiv_pallet_people::Config for Test {
 	type WeightInfo = ();
 	type AccountContexts = TestAccountContexts;
 	type MemberService = Members;
+	type Clock = TestClock;
 	type CollectionOwner = PeopleCollectionOwner;
 	type OnboardingQueuePageSize = ConstU32<512>;
 	type RingExponent = FlexibleRingExp;

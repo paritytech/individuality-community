@@ -207,7 +207,7 @@ parameter_types! {
 /// // Full 16 page deposit, to be paid on top of the above base
 /// sp_io::TestExternalities::default().execute_with(|| {
 /// let deposit = next_asset_hub_paseo_runtime::staking::SignedDepositPerPage::get() * 16;
-///     assert_eq!(deposit, 10_6_368_000_000); // around 10.6 DOTs
+///     assert_eq!(deposit, 10_6_369_600_000); // around 10.6 DOTs
 /// })
 /// ```
 pub struct GeometricDeposit;
@@ -231,6 +231,8 @@ parameter_types! {
 	pub EjectGraceRatio: Perbill = Perbill::from_percent(100);
 	/// 5 DOT as the reward for the best signed submission.
 	pub RewardBase: Balance = UNITS * 5;
+	/// The DAP buffer account, used as the signed-phase reward pot.
+	pub SignedRewardPot: Option<AccountId> = Some(Dap::buffer_account());
 }
 
 impl multi_block::signed::Config for Runtime {
@@ -241,8 +243,11 @@ impl multi_block::signed::Config for Runtime {
 	type DepositPerPage = SignedDepositPerPage;
 	type InvulnerableDeposit = InvulnerableFixedDeposit;
 	type RewardBase = RewardBase;
+	type MaxFeeRefund = multi_block::signed::FullSubmissionFee<Runtime, TransactionPayment>;
 	type MaxSubmissions = MaxSignedSubmissions;
 	type EstimateCallFee = TransactionPayment;
+	type Slash = Dap;
+	type RewardSource = multi_block::signed::ReactivatingPot<SignedRewardPot, Balances>;
 	type WeightInfo = weights::pallet_election_provider_multi_block_signed::WeightInfo<Runtime>;
 }
 
@@ -436,6 +441,8 @@ parameter_types! {
 
 impl pallet_staking_async::Config for Runtime {
 	type Filter = ();
+	// This runtime has no `pallet-validator-set-announcer`.
+	type OnEraStart = ();
 	type OldCurrency = Balances;
 	type Currency = Balances;
 	type CurrencyBalance = Balance;
@@ -473,6 +480,9 @@ impl pallet_staking_async::Config for Runtime {
 	type StakerRewardCalculator = pallet_staking_async::reward::DefaultStakerRewardCalculator<Self>;
 	type MaxPruningItems = MaxPruningItems;
 	type WeightInfo = weights::pallet_staking_async::WeightInfo<Runtime>;
+	// A validator is inactive in an era if it earned zero points in every service.
+	// `chill_inactive` stays disabled while no `ChillInactiveThreshold` is stored.
+	type IsValidatorInactive = pallet_staking_async::AllZero;
 }
 
 sp_runtime::impl_opaque_keys! {
@@ -595,7 +605,7 @@ impl Convert<rc_client::KeysMessage<AccountId>, Xcm<()>> for KeysMessageToXcm {
 			rc_client::KeysMessage::PurgeKeys { stash } =>
 				RelayChainRuntimePallets::AhClient(AhClientCalls::PurgeKeys { stash }).encode(),
 		};
-		rc_client::build_transact_xcm(encoded_call)
+		rc_client::build_transact_xcm(encoded_call, OriginKind::Native)
 	}
 }
 
@@ -689,10 +699,10 @@ impl<LocalCall> frame_system::offchain::CreateTransaction<LocalCall> for Runtime
 where
 	RuntimeCall: From<LocalCall>,
 {
-	type Extension = TxExtension;
+	type Extension = TxExtensionV0;
 
-	fn create_transaction(call: RuntimeCall, extension: TxExtension) -> UncheckedExtrinsic {
-		generic::UncheckedExtrinsic::new_transaction(call, extension).into()
+	fn create_transaction(call: RuntimeCall, extension: TxExtensionV0) -> UncheckedExtrinsic {
+		GenericUncheckedExtrinsic::new_transaction(call, extension).into()
 	}
 }
 
@@ -755,9 +765,10 @@ mod tests {
 	use cumulus_primitives_core::{
 		relay_chain::BlockNumber as RC_BlockNumber, PersistedValidationData,
 	};
-	use pallet_staking_async::EraPayout as _;
+	use pallet_staking_async::{EraPayout as _, IsValidatorInactive};
 	use paseo_runtime_constants::time::YEARS as RC_YEARS;
 	use sp_runtime::{Perbill, Percent};
+	use sp_staking::ServiceKind::{self, Collation, RelayConsensus};
 	use sp_weights::constants::{WEIGHT_PROOF_SIZE_PER_KB, WEIGHT_REF_TIME_PER_MILLIS};
 	// TODO: in the future, make these tests use remote-ext and increase their longevity.
 
@@ -765,6 +776,24 @@ mod tests {
 	const APPROX_PRE_CAP_STAKING: Balance = 279_477 * UNITS;
 	const APPROX_PRE_CAP_TREASURY: Balance = 49_320 * UNITS;
 	const APPROX_PRE_CAP_TOTAL: Balance = APPROX_PRE_CAP_STAKING + APPROX_PRE_CAP_TREASURY;
+
+	/// This runtime chills a validator only if it earned zero points in every service, relay chain
+	/// consensus included.
+	#[test]
+	fn validator_is_inactive_only_with_zero_points_in_every_service() {
+		let is_inactive = |points: &[(ServiceKind, u32)]| {
+			<Runtime as pallet_staking_async::Config>::IsValidatorInactive::is_inactive(
+				0,
+				&AccountId::from([0u8; 32]),
+				points,
+			)
+		};
+
+		assert!(is_inactive(&[]));
+		assert!(is_inactive(&[(RelayConsensus, 0)]));
+		assert!(!is_inactive(&[(RelayConsensus, 1)]));
+		assert!(!is_inactive(&[(RelayConsensus, 0), (Collation, 1)]));
+	}
 
 	#[test]
 	fn inflation_sanity_check() {

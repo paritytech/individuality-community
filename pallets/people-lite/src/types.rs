@@ -54,41 +54,45 @@ pub struct LitePersonInfo<Member, Method> {
 pub type LitePersonInfoOf<T> =
 	LitePersonInfo<MemberOf<T>, RecognitionMethod<<T as frame_system::Config>::AccountId>>;
 
+/// Paid registrations accepted in one throttled period.
+#[derive(
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	Clone,
+	Default,
+	PartialEq,
+	Eq,
+	Debug,
+	TypeInfo,
+	MaxEncodedLen,
+)]
+pub struct PaidRegistrationWindow {
+	/// The period index, the current Unix time divided by `PaidRegistrationPeriod`.
+	pub period: u32,
+	/// The number of paid registrations accepted in `period`.
+	pub registrations: u32,
+}
+
 /// Request parameters to be automatically enrolled as a lite consumer when registering as a lite
 /// person.
 #[derive(
 	Encode, Decode, DecodeWithMemTracking, Clone, PartialEq, Eq, Debug, TypeInfo, MaxEncodedLen,
 )]
 pub struct LiteConsumerRegistrationParams<AccountId, Signature> {
-	/// The signature of the user, constructed as shown in [Self::signing_payload].
+	/// The user's signature over [Self::signing_payload] in the personhood signing context.
 	pub signature: Signature,
 	/// The account ID of the user.
 	pub account: AccountId,
 	/// The identifier key of the user.
 	pub identifier_key: CommunicationIdentifier,
-	/// The user's chosen username.
-	pub username: Username,
-	/// The user's chosen reserved username, if applicable.
-	pub reserved_username: Option<Username>,
 }
 
 impl<AccountId: Encode, Signature: Encode> LiteConsumerRegistrationParams<AccountId, Signature> {
-	/// Creates a payload to be signed by the user for a consumer registration request.
-	///
-	/// The signing payload will not contain the `.` separator and the following digits of the
-	/// username, as they can be chosen by the attester after the user settles on the primary alpha
-	/// part of the username.
+	/// Creates the consumer registration payload. The user signs it in the personhood signing
+	/// context.
 	pub fn signing_payload(&self, verifier: &AccountId) -> alloc::vec::Vec<u8> {
-		let separator_idx =
-			self.username.iter().position(|b| *b == b'.').unwrap_or(self.username.len());
-		(
-			&self.account,
-			verifier,
-			&self.identifier_key,
-			&self.username[..separator_idx],
-			&self.reserved_username,
-		)
-			.encode()
+		(&self.account, verifier, &self.identifier_key).encode()
 	}
 }
 

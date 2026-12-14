@@ -21,27 +21,31 @@ use super::*;
 use codec::Encode;
 use frame_benchmarking::v2::{benchmarks, *};
 
-pub trait BenchmarkHelper<AccountSignature, TicketSignature, Ticket, AccountId, AirdropAssetId> {
+pub trait BenchmarkHelper<AccountSignature, AccountId, AirdropAssetId> {
+	/// The footprint of [`Self::V2PlayDeposit`].
+	type V2PlayDepositFootprint: From<u32>;
+	/// The play deposit of storage version 2, which the benchmark of
+	/// [`migration::v3::MigrateV2ToV3`] releases.
+	type V2PlayDeposit: frame_support::traits::Consideration<
+		AccountId,
+		Self::V2PlayDepositFootprint,
+	>;
+
 	/// Creates an account deterministically from seed.
 	fn create_account(seed: u64) -> AccountId;
 	/// Creates a signature for a given message using an account.
 	fn sign_account(seed: u64, msg: &[u8]) -> AccountSignature;
-	/// Creates a ticket given a seed.
-	fn create_ticket(seed: u64) -> Ticket;
-	/// Creates a signature for a given ticket.
-	fn sign_ticket(seed: u64, msg: &[u8]) -> TicketSignature;
 	/// Moves in time away from the genesis block.
 	/// Depends on `UnixTime` implementation.
 	/// Needed due to the fact that pallet_timestamp::now() fails at genesis block.
 	fn set_valid_time();
 	fn set_time(now: core::time::Duration);
-	fn fund_account(acc: AccountId);
 	/// An asset id for the airdrop.
 	fn airdrop_asset_id() -> AirdropAssetId;
 }
 
 #[benchmarks(
-	where T: indiv_pallet_airdrop::Config + core::marker::Send + core::marker::Sync
+	where T: indiv_pallet_airdrop::Config
 		+ Config<
 			AirdropAssetId = indiv_pallet_airdrop::AssetIdOf<T>,
 			AirdropAssetBalance = indiv_pallet_airdrop::AssetBalanceOf<T>,
@@ -49,51 +53,84 @@ pub trait BenchmarkHelper<AccountSignature, TicketSignature, Ticket, AccountId, 
 		>,
 	<T as indiv_pallet_airdrop::Config>::Fungibles:
 		frame_support::traits::fungibles::Create<T::AccountId>,
-	<T as frame_system::Config>::RuntimeCall:
-		Dispatchable<
-			Info = DispatchInfo,
-			PostInfo = PostDispatchInfo
-		>
-		+ From<Call<T>>,
-	<<T as frame_system::Config>::RuntimeCall as Dispatchable>::RuntimeOrigin:
-		AsSystemOriginSigner<T::AccountId> + AsTransactionAuthorizedOrigin + Clone,
 )]
-mod benches {
+// Public so that `indiv-pallet-nft-credits` can run the benchmarks that award credits against its
+// buffers. The game's mock awards nothing.
+pub mod benches {
 	use super::*;
-
-	/// Sampling range for `remove_available_and_pending_invites`'s Linear
-	/// regression. `PendingInvites` is user-controlled and unbounded; the runtime
-	/// charges based on the caller-supplied `limit`, extrapolated linearly from
-	/// this fit.
-	const REMOVE_INVITES_SAMPLE_CAP: u32 = 10_000;
 
 	use alloc::vec::Vec;
 	use frame_support::{
 		assert_ok,
-		dispatch::{DispatchInfo, PostDispatchInfo, RawOrigin},
-		pallet_prelude::One,
+		dispatch::RawOrigin,
+		migrations::SteppedMigration,
+		pallet_prelude::{One, StorageVersion},
+		storage::unhashed,
 		traits::{
 			fungibles::{Create, Inspect, Mutate},
-			Consideration, ConstU32, EnsureOriginWithArg, UnixTime,
+			Authorize, Consideration, ConstU32, EnsureOrigin, EnsureOriginWithArg, UnixTime,
 		},
+		weights::WeightMeter,
 		BoundedVec,
 	};
 	use indiv_pallet_score::{
 		AbsenceGraceSchedule, AbsenceGraceTier, AbsenceGraceTiers, PersonhoodThresholdSchedule,
 		PersonhoodThresholdTier, MAX_PERSONHOOD_THRESHOLD_TIERS,
 	};
-	use indiv_support::traits::CountedMembers;
+	use indiv_support::traits::{AddOnlyPeopleTrait, CountedMembers, PersonalId};
+	use migration::v3::{v2, Cursor, MigrateV2ToV3};
 	use sp_core::Get;
-	use sp_runtime::{
-		traits::{
-			AsSystemOriginSigner, AsTransactionAuthorizedOrigin, DispatchTransaction, Dispatchable,
-		},
-		Saturating,
-	};
+	use sp_runtime::{transaction_validity::TransactionSource, DispatchResult, Saturating};
 
 	type Fungibles<T> = <T as indiv_pallet_airdrop::Config>::Fungibles;
 
+	type PeopleOf<T> = <T as indiv_pallet_score::Config>::People;
+
 	const DEFAULT_IDENTIFIER_KEY: CommunicationIdentifier = [42u8; 65];
+
+	/// The play deposit of storage version 2 that the runtime benchmarks with.
+	type V2PlayDepositOf<T> = <<T as Config>::BenchmarkHelper as BenchmarkHelper<
+		<T as Config>::AccountSignature,
+		<T as frame_system::Config>::AccountId,
+		<T as Config>::AirdropAssetId,
+	>>::V2PlayDeposit;
+
+	/// The footprint of [`V2PlayDepositOf`].
+	type V2PlayDepositFootprintOf<T> = <<T as Config>::BenchmarkHelper as BenchmarkHelper<
+		<T as Config>::AccountSignature,
+		<T as frame_system::Config>::AccountId,
+		<T as Config>::AirdropAssetId,
+	>>::V2PlayDepositFootprint;
+
+	/// The migration to storage version 3 with the play deposit that the runtime benchmarks with.
+	type MigrateV2ToV3Of<T> = MigrateV2ToV3<T, V2PlayDepositOf<T>, V2PlayDepositFootprintOf<T>>;
+
+	/// Signs the new account `who` up for the current game, as a lite invite does.
+	fn bench_sign_up_new_account<T: Config>(who: T::AccountId) -> DispatchResult {
+		Pallet::<T>::sign_up_inner(SignUpArgs::Account {
+			who,
+			identifier_key: DEFAULT_IDENTIFIER_KEY,
+			sign_up: AccountSignUp::LiteInvite,
+			airdrops: None,
+		})
+	}
+
+	/// Make `who` a `Recognized` participant backed by a real person in
+	/// [`indiv_pallet_score::Config::People`], so offboarding them exercises the personhood
+	/// suspension. The participant entry must already exist. Returns the personal id.
+	fn make_recognized_participant<T: Config>(
+		who: &AccountOrPerson<T::AccountId>,
+	) -> Result<PersonalId, BenchmarkError> {
+		PeopleOf::<T>::initialize_people_collection();
+		let id = PeopleOf::<T>::reserve_new_id();
+		let (key, _) = PeopleOf::<T>::mock_key(id);
+		PeopleOf::<T>::recognize_personhood(id, Some(key))?;
+		indiv_pallet_score::Participants::<T>::mutate(who, |p| {
+			p.as_mut().expect("participant entry exists").recognition =
+				indiv_pallet_score::Recognition::Recognized { id, newly_recognized: false };
+		});
+		Ok(id)
+	}
 
 	/// Valid prize for benchmark schedules.
 	fn bench_airdrop_prize<T: Config>(
@@ -125,6 +162,46 @@ mod benches {
 			.collect::<Vec<_>>()
 			.try_into()
 			.expect("n is bounded by MAX_GAME_AIRDROPS")
+	}
+
+	/// Returns the play time of a game whose registration starts at `registration_start`.
+	///
+	/// The result follows the configured phase durations, so that a benchmark sets up a valid game
+	/// whatever durations the runtime configures.
+	fn bench_play_time<T: Config>(registration_start: u32) -> u32 {
+		let phases = crate::types::configured_phases::<T>();
+		registration_start + phases.registration + phases.shuffle + phases.post_shuffle_margin
+	}
+
+	/// Returns the earliest play time that the pallet accepts for a new game.
+	///
+	/// The registration of that game starts after the current time. It also starts no earlier than
+	/// the end of the ongoing game.
+	fn bench_next_play_time<T: Config>() -> u32 {
+		let now = <T as Config>::UnixTime::now().as_secs() as u32;
+		let ongoing_game_end =
+			Game::<T>::get().map_or(0, |game| GameTimes::<T>::player_process_end(&game));
+		bench_play_time::<T>(ongoing_game_end.max(now + 1))
+	}
+
+	/// `n` schedules that follow each other, each with the maximum airdrops.
+	fn bench_schedules<T: Config>(n: u32) -> Vec<GameScheduleOf<T>> {
+		let mut game_play_time = bench_next_play_time::<T>();
+		(0..n)
+			.map(|_| {
+				let schedule = GameScheduleOf::<T> {
+					game_play_time,
+					rounds: T::MaxRounds::get() as u8,
+					max_group_size: T::MaxGroupSize::get(),
+					airdrops: bench_airdrops::<T>(MAX_GAME_AIRDROPS.into()),
+					tenure_claim_window: 0,
+				};
+				// The registration of the next game starts when this game ends.
+				game_play_time =
+					bench_play_time::<T>(GameTimes::<T>::player_process_end(&schedule));
+				schedule
+			})
+			.collect::<Vec<_>>()
 	}
 
 	/// Ensure the prize asset exists, is enabled in `indiv_pallet_airdrop::SupportedAssets`,
@@ -212,7 +289,10 @@ mod benches {
 			.map(|airdrop_index| {
 				let event_id =
 					pallet::Pallet::<T>::airdrop_event_id(game_index, airdrop_index as u8);
-				let context = indiv_pallet_airdrop::context_for_event(&event_id);
+				let context = indiv_pallet_airdrop::Pallet::<T>::context_for_event(
+					pallet::PRODUCT_NAME,
+					&event_id,
+				);
 				let (proof, _alias) = <<T as indiv_pallet_airdrop::Config>::BenchmarkHelper
 					as indiv_pallet_airdrop::benchmarking::BenchmarkHelper<T>>::build_membership_proof(
 						&context, &message, 0,
@@ -264,152 +344,132 @@ mod benches {
 		(account_id, AirdropVrfs::Account(vrfs))
 	}
 
-	// `n` is the number of airdrop events the schedule carries, each of which is scheduled in
-	// the airdrop pallet.
 	#[benchmark]
-	fn new_game(n: Linear<0, { MAX_GAME_AIRDROPS as u32 }>) -> Result<(), BenchmarkError> {
-		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
-			rounds: T::MaxRounds::get() as u8,
-			max_group_size: T::MaxGroupSize::get(),
-			airdrops: bench_airdrops::<T>(n),
-		};
-
+	fn start_game() -> Result<(), BenchmarkError> {
 		<T as Config>::BenchmarkHelper::set_valid_time();
 		bench_setup_airdrop_funds::<T>();
 
-		#[block]
-		{
-			assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
-		}
+		// Worst case: a full schedule list whose first game carries the maximum airdrops.
+		assert_ok!(pallet::Pallet::<T>::schedule_games(
+			RawOrigin::Root.into(),
+			bench_schedules::<T>(T::MaxGameSchedules::get())
+		));
+		assert_eq!(pallet::Pallet::<T>::next_step(), Some(NextStep::StartGame));
+
+		#[extrinsic_call]
+		_(RawOrigin::Authorized, 0u32.into());
 
 		let game = Game::<T>::get().expect("Game should exist");
 		assert_eq!(game.state, GameState::Registration { next_player_index: 0 });
-		assert_eq!(game.max_group_size, schedule.max_group_size);
-		assert_eq!(game.rounds, schedule.rounds);
-		assert_eq!(u32::from(game.airdrops_scheduled), n, "every airdrop should be scheduled");
+		assert_eq!(u32::from(game.airdrops_scheduled), u32::from(MAX_GAME_AIRDROPS));
+		assert_eq!(GameSchedules::<T>::get().len() as u32, T::MaxGameSchedules::get() - 1);
 
 		Ok(())
 	}
 
-	#[benchmark]
-	fn get_game() -> Result<(), BenchmarkError> {
+	/// A game in registration with `n` airdrop events and `max_group_size` one above
+	/// `MinGroupSize`. `MinGroupSize` sign-ups then take the shuffle branch of `end_registration`.
+	/// None takes the cancel branch. The airdrop funds are set up by the caller.
+	fn bench_game_with_airdrops<T: Config>(n: u32) -> GameScheduleOf<T> {
 		<T as Config>::BenchmarkHelper::set_valid_time();
-		bench_setup_airdrop_funds::<T>();
-
-		// One game exists
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
-			max_group_size: T::MaxGroupSize::get(),
-			airdrops: bench_airdrops::<T>(1),
+			max_group_size: T::MinGroupSize::get() + 1,
+			airdrops: bench_airdrops::<T>(n),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
+		schedule
+	}
 
-		let game: Option<GameInfo<T::AccountId>>;
+	/// Moves time to the registration end of `schedule`. That makes `end_registration` due.
+	fn bench_pass_registration_end<T: Config>(schedule: &GameScheduleOf<T>) {
+		let registration_end = GameTimes::<T>::registration_end(schedule);
+		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(registration_end.into()));
+		assert_eq!(pallet::Pallet::<T>::next_step(), Some(NextStep::EndRegistration));
+	}
 
-		#[block]
-		{
-			game = Game::<T>::get();
+	#[benchmark]
+	fn end_registration_shuffle() -> Result<(), BenchmarkError> {
+		let schedule = bench_game_with_airdrops::<T>(0);
+		// One group of `max_group_size - 1` players is the smallest acceptable player count.
+		for i in 0..T::MinGroupSize::get() {
+			let player: T::AccountId = account("player", i, i);
+			assert_ok!(bench_sign_up_new_account::<T>(player));
 		}
+		bench_pass_registration_end::<T>(&schedule);
+		let game_index = GameIndex::<T>::get();
 
-		// `get` returns it
-		assert!(game.is_some());
+		#[extrinsic_call]
+		end_registration(RawOrigin::Authorized, game_index, 0u32.into());
+
+		let game = Game::<T>::get().expect("Game should exist");
+		assert_eq!(
+			game.state,
+			GameState::Shuffle { step: ShuffleStep::Step1Insert { last_iteration: None } }
+		);
 
 		Ok(())
 	}
 
+	// `n` is the number of airdrop events the cancellation cancels.
 	#[benchmark]
-	fn get_game_schedules(
-		n: Linear<1, { T::MaxGameSchedules::get() }>,
+	fn end_registration_cancel(
+		n: Linear<0, { MAX_GAME_AIRDROPS as u32 }>,
 	) -> Result<(), BenchmarkError> {
+		bench_setup_airdrop_funds::<T>();
+		let schedule = bench_game_with_airdrops::<T>(n);
+		bench_pass_registration_end::<T>(&schedule);
+		let game_index = GameIndex::<T>::get();
+
+		#[extrinsic_call]
+		end_registration(RawOrigin::Authorized, game_index, 0u32.into());
+
+		let game = Game::<T>::get().expect("Game should exist");
+		assert!(matches!(game.state, GameState::Cancelling { .. }));
+
+		Ok(())
+	}
+
+	#[benchmark]
+	fn authorize_game_step() -> Result<(), BenchmarkError> {
 		<T as Config>::BenchmarkHelper::set_valid_time();
 		bench_setup_airdrop_funds::<T>();
 
-		// No scheduled games
-		assert_eq!(GameSchedules::<T>::get().len(), 0);
-
-		// n games to schedule
-		let mut games_schedules = Vec::new();
-		let offset = 1000u32;
-		let mut prev_game_end = 2000u32;
-
-		for _ in 0..n {
-			let schedule = GameScheduleOf::<T> {
-				game_play_time: prev_game_end + offset,
-				rounds: T::MaxRounds::get() as u8,
-				max_group_size: T::MaxGroupSize::get(),
-				airdrops: bench_airdrops::<T>(MAX_GAME_AIRDROPS.into()),
-			};
-			prev_game_end = GameTimes::<T>::player_process_end(&schedule);
-
-			games_schedules.push(schedule);
-		}
-
-		assert_ok!(pallet::Pallet::<T>::schedule_games(RawOrigin::Root.into(), games_schedules));
-
-		let schedules: BoundedVec<GameScheduleOf<T>, T::MaxGameSchedules>;
+		// Heaviest branch of `next_step`: no game. That branch decodes the length of
+		// `GameSchedules` and pulls the whole value into the proof. Full list, maximum airdrops per
+		// schedule.
+		assert_ok!(pallet::Pallet::<T>::schedule_games(
+			RawOrigin::Root.into(),
+			bench_schedules::<T>(T::MaxGameSchedules::get())
+		));
+		let call = Call::<T>::start_game { discriminator: 0u32.into() };
 
 		#[block]
 		{
-			schedules = pallet::GameSchedules::<T>::get();
-		}
-
-		// All the n schedules were created successfully
-		assert_eq!(schedules.len(), n as usize);
-
-		Ok(())
-	}
-
-	#[benchmark]
-	fn unix_time() -> Result<(), BenchmarkError> {
-		<T as Config>::BenchmarkHelper::set_valid_time();
-		bench_setup_airdrop_funds::<T>();
-
-		#[block]
-		{
-			<T as Config>::UnixTime::now();
+			call.authorize(TransactionSource::InBlock)
+				.ok_or("call must require authorization")??;
 		}
 
 		Ok(())
 	}
 
 	#[benchmark]
-	fn put_game() -> Result<(), BenchmarkError> {
+	fn game_step_base() -> Result<(), BenchmarkError> {
+		bench_game_with_airdrops::<T>(0);
+		let game_index = GameIndex::<T>::get();
+
+		// The overhead of a metered step call before its inner function runs.
 		#[block]
 		{
-			Game::<T>::put(GameInfo {
-				index: 0,
-				registration_ends: 0,
-				shuffle_deadline: 1,
-				game_date: 0,
-				report_ends: 0,
-				state: GameState::Registration { next_player_index: 0 },
-				max_group_size: T::MaxGroupSize::get(),
-				rounds: T::MaxRounds::get() as u8,
-				pending_attendance: 0,
-				airdrops_scheduled: 0,
-			})
-		}
-		Ok(())
-	}
-
-	#[benchmark]
-	fn put_game_schedules() -> Result<(), BenchmarkError> {
-		let mut schedules = BoundedVec::<GameScheduleOf<T>, T::MaxGameSchedules>::default();
-		for _ in 0..T::MaxGameSchedules::get() {
-			let _ = schedules.try_push(GameScheduleOf::<T> {
-				game_play_time: 1000,
-				rounds: T::MaxRounds::get() as u8,
-				max_group_size: T::MaxGroupSize::get(),
-				airdrops: bench_airdrops::<T>(MAX_GAME_AIRDROPS.into()),
-			});
+			frame_system::ensure_authorized(<<T as frame_system::Config>::RuntimeOrigin as From<
+				RawOrigin<T::AccountId>,
+			>>::from(RawOrigin::Authorized))
+			.map_err(sp_runtime::DispatchError::from)?;
+			pallet::Pallet::<T>::current_game(game_index)?;
 		}
 
-		#[block]
-		{
-			GameSchedules::<T>::put(schedules);
-		}
 		Ok(())
 	}
 
@@ -429,6 +489,7 @@ mod benches {
 			rounds: T::MaxRounds::get() as u8,
 			pending_attendance: 0,
 			airdrops_scheduled: 0,
+			tenure_claim_opens: 0,
 		};
 
 		let mut meter = WeightMeter::new();
@@ -452,10 +513,11 @@ mod benches {
 
 		// One game exists
 		let schedule = crate::types::GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds,
-			max_group_size: 2,
+			max_group_size: T::MinGroupSize::get() + 1,
 			airdrops: bench_airdrops::<T>(1),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
 
@@ -463,30 +525,8 @@ mod benches {
 		let alice: T::AccountId = account("Alice", 0, 0);
 		let bob: T::AccountId = account("Bob", 1, 0);
 
-		<T as Config>::BenchmarkHelper::fund_account(alice.clone());
-		<T as Config>::BenchmarkHelper::fund_account(bob.clone());
-
-		let result = pallet::Pallet::<T>::sign_up_with_account(
-			RawOrigin::Signed(alice.clone()).into(),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		);
-		assert!(
-			result.is_ok(),
-			"sign_up_with_account failed for Alice: {:?}",
-			result.err().unwrap().error
-		);
-
-		let result = pallet::Pallet::<T>::sign_up_with_account(
-			RawOrigin::Signed(bob.clone()).into(),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		);
-		assert!(
-			result.is_ok(),
-			"sign_up_with_account failed for Bob: {:?}",
-			result.err().unwrap().error
-		);
+		assert_ok!(bench_sign_up_new_account::<T>(alice.clone()));
+		assert_ok!(bench_sign_up_new_account::<T>(bob.clone()));
 
 		let parent_hash = frame_system::Pallet::<T>::parent_hash();
 		let rounds = n.try_into().unwrap();
@@ -531,10 +571,11 @@ mod benches {
 
 		// One game exists
 		let schedule = crate::types::GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds,
-			max_group_size: 2,
+			max_group_size: T::MinGroupSize::get() + 1,
 			airdrops: bench_airdrops::<T>(1),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
 
@@ -542,30 +583,8 @@ mod benches {
 		let alice: T::AccountId = account("Alice", 0, 0);
 		let bob: T::AccountId = account("Bob", 1, 0);
 
-		<T as Config>::BenchmarkHelper::fund_account(alice.clone());
-		<T as Config>::BenchmarkHelper::fund_account(bob.clone());
-
-		let result = pallet::Pallet::<T>::sign_up_with_account(
-			RawOrigin::Signed(alice.clone()).into(),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		);
-		assert!(
-			result.is_ok(),
-			"sign_up_with_account failed for Alice: {:?}",
-			result.err().unwrap().error
-		);
-
-		let result = pallet::Pallet::<T>::sign_up_with_account(
-			RawOrigin::Signed(bob.clone()).into(),
-			DEFAULT_IDENTIFIER_KEY,
-			None,
-		);
-		assert!(
-			result.is_ok(),
-			"sign_up_with_account failed for Bob: {:?}",
-			result.err().unwrap().error
-		);
+		assert_ok!(bench_sign_up_new_account::<T>(alice.clone()));
+		assert_ok!(bench_sign_up_new_account::<T>(bob.clone()));
 
 		let parent_hash = frame_system::Pallet::<T>::parent_hash();
 		let rounds = n.try_into().unwrap();
@@ -636,7 +655,7 @@ mod benches {
 		// `f(group_size, rounds)` weight cannot model, so we sweep a single component over the
 		// whole product range and derive the two dimensions from it below. (The benchmark macro
 		// requires single-letter parameter names, hence `p` rather than a spelled-out name.)
-		p: Linear<2, { T::MaxRounds::get() * T::MaxGroupSize::get() }>,
+		p: Linear<{ T::MinGroupSize::get() + 1 }, { T::MaxRounds::get() * T::MaxGroupSize::get() }>,
 	) -> Result<(), BenchmarkError> {
 		<T as Config>::BenchmarkHelper::set_valid_time();
 		bench_setup_airdrop_funds::<T>();
@@ -645,33 +664,24 @@ mod benches {
 		// first, up to `max_group_size`, then rounds take over for the rest of the range. This way
 		// small games (a low product) are measured too, instead of only sweeping rounds at the
 		// maximum group size. The runtime charges the worst case, `rounds * max_group_size`.
-		let group_size = p.clamp(2, T::MaxGroupSize::get());
-		let rounds = (p / group_size).max(1) as u8;
+		let group_size = p.min(T::MaxGroupSize::get());
+		let rounds = (p / group_size) as u8;
 		let player_count = 2u32 * group_size;
 
 		// One game exists with `max_group_size = group_size`.
 		let schedule = crate::types::GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds,
 			max_group_size: group_size,
 			airdrops: bench_airdrops::<T>(1),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
 
 		// Sign up `2 * group_size` players so the resulting two groups are both full.
 		for i in 0..player_count {
 			let player: T::AccountId = account("player", i, i);
-			<T as Config>::BenchmarkHelper::fund_account(player.clone());
-			let result = pallet::Pallet::<T>::sign_up_with_account(
-				RawOrigin::Signed(player.clone()).into(),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			);
-			assert!(
-				result.is_ok(),
-				"sign_up_with_account failed for player {i}: {:?}",
-				result.err().unwrap().error
-			);
+			assert_ok!(bench_sign_up_new_account::<T>(player.clone()));
 		}
 
 		// Run Step1 to insert every player into the per-round shuffle storages.
@@ -825,6 +835,7 @@ mod benches {
 			rounds,
 			pending_attendance: 0,
 			airdrops_scheduled: 0,
+			tenure_claim_opens: 0,
 		};
 
 		let mut meter = WeightMeter::new();
@@ -849,10 +860,13 @@ mod benches {
 
 	// Per-player worst case: the target is freshly decided as Attended. The
 	// iteration runs `apply_attendance` (including score payout writes), rotates a
-	// full attendance history, awards all attendance NFT claim credits, promotes all staged
-	// candidates, and drops a deposit after the target reaches personhood.
+	// full attendance history, awards all attendance NFT claim credits, pays a tenure claim of
+	// `MaxTenureThresholds` credits and promotes all staged candidates.
+	//
+	// The block's credit buffer is one award short of full, so the awards fill it and spill into
+	// the next block's buffer. That reads the most keys the awards can.
 	#[benchmark]
-	fn player_process_step1_inner_loop(
+	pub fn player_process_step1_inner_loop(
 		r: Linear<1, { T::MaxRounds::get() }>,
 	) -> Result<(), BenchmarkError> {
 		<T as Config>::BenchmarkHelper::set_valid_time();
@@ -863,8 +877,6 @@ mod benches {
 		let player_count = max_group_size;
 		let target_account: T::AccountId = account("target", 0, 0);
 		let target_player = AccountOrPerson::Account(target_account.clone());
-		<T as Config>::BenchmarkHelper::fund_account(target_account.clone());
-		T::PlayDeposit::ensure_successful(&target_account, pallet::PlayDepositAmount::<T>::get());
 
 		let mut game: GameInfo<T::AccountId> = GameInfo {
 			index: game_index,
@@ -879,12 +891,13 @@ mod benches {
 			rounds,
 			pending_attendance: player_count,
 			airdrops_scheduled: 0,
+			tenure_claim_opens: 0,
 		};
 
 		for i in 0..player_count {
 			let mut player = Player {
 				first_game: 0,
-				registered: true,
+				registration: PlayerRegistration::Registered,
 				sent_report: true,
 				early_attendance_enactment: None,
 				yes_person: max_group_size as u8 - 1,
@@ -895,10 +908,7 @@ mod benches {
 			};
 			let account_or_person = if i == 0 {
 				indiv_pallet_score::Pallet::<T>::onboard_for_recognition(&target_account)?;
-				player.credibility = PlayerCredibility::Deposit(T::PlayDeposit::new(
-					&target_account,
-					pallet::PlayDepositAmount::<T>::get(),
-				)?);
+				player.credibility = PlayerCredibility::Invited;
 				target_player.clone()
 			} else {
 				let mut alias = [0u8; 32];
@@ -933,6 +943,10 @@ mod benches {
 			let _ = attendance.try_push(i);
 		}
 		PlayerAttendanceHistory::<T>::insert(&target_player, attendance);
+		TenureClaims::<T>::insert(&target_player, T::MaxTenureThresholds::get());
+		// Not the genesis block, whose buffer would count as built already.
+		frame_system::Pallet::<T>::set_block_number(10u32.into());
+		T::NftClaimCredits::benchmark_fill_buffer_but_one(game_index);
 
 		indiv_pallet_score::Pallet::<T>::start_attendance_report_session().unwrap();
 		let personhood_threshold = indiv_pallet_score::PersonhoodThreshold::<T>::get();
@@ -952,6 +966,13 @@ mod benches {
 		);
 		let mut iterator = Players::<T>::iter_from_key(target_player.clone());
 		let mut credits_awarded = 0;
+		// Worst case: the player moves to a next limit.
+		let granted = T::PlayerStatementLimit::get();
+		let next = granted.clone().saturating_add(StatementAllowance::new(1, 1));
+		PlayerStatementLimits::<T>::put(PlayerStatementLimitsRecord {
+			granted: granted.into(),
+			next: Some(next.into()),
+		});
 
 		#[block]
 		{
@@ -971,15 +992,16 @@ mod benches {
 
 		assert_eq!(last_iteration, Some(target_player.clone()));
 		let stored = <Players<T>>::get(&target_player)
-			.expect("attended player should remain in Players, registered = false");
-		assert!(!stored.registered);
+			.expect("attended player should remain in Players, not registered");
+		assert_eq!(stored.registration, PlayerRegistration::NotRegistered);
 		assert!(<ArchivedPlayers<T>>::get(&target_player).is_none());
-		assert!(matches!(stored.credibility, PlayerCredibility::Recognized));
+		assert!(matches!(stored.credibility, PlayerCredibility::Invited));
 		let attendance = PlayerAttendanceHistory::<T>::get(&target_player);
 		assert_eq!(attendance.len() as u32, T::MaxAttendanceHistoryDepth::get());
 		assert_eq!(attendance.last(), Some(&game_index));
 		assert!(indiv_pallet_score::Pallet::<T>::reached_personhood(&target_player));
 		assert_eq!(game.pending_attendance, player_count - 1);
+		assert!(!TenureClaims::<T>::contains_key(&target_player));
 
 		Ok(())
 	}
@@ -1001,6 +1023,7 @@ mod benches {
 			rounds,
 			pending_attendance: 0,
 			airdrops_scheduled: 0,
+			tenure_claim_opens: 0,
 		});
 
 		let mut meter = WeightMeter::new();
@@ -1035,28 +1058,13 @@ mod benches {
 			T::NftClaimCredits::benchmark_award_every_slot(game_index, &account_or_person);
 		}
 
-		let mut cursor1: Option<Vec<u8>> = None;
-		let mut cursor2: Option<Vec<u8>> = None;
-		let mut cursor3: Option<Vec<u8>> = None;
-		let mut done1 = false;
-		let mut done2 = false;
-		let mut done3 = false;
-
 		#[block]
 		{
-			pallet::Pallet::<T>::player_process_step2_inner_loop(
-				game_index,
-				&mut cursor1,
-				&mut cursor2,
-				&mut cursor3,
-				&mut done1,
-				&mut done2,
-				&mut done3,
-			);
+			let _ = pallet::Pallet::<T>::clear_index_chunks(game_index, 1);
 		}
 
-		assert!(IndexToPlayer::<T>::iter().count() < total_entries as usize);
-		assert!(PlayerToIndex::<T>::iter().count() < total_entries as usize);
+		assert!(IndexToPlayer::<T>::iter().count() <= 1);
+		assert!(PlayerToIndex::<T>::iter().count() <= 1);
 		// The third map is the credits pallet's, reached through `T::NftClaimCredits`, so what it
 		// costs is measured with whatever the runtime wires in and asserted in its own tests.
 
@@ -1084,6 +1092,7 @@ mod benches {
 			// transition in `on_game_cancelled` (benchmarked separately). `airdrops_scheduled` is
 			// inert here; if refund logic ever moves into this path, set up a funded event.
 			airdrops_scheduled: 0,
+			tenure_claim_opens: 0,
 		};
 
 		// No players exists for the game so `process_cancelling_step_player` should do minimal
@@ -1115,23 +1124,15 @@ mod benches {
 			ShuffleNotRecognized::<T>::insert(0u8, hash, &aop);
 		}
 
-		let mut cursor1: Option<Vec<u8>> = None;
-		let mut cursor2: Option<Vec<u8>> = None;
-		let mut done1 = false;
-		let mut done2 = false;
-
 		#[block]
 		{
-			pallet::Pallet::<T>::process_cancelling_step_shuffle(
-				&mut cursor1,
-				&mut cursor2,
-				&mut done1,
-				&mut done2,
-			);
+			let _ = pallet::Pallet::<T>::clear_shuffle_chunks(1);
 		}
 
-		assert!(ShuffleRecognized::<T>::iter().count() < total_entries as usize);
-		assert!(ShuffleNotRecognized::<T>::iter().count() < total_entries as usize);
+		// One chunk leaves the one entry beyond it in each map. The benchmark tests run on
+		// uncommitted storage, where a clear removes every entry.
+		assert!(ShuffleRecognized::<T>::iter().count() <= 1);
+		assert!(ShuffleNotRecognized::<T>::iter().count() <= 1);
 
 		Ok(())
 	}
@@ -1147,10 +1148,11 @@ mod benches {
 
 		// One game exists
 		let schedule = crate::types::GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(1),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
 
@@ -1164,7 +1166,10 @@ mod benches {
 
 		let msg = (Pallet::<T>::proof_of_ownership_msg_base(), &person)
 			.using_encoded(sp_io::hashing::blake2_256);
-		let signature = <T as Config>::BenchmarkHelper::sign_account(seed, &msg[..]);
+		let signature = <T as Config>::BenchmarkHelper::sign_account(
+			seed,
+			&Pallet::<T>::account_signing_payload(&msg),
+		);
 
 		let score_context = indiv_pallet_score::Pallet::<T>::score_context();
 		let origin = T::EnsurePerson::try_successful_origin(&score_context)
@@ -1191,6 +1196,8 @@ mod benches {
 		// The cancelled game's credit mask is dropped with the player's indices.
 		let game_index = Game::<T>::get().expect("game was scheduled").index;
 		T::NftClaimCredits::benchmark_award_every_slot(game_index, &account_or_person);
+		// The cancelled game's tenure claim is dropped with the player.
+		TenureClaims::<T>::insert(&account_or_person, T::MaxTenureThresholds::get());
 
 		#[block]
 		{
@@ -1201,7 +1208,7 @@ mod benches {
 
 		// All the player's info is reset
 		let player = Players::<T>::get(&account_or_person).unwrap();
-		assert!(!player.registered, "Player should have registered set to false");
+		assert_eq!(player.registration, PlayerRegistration::NotRegistered);
 		assert!(!player.sent_report, "Player should have sent_report set to false");
 
 		// All player's indices were removed
@@ -1218,15 +1225,14 @@ mod benches {
 			);
 		}
 
+		assert!(!TenureClaims::<T>::contains_key(&account_or_person));
+
 		Ok(())
 	}
 
-	// Invites are for brand-new players, so they're never recognized — only the
-	// `AirdropVrf::Account` variant is possible here.
-	// `n` is the number of scheduled airdrop events the sign-up registers into; zero skips
-	// airdrop registration entirely.
+	// At zero airdrops VRF verification and airdrop registration are skipped entirely.
 	#[benchmark]
-	fn sign_up_with_invite(
+	fn sign_up_with_account_not_recognized(
 		n: Linear<0, { MAX_GAME_AIRDROPS as u32 }>,
 	) -> Result<(), BenchmarkError> {
 		<T as Config>::BenchmarkHelper::set_valid_time();
@@ -1234,62 +1240,41 @@ mod benches {
 
 		// A game exists and it's in registration state
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
 		let game_index = Game::<T>::get().expect("game exists").index;
 
 		let (caller, vrfs) = bench_account_vrfs::<T>(game_index, n);
+		let account_or_person = AccountOrPerson::Account(caller.clone());
 
-		#[extrinsic_call]
-		_(Origin::Invited(caller.clone()), DEFAULT_IDENTIFIER_KEY, Some(vrfs));
-
-		// The caller becomes a registered player
-		let account_or_person: AccountOrPerson<T::AccountId> = AccountOrPerson::Account(caller);
-		let player = <Players<T>>::get(account_or_person);
-		assert!(player.is_some());
-		assert!(player.unwrap().registered);
-
-		Ok(())
-	}
-
-	// New (not playing, not archived) account signing up: `sign_up_inner` calls
-	// `onboard_for_recognition` and takes a `PlayDeposit`. The account is `NotRecognized`
-	// after onboarding, so the only possible airdrop variant is `AirdropVrf::Account`. At zero
-	// airdrops VRF verification and airdrop registration are skipped entirely.
-	#[benchmark]
-	fn sign_up_with_account_new(
-		n: Linear<0, { MAX_GAME_AIRDROPS as u32 }>,
-	) -> Result<(), BenchmarkError> {
-		<T as Config>::BenchmarkHelper::set_valid_time();
-		bench_setup_airdrop_funds::<T>();
-
-		// A game exists and it's in registration state
-		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
-			rounds: T::MaxRounds::get() as u8,
-			max_group_size: T::MaxGroupSize::get(),
-			airdrops: bench_airdrops::<T>(n),
-		};
-		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
-		let game_index = Game::<T>::get().expect("game exists").index;
-
-		let (caller, vrfs) = bench_account_vrfs::<T>(game_index, n);
-
-		// To make sure the deposit ticket creation for the game will succeed
-		T::PlayDeposit::ensure_successful(&caller, pallet::PlayDepositAmount::<T>::get());
+		// Seed the caller as an active player that is `NotRecognized` in pallet-score, so the
+		// account airdrop variant is the valid one.
+		indiv_pallet_score::Pallet::<T>::onboard_for_recognition(&caller)?;
+		Players::<T>::insert(
+			&account_or_person,
+			Player {
+				first_game: 0,
+				registration: PlayerRegistration::NotRegistered,
+				sent_report: false,
+				early_attendance_enactment: None,
+				yes_person: 0,
+				no_not_person: 0,
+				expected_max_vote_weight: 0,
+				vote_weight: 0,
+				credibility: PlayerCredibility::Invited,
+			},
+		);
 
 		#[extrinsic_call]
 		sign_up_with_account(RawOrigin::Signed(caller.clone()), DEFAULT_IDENTIFIER_KEY, Some(vrfs));
 
-		// New player + onboarding ran (caller wasn't in `Participants` beforehand).
-		let aop: AccountOrPerson<T::AccountId> = AccountOrPerson::Account(caller);
-		let player = <Players<T>>::get(&aop).expect("player inserted");
-		assert!(player.registered);
-		assert!(indiv_pallet_score::Participants::<T>::contains_key(&aop));
+		let player = <Players<T>>::get(&account_or_person).expect("existing player record");
+		assert!(player.is_registered(), "existing player marked registered for this game");
 		Ok(())
 	}
 
@@ -1304,19 +1289,17 @@ mod benches {
 
 		// A game exists and it's in registration state
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
 		let game_index = Game::<T>::get().expect("game exists").index;
 
 		let caller: T::AccountId = whitelisted_caller();
 		let account_or_person = AccountOrPerson::Account(caller.clone());
-
-		// Fund the caller before seeding their `PlayerCredibility::Deposit`.
-		<T as Config>::BenchmarkHelper::fund_account(caller.clone());
 
 		// Seed the caller as a player who's already been onboarded (so the sign-up reuses the
 		// existing record) and is recognized in pallet-score (so the alias airdrop variant is
@@ -1333,21 +1316,21 @@ mod benches {
 				has_ever_reached_personhood: true,
 				recognition: indiv_pallet_score::Recognition::ExternallyRecognized,
 				last_attended_game: None,
+				attended_games_while_recognized: 0,
 			},
 		);
-		let deposit = T::PlayDeposit::new(&caller, pallet::PlayDepositAmount::<T>::get())?;
 		Players::<T>::insert(
 			&account_or_person,
 			Player {
 				first_game: 0,
-				registered: false,
+				registration: PlayerRegistration::NotRegistered,
 				sent_report: false,
 				early_attendance_enactment: None,
 				yes_person: 0,
 				no_not_person: 0,
 				expected_max_vote_weight: 0,
 				vote_weight: 0,
-				credibility: PlayerCredibility::Deposit(deposit),
+				credibility: PlayerCredibility::Recognized,
 			},
 		);
 
@@ -1359,7 +1342,7 @@ mod benches {
 		sign_up_with_account(RawOrigin::Signed(caller.clone()), DEFAULT_IDENTIFIER_KEY, Some(vrfs));
 
 		let player = <Players<T>>::get(&account_or_person).expect("existing player record");
-		assert!(player.registered, "existing player marked registered for this game");
+		assert!(player.is_registered(), "existing player marked registered for this game");
 		Ok(())
 	}
 
@@ -1372,10 +1355,11 @@ mod benches {
 
 		// A game exists and it's in registration state
 		let game_schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
+			tenure_claim_window: 0,
 		};
 		Pallet::<T>::new_game(&game_schedule)?;
 		let game_index = Game::<T>::get().expect("game exists").index;
@@ -1394,7 +1378,10 @@ mod benches {
 		// Valid signature
 		let msg = (Pallet::<T>::proof_of_ownership_msg_base(), &person)
 			.using_encoded(sp_io::hashing::blake2_256);
-		let signature = <T as Config>::BenchmarkHelper::sign_account(seed, &msg[..]);
+		let signature = <T as Config>::BenchmarkHelper::sign_account(
+			seed,
+			&Pallet::<T>::account_signing_payload(&msg),
+		);
 
 		// Origin for the personal alias
 		let score_context = indiv_pallet_score::Pallet::<T>::score_context();
@@ -1421,7 +1408,7 @@ mod benches {
 		let account_or_person: AccountOrPerson<T::AccountId> = AccountOrPerson::Person(person);
 		let player = <Players<T>>::get(account_or_person);
 		assert!(player.is_some());
-		assert!(player.unwrap().registered);
+		assert!(player.unwrap().is_registered());
 
 		// Post-assertions confirm the replacement landed.
 		assert!(!StmtAccountToAlias::<T>::contains_key(&prev_stmt_account));
@@ -1441,10 +1428,11 @@ mod benches {
 
 		// A game exists and it's in registration state
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
+			tenure_claim_window: 0,
 		};
 		Pallet::<T>::new_game(&schedule)?;
 		let game_index = Game::<T>::get().expect("game exists").index;
@@ -1463,7 +1451,7 @@ mod benches {
 
 		let who = AccountOrPerson::Account(account.clone());
 		let player = Players::<T>::get(&who).expect("the invited account is a player");
-		assert!(player.registered);
+		assert!(player.is_registered());
 		assert!(matches!(player.credibility, PlayerCredibility::Invited));
 		assert_eq!(LiteInvites::<T>::get(alias), Some(account));
 		assert!(indiv_pallet_score::Participants::<T>::contains_key(&who));
@@ -1482,7 +1470,7 @@ mod benches {
 	///   `e` can enact anywhere from 0 to `e + 1` players, so this work needs its own component
 	///   rather than folding into the `e` slope.
 	#[benchmark]
-	fn report(
+	pub fn report(
 		e: Linear<
 			{ T::MaxGroupSize::get() - 1 },
 			{ T::MaxRounds::get() * (T::MaxGroupSize::get() - 1) },
@@ -1517,10 +1505,11 @@ mod benches {
 
 		// A game exists
 		let game_schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: rounds as u8,
 			max_group_size,
 			airdrops: bench_airdrops::<T>(1),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(Pallet::<T>::new_game(&game_schedule));
 
@@ -1533,31 +1522,16 @@ mod benches {
 			.collect::<Vec<_>>();
 		players[0] = caller.clone();
 
-		// To make sure all the accounts have enough funds to sign up
 		for player in &players {
-			<T as Config>::BenchmarkHelper::fund_account(player.clone());
-		}
-
-		for player in &players {
-			let result = Pallet::<T>::sign_up_with_account(
-				RawOrigin::Signed(player.clone()).into(),
-				DEFAULT_IDENTIFIER_KEY,
-				None,
-			);
-			assert!(
-				result.is_ok(),
-				"sign_up_with_account failed for player {:?}: {:?}",
-				player,
-				result.err().unwrap().error
-			);
+			assert_ok!(bench_sign_up_new_account::<T>(player.clone()));
 		}
 
 		let shuffle_time = GameTimes::<T>::registration_end(&game_schedule);
 		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(shuffle_time.into()));
 		let game = Game::<T>::get().expect("Game should exist");
-		Pallet::<T>::process_game(&mut WeightMeter::new(), 1u32.into(), game);
+		Pallet::<T>::end_registration_inner(game);
 		let game = Game::<T>::get().expect("Game should exist");
-		Pallet::<T>::process_game(&mut WeightMeter::new(), 1u32.into(), game);
+		Pallet::<T>::shuffles(&mut WeightMeter::new(), game);
 
 		let game_time = GameTimes::<T>::game_play_time(&game_schedule);
 		<T as Config>::BenchmarkHelper::set_time(Duration::from_secs(game_time.into()));
@@ -1567,7 +1541,7 @@ mod benches {
 		// `rounds * (MaxGroupSize - 1)` unique players. Rewrite the caller's indices
 		// and the other slots of the caller's group so each round exposes a disjoint
 		// set of co-players, pushing `reported_players.len()` to the max.
-		let num_groups = max_group_size; // player_count / max_per_group == MaxGroupSize
+		let num_groups = max_group_size; // player_count / full_group_size == MaxGroupSize
 
 		let caller_aop = AccountOrPerson::Account(caller.clone());
 		let caller_indices: BoundedVec<PlayerIndex, T::MaxRounds> =
@@ -1617,6 +1591,13 @@ mod benches {
 			assert!(full_report.try_push(round_report.clone()).is_ok());
 		}
 
+		// The block's credit buffer is one award short of full, so the first award fills it and
+		// the next spills into the next block's buffer. That reads the most keys the awards can.
+		// Not the genesis block, whose buffer would count as built already.
+		frame_system::Pallet::<T>::set_block_number(10u32.into());
+		let game_index = Game::<T>::get().expect("Game should exist").index;
+		T::NftClaimCredits::benchmark_fill_buffer_but_one(game_index);
+
 		#[extrinsic_call]
 		_(RawOrigin::Signed(caller.clone()), full_report);
 
@@ -1640,28 +1621,28 @@ mod benches {
 		let caller: T::AccountId = whitelisted_caller();
 		let caller_aop = AccountOrPerson::Account(caller.clone());
 
-		// To make sure the caller has enough funds to pay for the call
-		<T as Config>::BenchmarkHelper::fund_account(caller.clone());
-
-		// Mirror what sign_up_with_account would have produced,
-		// otherwise frame_system sufficients underflow).
+		// Mirror what a lite invite produces, otherwise the sufficients of frame_system
+		// underflow.
 		indiv_pallet_score::Pallet::<T>::onboard_for_recognition(&caller)?;
 		sp_statement_store::increase_allowance_by(
 			caller.clone().into(),
 			T::PlayerStatementLimit::get(),
 		);
 
-		let deposit = T::PlayDeposit::new(&caller, pallet::PlayDepositAmount::<T>::get())?;
-		let player: Player<<T as Config>::PlayDeposit> = Player {
+		// Worst case: the caller is a recognized participant, so the offboard also suspends
+		// their personhood.
+		let id = make_recognized_participant::<T>(&caller_aop)?;
+
+		let player = Player {
 			first_game: 0,
-			registered: false,
+			registration: PlayerRegistration::NotRegistered,
 			sent_report: false,
 			early_attendance_enactment: None,
 			yes_person: 0,
 			no_not_person: 0,
 			expected_max_vote_weight: 0,
 			vote_weight: 0,
-			credibility: PlayerCredibility::Deposit(deposit),
+			credibility: PlayerCredibility::Recognized,
 		};
 
 		Players::<T>::insert(&caller_aop, player);
@@ -1680,6 +1661,10 @@ mod benches {
 
 		// And the caller is not stored in the list of archived players
 		assert!(!ArchivedPlayers::<T>::contains_key(&caller_aop), "Player should not be archived");
+
+		// Resuming succeeds only for a suspended person, which proves the offboard suspended
+		// them.
+		assert_ok!(PeopleOf::<T>::recognize_personhood(id, None));
 
 		Ok(())
 	}
@@ -1704,9 +1689,9 @@ mod benches {
 			T::PlayerStatementLimit::get(),
 		);
 
-		let player: Player<<T as Config>::PlayDeposit> = Player {
+		let player = Player {
 			first_game: 0,
-			registered: false,
+			registration: PlayerRegistration::NotRegistered,
 			sent_report: false,
 			early_attendance_enactment: Some(EarlyAttendanceEnactment {
 				attendance: true,
@@ -1736,6 +1721,7 @@ mod benches {
 			rounds: T::MaxRounds::get() as u8,
 			pending_attendance: 0,
 			airdrops_scheduled: 0,
+			tenure_claim_opens: 0,
 		});
 
 		// Seed attendance history at max depth so the removal proof is worst case.
@@ -1776,6 +1762,10 @@ mod benches {
 
 		indiv_pallet_score::Pallet::<T>::onboard_for_recognition(&player_to_kickout)?;
 
+		// Worst case: the player is a recognized participant, so the kickout also suspends
+		// their personhood.
+		let id = make_recognized_participant::<T>(&player_aop)?;
+
 		ArchivedPlayers::<T>::insert(
 			&player_aop,
 			ArchivedPlayer::Kickable { archived_since: 0u32.into(), first_game: 0 },
@@ -1803,104 +1793,9 @@ mod benches {
 			"Player should be offboarded from indiv_pallet_score"
 		);
 
-		Ok(())
-	}
-
-	#[benchmark]
-	fn grant_invites() -> Result<(), BenchmarkError> {
-		// Account to receive invites
-		let receiver: T::AccountId = account("receiver", 0, 0);
-
-		// Number of invites to give
-		let count: u32 = 5;
-
-		// The caller is of InviteIssuer origin, so Root should work in all cases
-		#[extrinsic_call]
-		_(RawOrigin::Root, receiver.clone(), count);
-
-		// The receiver of invites successfully has them assigned to him
-		let available_invites = AvailableInvites::<T>::get(&receiver);
-		assert_eq!(available_invites, count, "Receiver should have the given number of invites");
-
-		Ok(())
-	}
-
-	#[benchmark]
-	fn remove_available_and_pending_invites(
-		n: Linear<1, REMOVE_INVITES_SAMPLE_CAP>,
-	) -> Result<(), BenchmarkError> {
-		// The concerned account has a few available and pending invites
-		let account_with_invites: T::AccountId = account("acc", 0, 0);
-		AvailableInvites::<T>::insert(&account_with_invites, 10);
-		for i in 0..n {
-			let ticket = <T as Config>::BenchmarkHelper::create_ticket(i as u64);
-			PendingInvites::<T>::insert(&account_with_invites, ticket, ());
-		}
-
-		// The caller is of InviteIssuer origin, so Root should work in all cases
-		#[extrinsic_call]
-		_(RawOrigin::Root, account_with_invites.clone(), n);
-
-		// The concerned account no more has any available nor pending invites
-		assert!(
-			!AvailableInvites::<T>::contains_key(&account_with_invites),
-			"Available invites should be removed"
-		);
-
-		assert_eq!(
-			PendingInvites::<T>::iter_prefix(&account_with_invites).count(),
-			0,
-			"All pending invites should be removed"
-		);
-
-		Ok(())
-	}
-
-	#[benchmark]
-	fn set_invite_ticket() -> Result<(), BenchmarkError> {
-		// The caller is a signed origin with a few available tickets
-		let caller: T::AccountId = whitelisted_caller();
-
-		let initial_invites: u32 = 5;
-		AvailableInvites::<T>::insert(&caller, initial_invites);
-
-		let ticket = <T as Config>::BenchmarkHelper::create_ticket(1);
-
-		#[extrinsic_call]
-		_(RawOrigin::Signed(caller.clone()), ticket.clone());
-
-		// The ticket is added to pending invites of the caller
-		assert!(
-			PendingInvites::<T>::contains_key(&caller, &ticket),
-			"Ticket should be added to pending invites"
-		);
-
-		// The caller has less available invites now
-		let remaining_invites = AvailableInvites::<T>::get(&caller);
-		assert_eq!(
-			remaining_invites,
-			initial_invites - 1,
-			"Available invites should be decremented"
-		);
-
-		Ok(())
-	}
-
-	#[benchmark]
-	fn cancel_invite_ticket() -> Result<(), BenchmarkError> {
-		// The caller is a signed origin with one pending invite
-		let caller: T::AccountId = whitelisted_caller();
-		let ticket = <T as Config>::BenchmarkHelper::create_ticket(1);
-		PendingInvites::<T>::insert(caller.clone(), ticket.clone(), ());
-
-		#[extrinsic_call]
-		_(RawOrigin::Signed(caller.clone()), ticket.clone());
-
-		// The ticket is removed from pending tickets of the caller
-		assert!(PendingInvites::<T>::get(&caller, &ticket).is_none());
-
-		// The number of available tickets of the caller is increased
-		assert_eq!(AvailableInvites::<T>::get(&caller), 1);
+		// Resuming succeeds only for a suspended person, which proves the kickout suspended
+		// them.
+		assert_ok!(PeopleOf::<T>::recognize_personhood(id, None));
 
 		Ok(())
 	}
@@ -1915,29 +1810,16 @@ mod benches {
 
 		// One ongoing game
 		let game_schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(1),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&game_schedule));
 
 		// n games to schedule
-		let mut games_schedules = Vec::new();
-		let offset = 1000u32;
-		let mut prev_game_end = 2000u32;
-
-		for _ in 0..n {
-			let schedule = GameScheduleOf::<T> {
-				game_play_time: prev_game_end + offset,
-				rounds: T::MaxRounds::get() as u8,
-				max_group_size: T::MaxGroupSize::get(),
-				airdrops: bench_airdrops::<T>(MAX_GAME_AIRDROPS.into()),
-			};
-			prev_game_end = GameTimes::<T>::player_process_end(&schedule);
-
-			games_schedules.push(schedule);
-		}
+		let games_schedules = bench_schedules::<T>(n);
 
 		#[extrinsic_call]
 		_(RawOrigin::Root, games_schedules);
@@ -1955,21 +1837,7 @@ mod benches {
 
 		// The maximum number of games is scheduled
 		let max_schedules = T::MaxGameSchedules::get();
-		let mut games_schedules = Vec::new();
-		let offset = 1000u32;
-		let mut prev_game_end = 2000u32;
-
-		for _ in 0..max_schedules {
-			let schedule = GameScheduleOf::<T> {
-				game_play_time: prev_game_end + offset,
-				rounds: T::MaxRounds::get() as u8,
-				max_group_size: T::MaxGroupSize::get(),
-				airdrops: bench_airdrops::<T>(MAX_GAME_AIRDROPS.into()),
-			};
-			prev_game_end = GameTimes::<T>::player_process_end(&schedule);
-
-			games_schedules.push(schedule);
-		}
+		let games_schedules = bench_schedules::<T>(max_schedules);
 
 		let first_game_time = games_schedules[0].game_play_time;
 		GameSchedules::<T>::put(BoundedVec::try_from(games_schedules).unwrap());
@@ -1989,87 +1857,14 @@ mod benches {
 	}
 
 	#[benchmark]
-	fn set_play_deposit() -> Result<(), BenchmarkError> {
-		let amount: NativeBalanceOf<T> = One::one();
-
-		#[extrinsic_call]
-		_(RawOrigin::Root, amount);
-
-		assert_eq!(PlayDepositAmount::<T>::get(), amount);
-
-		Ok(())
-	}
-
-	// `n` is the number of scheduled airdrop events the validated registration covers.
-	#[benchmark]
-	fn as_invited_tx_ext(n: Linear<0, { MAX_GAME_AIRDROPS as u32 }>) -> Result<(), BenchmarkError> {
-		<T as Config>::BenchmarkHelper::set_valid_time();
-		bench_setup_airdrop_funds::<T>();
-
-		// A game exists and it's in registration state
-		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
-			rounds: T::MaxRounds::get() as u8,
-			max_group_size: T::MaxGroupSize::get(),
-			airdrops: bench_airdrops::<T>(n),
-		};
-		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
-		let game_index = Game::<T>::get().expect("game exists").index;
-
-		// A spare invitation ticket exists
-		let inviter: T::AccountId = account("inviter", 0, 0);
-		let ticket = <T as Config>::BenchmarkHelper::create_ticket(0);
-		PendingInvites::<T>::insert(&inviter, &ticket, ());
-
-		// The caller is new, it has an sr25519 keypair.
-		let (caller, vrfs) = bench_account_vrfs::<T>(game_index, n);
-		let origin = RawOrigin::Signed(caller.clone());
-
-		// The call is `sign_up_with_invite` with a valid airdrop VRF.
-		let call: <T as frame_system::Config>::RuntimeCall = Call::sign_up_with_invite {
-			identifier_key: DEFAULT_IDENTIFIER_KEY,
-			airdrops: Some(vrfs),
-		}
-		.into();
-		let len = call.encode().len();
-
-		let msg = caller.encode();
-		let signature = <T as Config>::BenchmarkHelper::sign_ticket(0, &msg[..]);
-
-		let tx_ext = crate::GameAsInvited::<T>::new(Some(crate::GameAsInvitedData {
-			nonce: 0u32.into(),
-			ticket,
-			inviter,
-			signature,
-		}));
-
-		#[block]
-		{
-			tx_ext
-				.test_run(origin.into(), &call, &Default::default(), len, 0, |new_origin| {
-					// The extension should have transformed the Signed origin into our
-					// custom Origin::Invited.
-					assert!(matches!(
-						new_origin.into_caller().try_into(),
-						Ok(crate::Origin::<T>::Invited(_))
-					));
-					Ok(Default::default())
-				})
-				.unwrap()?;
-		}
-
-		Ok(())
-	}
-
-	#[benchmark]
-	fn process_reporting() -> Result<(), BenchmarkError> {
+	fn end_reporting() -> Result<(), BenchmarkError> {
 		// Ensure we have a valid (non-genesis) time API and move time past report_ends.
 		<T as Config>::BenchmarkHelper::set_valid_time();
 		bench_setup_airdrop_funds::<T>();
 		<T as Config>::BenchmarkHelper::set_time(core::time::Duration::from_secs(1));
 
-		// Put a game in the Reporting phase whose reporting window has already ended so
-		// `process_reporting` transitions the state to `PlayerProcess`.
+		// Put a game in the Reporting phase whose reporting window has already ended.
+		// `end_reporting` then transitions the state to `PlayerProcess`.
 		Game::<T>::put(GameInfo {
 			index: 0,
 			registration_ends: 0,
@@ -2081,17 +1876,14 @@ mod benches {
 			rounds: T::MaxRounds::get() as u8,
 			pending_attendance: 0,
 			airdrops_scheduled: 0,
+			tenure_claim_opens: 0,
 		});
 
-		let mut meter = WeightMeter::new();
-
-		#[block]
-		{
-			pallet::Pallet::<T>::process_reporting(&mut meter);
-		}
+		#[extrinsic_call]
+		_(RawOrigin::Authorized, 0, 0u32.into());
 
 		// The game should have transitioned to PlayerProcess.
-		let game = Game::<T>::get().expect("game should exist after process_reporting");
+		let game = Game::<T>::get().expect("game should exist after end_reporting");
 		assert!(matches!(game.state, GameState::PlayerProcess { .. }));
 
 		Ok(())
@@ -2134,10 +1926,11 @@ mod benches {
 		<T as Config>::BenchmarkHelper::set_valid_time();
 		bench_setup_airdrop_funds::<T>();
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(MAX_GAME_AIRDROPS.into()),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
 		assert!(matches!(
@@ -2173,10 +1966,11 @@ mod benches {
 		<T as Config>::BenchmarkHelper::set_valid_time();
 		bench_setup_airdrop_funds::<T>();
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(1),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
 		assert!(matches!(
@@ -2184,12 +1978,13 @@ mod benches {
 			GameState::Registration { .. },
 		));
 
+		let minimum = T::MinStepPhaseDuration::get().max(1);
 		let phases = PhaseDurationValues {
 			registration: 1,
-			shuffle: 1,
+			shuffle: minimum,
 			post_shuffle_margin: 1,
 			reporting: 1,
-			player_process: 1,
+			player_process: minimum,
 		};
 
 		#[extrinsic_call]
@@ -2206,17 +2001,18 @@ mod benches {
 		bench_setup_airdrop_funds::<T>();
 
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(n),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
 		let game = Game::<T>::get().expect("game exists after new_game");
 
 		#[block]
 		{
-			pallet::Pallet::<T>::on_game_cancelled(&game);
+			pallet::Pallet::<T>::on_game_cancelled(&game, CancelReason::Manager);
 		}
 
 		// Cancellation routes each airdrop into the airdrop pallet's clean-up pipeline (or drops
@@ -2246,10 +2042,11 @@ mod benches {
 
 		// Stand up a game so the airdrop event for `game.index` is scheduled in airdrop.
 		let schedule = GameScheduleOf::<T> {
-			game_play_time: 1000,
+			game_play_time: bench_next_play_time::<T>(),
 			rounds: T::MaxRounds::get() as u8,
 			max_group_size: T::MaxGroupSize::get(),
 			airdrops: bench_airdrops::<T>(1),
+			tenure_claim_window: 0,
 		};
 		assert_ok!(pallet::Pallet::<T>::new_game(&schedule));
 		let game = Game::<T>::get().expect("game exists after new_game");
@@ -2286,6 +2083,7 @@ mod benches {
 				has_ever_reached_personhood: true,
 				recognition: indiv_pallet_score::Recognition::ExternallyRecognized,
 				last_attended_game: Some(game.index),
+				attended_games_while_recognized: 0,
 			},
 		);
 
@@ -2311,7 +2109,191 @@ mod benches {
 		Ok(())
 	}
 
+	// Setting a full list of thresholds, which is the largest value the call writes.
+	#[benchmark]
+	fn set_tenure_thresholds() -> Result<(), BenchmarkError> {
+		let origin = <T as Config>::ManagerOrigin::try_successful_origin()
+			.map_err(|_| BenchmarkError::Weightless)?;
+		let thresholds = full_tenure_thresholds::<T>();
+
+		#[extrinsic_call]
+		_(origin as T::RuntimeOrigin, thresholds.clone());
+
+		assert_eq!(TenureThresholds::<T>::get(), thresholds);
+
+		Ok(())
+	}
+
+	// A tenure claim that awards `n` credits at once. The thresholds are a full list, so the read
+	// of `TenureThresholds` is the largest it can be, and the caller is a person whose tenure
+	// reaches the first `n`.
+	//
+	// The block's credit buffer is one award short of full, so the tenure claim fills it and spills
+	// into the next block's buffer. That reads the most keys a tenure claim can.
+	//
+	// `n` starts at 2. A single award does not spill, so it touches fewer keys, and a linear fit
+	// across that step undercharges the reads and writes of every larger `n`. A tenure claim of one
+	// credit can spill too, when the buffer is full already, so `claim_tenure_credits(1)` keeps the
+	// spill.
+	#[benchmark]
+	pub fn claim_tenure_credits(
+		n: Linear<2, { T::MaxTenureThresholds::get() }>,
+	) -> Result<(), BenchmarkError> {
+		let caller: T::AccountId = whitelisted_caller();
+		let player = AccountOrPerson::Account(caller.clone());
+		let game_index = set_up_tenure_claim::<T>(&caller, n)?;
+		// Not the genesis block, whose buffer would count as built already.
+		frame_system::Pallet::<T>::set_block_number(10u32.into());
+		T::NftClaimCredits::benchmark_fill_buffer_but_one(game_index);
+
+		#[extrinsic_call]
+		_(RawOrigin::Signed(caller));
+
+		assert_eq!(TenureClaims::<T>::get(&player), Some(n));
+
+		Ok(())
+	}
+
+	#[benchmark]
+	fn unregister() -> Result<(), BenchmarkError> {
+		let caller: T::AccountId = whitelisted_caller();
+		let player = AccountOrPerson::Account(caller.clone());
+		// The caller is signed up for a game in registration.
+		set_up_tenure_claim::<T>(&caller, 1)?;
+
+		#[extrinsic_call]
+		_(RawOrigin::Signed(caller));
+
+		assert_eq!(
+			Players::<T>::get(&player).expect("the caller stays a player").registration,
+			PlayerRegistration::Unregistered
+		);
+		assert!(matches!(
+			Game::<T>::get().expect("the game exists").state,
+			GameState::Registration { next_player_index: 0 }
+		));
+
+		Ok(())
+	}
+
+	/// Makes `caller` a person that attended `n` games while recognised, signed up for a game and
+	/// inside its tenure claim window, with a full list of thresholds that their tenure reaches the
+	/// first `n` of.
+	///
+	/// Returns the game's index.
+	fn set_up_tenure_claim<T: Config>(
+		caller: &T::AccountId,
+		n: u32,
+	) -> Result<GameIdx, BenchmarkError> {
+		TenureThresholds::<T>::put(full_tenure_thresholds::<T>());
+
+		let player = AccountOrPerson::Account(caller.clone());
+		indiv_pallet_score::Pallet::<T>::onboard_for_recognition(caller)?;
+		indiv_pallet_score::Participants::<T>::mutate(&player, |participant| {
+			let participant = participant.as_mut().expect("the caller is onboarded");
+			participant.recognition = indiv_pallet_score::Recognition::ExternallyRecognized;
+			participant.attended_games_while_recognized = n;
+		});
+		Players::<T>::insert(
+			&player,
+			Player {
+				first_game: 1,
+				registration: PlayerRegistration::Registered,
+				sent_report: false,
+				early_attendance_enactment: None,
+				yes_person: 0,
+				no_not_person: 0,
+				expected_max_vote_weight: 0,
+				vote_weight: 0,
+				credibility: PlayerCredibility::Recognized,
+			},
+		);
+
+		let now = 1_000_000u32;
+		let game_index = 1;
+		Game::<T>::put(GameInfo {
+			index: game_index,
+			registration_ends: now + 900,
+			shuffle_deadline: now + 990,
+			game_date: now + 1_000,
+			report_ends: now + 2_000,
+			state: GameState::Registration { next_player_index: 1 },
+			max_group_size: T::MaxGroupSize::get(),
+			rounds: 1,
+			pending_attendance: 0,
+			airdrops_scheduled: 0,
+			tenure_claim_opens: now,
+		});
+		<T as Config>::BenchmarkHelper::set_time(core::time::Duration::from_secs(now.into()));
+
+		Ok(game_index)
+	}
+
+	/// [`Config::MaxTenureThresholds`] thresholds one game apart, starting at one game.
+	fn full_tenure_thresholds<T: Config>() -> TenureThresholdsOf<T> {
+		BoundedVec::truncate_from((1..=T::MaxTenureThresholds::get()).collect::<Vec<_>>())
+	}
+
+	// The worst case of a player step: the player has a play deposit, which the step releases.
+	// The account is not whitelisted, so the benchmark counts the access to its balance.
+	#[benchmark]
+	fn migrate_v3_player_step() -> Result<(), BenchmarkError> {
+		let account: T::AccountId = account("player", 0, 0);
+		let who = AccountOrPerson::Account(account.clone());
+		let footprint = V2PlayDepositFootprintOf::<T>::from(1_000_000);
+		V2PlayDepositOf::<T>::ensure_successful(&account, 1_000_000.into());
+		let deposit = V2PlayDepositOf::<T>::new(&account, footprint)?;
+		v2::Players::<T, V2PlayDepositOf<T>>::insert(
+			&who,
+			v2::Player {
+				first_game: 0,
+				registration: PlayerRegistration::NotRegistered,
+				sent_report: false,
+				early_attendance_enactment: None,
+				yes_person: 0,
+				no_not_person: 0,
+				expected_max_vote_weight: 0,
+				vote_weight: 0,
+				credibility: v2::PlayerCredibility::Deposit(deposit),
+			},
+		);
+		StorageVersion::new(2).put::<Pallet<T>>();
+		let mut meter =
+			WeightMeter::with_limit(<T as Config>::WeightInfo::migrate_v3_player_step());
+		let cursor;
+
+		#[block]
+		{
+			cursor = MigrateV2ToV3Of::<T>::step(None, &mut meter).unwrap();
+		}
+
+		assert_eq!(cursor, Some(Cursor::Players(Some(who.clone()))));
+		let player = Players::<T>::get(&who).expect("the player decodes");
+		assert!(matches!(player.credibility, PlayerCredibility::Invited));
+		Ok(())
+	}
+
+	// The worst case of an invite step: the step removes a pending invite, which has the longest
+	// key.
+	#[benchmark]
+	fn migrate_v3_invite_step() {
+		let key = [&v2::storage_prefix_of::<T>(v2::PENDING_INVITES)[..], &[1u8; 96][..]].concat();
+		unhashed::put(&key, &());
+		StorageVersion::new(2).put::<Pallet<T>>();
+		let mut meter =
+			WeightMeter::with_limit(<T as Config>::WeightInfo::migrate_v3_invite_step());
+		let cursor;
+
+		#[block]
+		{
+			cursor = MigrateV2ToV3Of::<T>::step(Some(Cursor::PendingInvites), &mut meter).unwrap();
+		}
+
+		assert_eq!(cursor, Some(Cursor::PendingInvites));
+		assert!(!unhashed::exists(&key));
+	}
+
 	// Implements a test for each benchmark. Execute with:
-	// `cargo test -p pallet-people --features runtime-benchmarks`.
+	// `cargo test -p indiv-pallet-game --features runtime-benchmarks`.
 	impl_benchmark_test_suite!(Pallet, crate::mock::new_test_ext(), crate::mock::Test);
 }

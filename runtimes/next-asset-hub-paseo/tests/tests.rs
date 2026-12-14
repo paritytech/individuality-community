@@ -28,33 +28,49 @@ use assets_common::local_and_foreign_assets::ForeignAssetReserveData;
 use codec::{Decode, Encode};
 use frame_support::{
 	assert_err, assert_ok,
-	traits::{fungibles::InspectEnumerable, ContainsPair},
+	traits::{
+		fungible::Inspect as FungibleInspect,
+		fungibles::{
+			Create, Inspect as FungiblesInspect, InspectEnumerable, Mutate as FungiblesMutate,
+		},
+		ContainsPair, OnIdle, ProcessMessageError,
+	},
+	weights::Weight,
 };
 use next_asset_hub_paseo_runtime::{
 	genesis_config_presets::EXTERNAL_ASSET_ID,
 	xcm_config::{
-		bridging, CheckingAccount, DotLocation, ExternalAssetLocation, LocationToAccountId,
-		RelayChainLocation, StakingPot, TrustBackedAssetsPalletLocation, XcmConfig,
+		bridging, Barrier, CheckingAccount, DotLocation, ExternalAssetLocation,
+		LocationToAccountId, RelayChainLocation, StakingPot, TrustBackedAssetsPalletLocation,
+		XcmConfig,
 	},
-	AllPalletsWithoutSystem, AssetDeposit, Assets, Balances, Block, ExistentialDeposit,
-	ForeignAssets, ForeignAssetsInstance, MetadataDepositBase, MetadataDepositPerByte,
-	ParachainSystem, PolkadotXcm, Runtime, RuntimeCall, RuntimeEvent, RuntimeOrigin, SessionKeys,
-	ToKusamaXcmRouterInstance, TrustBackedAssetsInstance, XcmpQueue, SLOT_DURATION,
+	AllPalletsWithoutSystem, AssetConversion, AssetDeposit, Assets, Balances, Block, Executive,
+	ExistentialDeposit, ForeignAssets, ForeignAssetsInstance, GenericUncheckedExtrinsic,
+	MetadataDepositBase, MetadataDepositPerByte, ParachainSystem, PolkadotXcm, PoolAssets, Runtime,
+	RuntimeCall, RuntimeEvent, RuntimeOrigin, SessionKeys, System, ToKusamaXcmRouterInstance,
+	TrustBackedAssetsInstance, TxExtensionOtherVersions, TxExtensionV1, UncheckedExtrinsic,
+	XcmpQueue, INDIVIDUALITY_EXTENSION_VERSION, SLOT_DURATION,
 };
 use parachains_common::{AccountId, AssetIdForTrustBackedAssets, AuraId, Balance};
+use paseo_runtime_constants::system_parachain::ASSET_HUB_ID;
 use sp_consensus_aura::SlotDuration;
 use sp_core::crypto::Ss58Codec;
-use sp_runtime::{traits::MaybeEquivalence, Either, TryRuntimeError};
+use sp_keyring::Sr25519Keyring;
+use sp_runtime::{
+	generic,
+	traits::{MaybeEquivalence, TransactionExtension},
+	Either, MultiSignature, TryRuntimeError,
+};
 use system_parachains_constants::paseo::{
 	consensus::RELAY_CHAIN_SLOT_DURATION_MILLIS, currency::UNITS,
 	fee::WeightToFee as PaseoWeightToFee,
 };
 use xcm::latest::{
 	prelude::{Assets as XcmAssets, *},
-	WESTEND_GENESIS_HASH,
+	AssetTransferFilter, WESTEND_GENESIS_HASH,
 };
 use xcm_builder::WithLatestLocationConverter;
-use xcm_executor::traits::ConvertLocation;
+use xcm_executor::traits::{ConvertLocation, Properties, ShouldExecute};
 use xcm_runtime_apis::conversions::LocationToAccountHelper;
 
 const ALICE: [u8; 32] = [1u8; 32];
@@ -70,6 +86,155 @@ type AssetIdForTrustBackedAssetsConvertLatest =
 
 type RuntimeHelper = asset_test_utils::RuntimeHelper<Runtime, AllPalletsWithoutSystem>;
 type WeightToFee = PaseoWeightToFee<Runtime>;
+
+/// Builds a general V1 extrinsic from `tx_ext`. It enables `VerifySignature` with a signature of
+/// `sender` over the extensions that follow it.
+fn sign_v1(
+	sender: Sr25519Keyring,
+	call: RuntimeCall,
+	mut tx_ext: TxExtensionV1,
+) -> UncheckedExtrinsic {
+	let (
+		(_, _, scarcity, authorize, pgas, dotns),
+		restrict,
+		non_zero,
+		spec,
+		tx,
+		genesis,
+		era,
+		nonce,
+		weight,
+		payment,
+		claims,
+		tail,
+	) = tx_ext.0.clone();
+	let rest_ext = (
+		(scarcity, authorize, pgas, dotns),
+		restrict,
+		non_zero,
+		spec,
+		tx,
+		genesis,
+		era,
+		nonce,
+		weight,
+		payment,
+		claims,
+		tail,
+	);
+	let message =
+		(INDIVIDUALITY_EXTENSION_VERSION, &call, &rest_ext, &rest_ext.implicit().unwrap())
+			.using_encoded(sp_io::hashing::blake2_256);
+	tx_ext.0 .0 .1 = pallet_verify_signature::VerifySignature::<Runtime>::new_with_signature(
+		MultiSignature::Sr25519(sender.sign(&message)),
+		AccountId::from(sender.public()),
+	);
+	GenericUncheckedExtrinsic::from_parts(
+		call,
+		generic::Preamble::General(sp_runtime::traits::ExtensionVariant::Other(
+			TxExtensionOtherVersions::new(tx_ext),
+		)),
+	)
+	.into()
+}
+
+/// Creates a sufficient trust-backed asset `id` and a native pool for it, funded by `owner`.
+/// A transaction can then pay its fee in the asset. `owner` needs native balance for the pool
+/// deposits and liquidity.
+fn create_asset_with_native_pool(id: AssetIdForTrustBackedAssets, owner: &AccountId) -> Location {
+	let location = AssetIdForTrustBackedAssetsConvertLatest::convert_back(&id).unwrap();
+	let liquidity = 100 * UNITS;
+	assert_ok!(<Assets as Create<AccountId>>::create(id, owner.clone(), true, 1));
+	assert_ok!(<Assets as FungiblesMutate<AccountId>>::mint_into(id, owner, 2 * liquidity));
+	assert_ok!(AssetConversion::create_pool(
+		RuntimeHelper::origin_of(owner.clone()),
+		Box::new(DotLocation::get()),
+		Box::new(location.clone())
+	));
+	assert_ok!(AssetConversion::add_liquidity(
+		RuntimeHelper::origin_of(owner.clone()),
+		Box::new(DotLocation::get()),
+		Box::new(location.clone()),
+		liquidity,
+		liquidity,
+		1,
+		1,
+		owner.clone()
+	));
+	location
+}
+
+/// Checks where a fee paid in a non-native asset goes. `construct` builds a signed remark from
+/// the signer that pays its fee in the given asset. The fee is swapped to native and goes to the
+/// collators' `StakingPot`, not to the DAP.
+fn assert_asset_fee_goes_to_staking_pot(
+	construct: impl Fn(Sr25519Keyring, RuntimeCall, Location) -> UncheckedExtrinsic,
+) {
+	let alice = AccountId::from(ALICE);
+	let owner = AccountId::from(SOME_ASSET_ADMIN);
+	let bob = AccountId::from(Sr25519Keyring::Bob.public());
+	let buffer = pallet_dap::Pallet::<Runtime>::buffer_account();
+	let staging = pallet_dap::Pallet::<Runtime>::staging_account();
+	let ed = ExistentialDeposit::get();
+	let asset_id = 1;
+
+	ExtBuilder::<Runtime>::default()
+		.with_collators(vec![alice.clone()])
+		.with_session_keys(vec![(
+			alice.clone(),
+			alice,
+			SessionKeys { aura: AuraId::from(sp_core::sr25519::Public::from_raw(ALICE)) },
+		)])
+		.with_balances(vec![
+			(owner.clone(), 1_000 * UNITS),
+			(bob.clone(), 100 * ed),
+			(StakingPot::get(), ed),
+			(buffer.clone(), ed),
+			(staging.clone(), ed),
+		])
+		.with_para_id(ASSET_HUB_ID.into())
+		.build()
+		.execute_with(|| {
+			let location = create_asset_with_native_pool(asset_id, &owner);
+			let endowment = 10 * UNITS;
+			assert_ok!(<Assets as FungiblesMutate<AccountId>>::mint_into(
+				asset_id, &bob, endowment
+			));
+
+			let native = |who: &AccountId| <Balances as FungibleInspect<AccountId>>::balance(who);
+			let bob_native_before = native(&bob);
+			let pot_before = native(&StakingPot::get());
+			let buffer_before = native(&buffer);
+			let staging_before = native(&staging);
+			let issuance_before = <Balances as FungibleInspect<AccountId>>::total_issuance();
+
+			let call = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+			let xt = construct(Sr25519Keyring::Bob, call, location.clone());
+			assert_ok!(Executive::apply_extrinsic(xt).unwrap());
+
+			let paid = endowment - <Assets as FungiblesInspect<AccountId>>::balance(asset_id, &bob);
+			assert!(paid > 0, "the fee should have been taken in the asset");
+			assert_eq!(native(&bob), bob_native_before, "no native fee should have been taken");
+			assert!(
+				System::events().iter().any(|record| matches!(
+					&record.event,
+					RuntimeEvent::AssetTxPayment(
+						pallet_asset_conversion_tx_payment::Event::AssetTxFeePaid {
+							who, actual_fee, asset_id, ..
+						}
+					) if *who == bob && *actual_fee == paid && *asset_id == location
+				)),
+				"an AssetTxFeePaid event should report the asset fee"
+			);
+			assert!(native(&StakingPot::get()) > pot_before, "the swapped fee goes to the pot");
+
+			<AllPalletsWithoutSystem as OnIdle<_>>::on_idle(System::block_number(), Weight::MAX);
+
+			assert_eq!(native(&buffer), buffer_before, "the DAP buffer receives nothing");
+			assert_eq!(native(&staging), staging_before, "the DAP staging receives nothing");
+			assert_eq!(<Balances as FungibleInspect<AccountId>>::total_issuance(), issuance_before);
+		});
+}
 
 fn collator_session_key(account: [u8; 32]) -> CollatorSessionKey<Runtime> {
 	CollatorSessionKey::new(
@@ -345,6 +510,87 @@ include_create_and_manage_foreign_assets_for_local_consensus_parachain_assets_wo
 		assert_eq!(ForeignAssets::asset_ids().collect::<Vec<_>>().len(), 1);
 	})
 );
+
+fn erc20_transfer_log_emitters() -> Vec<sp_core::H160> {
+	let transfer = sp_core::H256(sp_io::hashing::keccak_256(b"Transfer(address,address,uint256)"));
+	System::events()
+		.into_iter()
+		.filter_map(|record| match record.event {
+			RuntimeEvent::Revive(pallet_revive::Event::ContractEmitted {
+				contract,
+				topics,
+				..
+			}) if topics.first() == Some(&transfer) => Some(contract),
+			_ => None,
+		})
+		.collect()
+}
+
+/// The address of the `ERC20` precompile with the given `prefix` for the asset with `index`.
+fn erc20_precompile_address(index: u32, prefix: u16) -> sp_core::H160 {
+	let mut address = [0u8; 20];
+	address[..4].copy_from_slice(&index.to_be_bytes());
+	address[16..18].copy_from_slice(&prefix.to_be_bytes());
+	sp_core::H160(address)
+}
+
+/// The trust-backed and pool `pallet-assets` instances mirror their balance changes as ERC-20
+/// `Transfer` logs, emitted from the address of the instance's `ERC20` precompile.
+///
+/// The `ERC20` precompile itself emits no `Transfer` log for a nonzero transfer. It relies on
+/// `Erc20TransferLogsCallback` being the `CallbackHandle` of the instance, with the address prefix
+/// of the instance's precompile.
+///
+/// A missing callback leaves the list of emitters empty, and a callback with another prefix fails
+/// the address check. The expected prefixes are literals because changing a prefix moves the
+/// address of every live token. The test does not call the precompiles, so it does not catch a
+/// precompile registered with the wrong prefix or instance.
+#[test]
+fn asset_balance_changes_are_mirrored_as_erc20_transfer_logs() {
+	ExtBuilder::<Runtime>::default()
+		.with_collators(collator_session_keys().collators())
+		.with_session_keys(collator_session_keys().session_keys())
+		.build()
+		.execute_with(|| {
+			let owner = AccountId::from(ALICE);
+			let recipient = AccountId::from(SOME_ASSET_ADMIN);
+			let root = RuntimeHelper::root_origin;
+			let signed = || RuntimeHelper::origin_of(owner.clone());
+
+			// Trust-backed assets: A mint and a transfer are each mirrored once.
+			let trust_backed_id: AssetIdForTrustBackedAssets = 11;
+			assert_ok!(Assets::force_create(
+				root(),
+				trust_backed_id.into(),
+				owner.clone().into(),
+				true,
+				1
+			));
+			System::reset_events();
+			assert_ok!(Assets::mint(signed(), trust_backed_id.into(), owner.clone().into(), 1_000));
+			assert_ok!(Assets::transfer(
+				signed(),
+				trust_backed_id.into(),
+				recipient.clone().into(),
+				100
+			));
+			assert_eq!(
+				erc20_transfer_log_emitters(),
+				vec![erc20_precompile_address(trust_backed_id, 0x0120); 2]
+			);
+
+			// Pool assets.
+			let pool_id = 12;
+			assert_ok!(PoolAssets::force_create(root(), pool_id, owner.clone().into(), true, 1));
+			System::reset_events();
+			assert_ok!(PoolAssets::mint(signed(), pool_id, owner.clone().into(), 1_000));
+			assert_ok!(PoolAssets::transfer(signed(), pool_id, recipient.clone().into(), 100));
+			assert_eq!(
+				erc20_transfer_log_emitters(),
+				vec![erc20_precompile_address(pool_id, 0x0320); 2]
+			);
+		});
+}
 
 fn bridging_to_asset_hub_kusama() -> TestBridgingConfig {
 	PolkadotXcm::force_xcm_version(
@@ -873,6 +1119,103 @@ fn authorized_aliases_work() {
 		})
 }
 
+fn local_should_execute(instruction: Instruction<RuntimeCall>) -> Result<(), ProcessMessageError> {
+	let weight = Weight::from_parts(1_000_000, 1000);
+	let mut properties = Properties { weight_credit: weight, message_id: None };
+	Barrier::should_execute::<RuntimeCall>(
+		&Location::new(0, AccountId32 { network: None, id: ALICE }),
+		&mut [instruction],
+		weight,
+		&mut properties,
+	)
+}
+
+/// Wraps `instruction` in each nesting that `DenyRecursively` checks, including two levels deep.
+fn with_nestings(instruction: Instruction<RuntimeCall>) -> [Instruction<RuntimeCall>; 5] {
+	let nested = Xcm(vec![instruction.clone()]);
+	[
+		instruction,
+		SetAppendix(nested.clone()),
+		SetErrorHandler(nested.clone()),
+		ExecuteWithOrigin { descendant_origin: None, xcm: nested.clone() },
+		SetAppendix(Xcm(vec![SetErrorHandler(nested)])),
+	]
+}
+
+fn initiate_transfer(
+	destination: Location,
+	remote_fees: Option<AssetTransferFilter>,
+	assets: Vec<AssetTransferFilter>,
+) -> Instruction<RuntimeCall> {
+	InitiateTransfer {
+		destination,
+		remote_fees,
+		preserve_origin: false,
+		assets: assets.try_into().unwrap(),
+		remote_xcm: Xcm(vec![]),
+	}
+}
+
+#[test]
+fn barrier_denies_relay_reserve_transfers_recursively() {
+	let all = Wild(AllCounted(1));
+	let reserve_transfers = [
+		TransferReserveAsset {
+			assets: (Parent, UNITS).into(),
+			dest: Location::parent(),
+			xcm: Xcm(vec![]),
+		},
+		DepositReserveAsset { assets: all.clone(), dest: Location::parent(), xcm: Xcm(vec![]) },
+		InitiateReserveWithdraw {
+			assets: all.clone(),
+			reserve: Location::parent(),
+			xcm: Xcm(vec![]),
+		},
+		initiate_transfer(
+			Location::parent(),
+			None,
+			vec![AssetTransferFilter::ReserveDeposit(all.clone())],
+		),
+		initiate_transfer(
+			Location::parent(),
+			None,
+			vec![
+				AssetTransferFilter::Teleport(all.clone()),
+				AssetTransferFilter::ReserveWithdraw(all.clone()),
+			],
+		),
+		initiate_transfer(
+			Location::parent(),
+			Some(AssetTransferFilter::ReserveWithdraw(all.clone())),
+			vec![AssetTransferFilter::Teleport(all.clone())],
+		),
+	];
+	for instruction in reserve_transfers.into_iter().flat_map(with_nestings) {
+		assert_eq!(
+			local_should_execute(instruction.clone()),
+			Err(ProcessMessageError::Unsupported),
+			"{instruction:?}"
+		);
+	}
+
+	let allowed = [
+		ClearOrigin,
+		initiate_transfer(
+			Location::parent(),
+			Some(AssetTransferFilter::Teleport(all.clone())),
+			vec![AssetTransferFilter::Teleport(all.clone())],
+		),
+		initiate_transfer(
+			Location::new(1, Parachain(2000)),
+			Some(AssetTransferFilter::ReserveDeposit(all.clone())),
+			vec![AssetTransferFilter::ReserveWithdraw(all)],
+		),
+	];
+	for instruction in allowed.into_iter().flat_map(with_nestings) {
+		assert_eq!(local_should_execute(instruction.clone()), Ok(()), "{instruction:?}");
+	}
+}
+
 #[test]
 fn governance_authorize_upgrade_works() {
 	use paseo_runtime_constants::system_parachain::{ASSET_HUB_ID, COLLECTIVES_ID};
@@ -933,37 +1276,63 @@ fn governance_authorize_upgrade_works() {
 }
 
 mod dap {
-	use codec::Encode;
+	use codec::{Decode, Encode};
 	use frame_support::{
 		assert_ok,
 		traits::{
 			fungible::{Inspect, Mutate},
-			OnIdle, SignedTransactionBuilder,
+			Get, OnIdle, SignedTransactionBuilder,
 		},
 		weights::Weight,
 	};
 	use next_asset_hub_paseo_runtime::{
-		AllPalletsWithoutSystem, Balances, EthExtraImpl, Executive, ExistentialDeposit, Runtime,
-		RuntimeCall, RuntimeOrigin, SessionKeys, System, TxExtension, UncheckedExtrinsic,
+		AllPalletsWithoutSystem, Balances, Executive, ExistentialDeposit, Runtime, RuntimeCall,
+		RuntimeOrigin, SessionKeys, System, TxExtensionV0, UncheckedExtrinsic,
 	};
-	use pallet_revive::evm::runtime::EthExtra;
+	use pallet_revive::{
+		evm::{Account as EthereumAccount, GenericTransaction},
+		RUNTIME_PALLETS_ADDR,
+	};
 	use parachains_common::{AccountId, AuraId};
 	use paseo_runtime_constants::system_parachain::ASSET_HUB_ID;
+	use polkadot_runtime_common::claims as pallet_claims;
+	use sp_core::U256;
 	use sp_keyring::Sr25519Keyring;
-	use sp_runtime::MultiSignature;
+	use sp_runtime::{generic, MultiSignature};
+	use xcm::latest::Location;
 
 	use asset_test_utils::ExtBuilder;
 
-	use super::ALICE;
+	use super::{assert_asset_fee_goes_to_staking_pot, ALICE};
 
 	const BOB: [u8; 32] = [2u8; 32];
 
 	fn construct_extrinsic(sender: Sr25519Keyring, call: RuntimeCall) -> UncheckedExtrinsic {
+		construct_extrinsic_paying_in(sender, call, None)
+	}
+
+	/// Builds a V0 signed extrinsic that pays its fee in `asset_id`, or natively for `None`.
+	fn construct_extrinsic_paying_in(
+		sender: Sr25519Keyring,
+		call: RuntimeCall,
+		asset_id: Option<Location>,
+	) -> UncheckedExtrinsic {
 		let account_id = AccountId::from(sender.public());
 		let nonce = frame_system::Pallet::<Runtime>::account(&account_id).nonce;
-		// `EthExtra::get_eth_extension` returns the same Substrate-side `TxExtension` we sign over,
-		// constructed with the right defaults for nonce/tip and skipping the PGAS branch.
-		let tx_ext: TxExtension = EthExtraImpl::get_eth_extension(nonce, 0);
+		let tx_ext = TxExtensionV0::from((
+			frame_system::AuthorizeCall::<Runtime>::new(),
+			frame_system::CheckNonZeroSender::<Runtime>::new(),
+			frame_system::CheckSpecVersion::<Runtime>::new(),
+			frame_system::CheckTxVersion::<Runtime>::new(),
+			frame_system::CheckGenesis::<Runtime>::new(),
+			frame_system::CheckEra::<Runtime>::from(generic::Era::Immortal),
+			frame_system::CheckNonce::<Runtime>::from(nonce),
+			frame_system::CheckWeight::<Runtime>::new(),
+			pallet_asset_conversion_tx_payment::ChargeAssetTxPayment::<Runtime>::from(0, asset_id),
+			pallet_claims::PrevalidateAttests::<Runtime>::new(),
+			frame_metadata_hash_extension::CheckMetadataHash::<Runtime>::new(false),
+			pallet_revive::evm::tx_extension::SetOrigin::<Runtime>::default(),
+		));
 		let payload =
 			sp_runtime::generic::SignedPayload::new(call.clone(), tx_ext.clone()).unwrap();
 		let signature = payload.using_encoded(|e| sender.sign(e));
@@ -1026,6 +1395,90 @@ mod dap {
 	}
 
 	#[test]
+	fn signed_ethereum_transaction_executes_and_charges_the_recovered_account() {
+		let ethereum = EthereumAccount::default();
+		let account = ethereum.substrate_account();
+		let buffer = pallet_dap::Pallet::<Runtime>::buffer_account();
+		let staging = pallet_dap::Pallet::<Runtime>::staging_account();
+		let ed = ExistentialDeposit::get();
+
+		ExtBuilder::<Runtime>::default()
+			.with_collators(vec![AccountId::from(ALICE)])
+			.with_session_keys(vec![(
+				AccountId::from(ALICE),
+				AccountId::from(ALICE),
+				SessionKeys { aura: AuraId::from(sp_core::sr25519::Public::from_raw(ALICE)) },
+			)])
+			.with_balances(vec![
+				(AccountId::from(ALICE), 100 * ed),
+				(account.clone(), 100 * ed),
+				(buffer, ed),
+				(staging, ed),
+			])
+			.with_para_id(ASSET_HUB_ID.into())
+			.build()
+			.execute_with(|| {
+				let nonce_before = System::account_nonce(&account);
+				let remark = RuntimeCall::System(frame_system::Call::remark {
+					remark: b"signed ethereum transaction".to_vec(),
+				});
+				let mut transaction = GenericTransaction {
+					from: Some(ethereum.address()),
+					chain_id: Some(U256::from(
+						<<Runtime as pallet_revive::Config>::ChainId as Get<u64>>::get(),
+					)),
+					nonce: Some(nonce_before.into()),
+					to: Some(RUNTIME_PALLETS_ADDR),
+					input: remark.encode().into(),
+					..Default::default()
+				};
+				let dry_run = frame_support::storage::with_transaction(|| {
+					frame_support::storage::TransactionOutcome::Rollback(Ok::<
+						_,
+						sp_runtime::DispatchError,
+					>(
+						next_asset_hub_paseo_runtime::Revive::dry_run_eth_transact(
+							transaction.clone(),
+							None,
+							true,
+							None,
+						),
+					))
+				})
+				.expect("rolling back the estimate succeeds")
+				.expect("the runtime pallet call can be estimated");
+				transaction.gas = Some(dry_run.eth_gas);
+				transaction.gas_price = Some(next_asset_hub_paseo_runtime::Revive::evm_base_fee());
+				let signed = ethereum.sign_transaction(
+					transaction.try_into_unsigned().expect("the transaction is signable"),
+				);
+				let xt: UncheckedExtrinsic = generic::UncheckedExtrinsic::new_bare(
+					RuntimeCall::Revive(pallet_revive::Call::eth_transact {
+						payload: signed.signed_payload().clone(),
+					}),
+				)
+				.into();
+
+				let balance_before = <Balances as Inspect<AccountId>>::balance(&account);
+				let decoded = UncheckedExtrinsic::decode(&mut &xt.encode()[..])
+					.expect("the signed Ethereum payload outer extrinsic decodes");
+				assert_ok!(Executive::apply_extrinsic(decoded).unwrap());
+				assert_eq!(System::account_nonce(&account), nonce_before + 1);
+				assert!(
+					<Balances as Inspect<AccountId>>::balance(&account) < balance_before,
+					"the recovered Ethereum account pays the ordinary fee"
+				);
+			});
+	}
+
+	#[test]
+	fn asset_fee_goes_to_staking_pot() {
+		assert_asset_fee_goes_to_staking_pot(|sender, call, asset_id| {
+			construct_extrinsic_paying_in(sender, call, Some(asset_id))
+		});
+	}
+
+	#[test]
 	fn dust_removal_goes_to_dap_buffer() {
 		let alice = AccountId::from(ALICE);
 		let bob = AccountId::from(BOB);
@@ -1072,73 +1525,195 @@ mod dap {
 }
 
 mod pgas_fees {
-	use codec::Encode;
+	use codec::{Decode, Encode};
 	use frame_support::{
 		assert_ok,
 		dispatch::GetDispatchInfo,
 		traits::{
 			fungible::Inspect as FungibleInspect,
 			fungibles::{Inspect as FungiblesInspect, Mutate as FungiblesMutate},
-			SignedTransactionBuilder,
+			OnIdle,
 		},
+		weights::Weight,
 	};
 	use next_asset_hub_paseo_runtime::{
-		Assets, Balances, Executive, ExistentialDeposit, NftClaims, PgasAssetId, PgasMinBalance,
-		Runtime, RuntimeCall, RuntimeEvent, RuntimeOrigin, Scarcity, SessionKeys, System,
-		TxExtension, UncheckedExtrinsic,
+		AllPalletsWithoutSystem, Assets, Balances, Executive, ExistentialDeposit, NftClaims,
+		PgasAssetId, PgasMinBalance, Runtime, RuntimeCall, RuntimeEvent, RuntimeOrigin, Scarcity,
+		SessionKeys, System, TransactionPayment, TxExtensionV1, UncheckedExtrinsic,
 	};
 	use parachains_common::{AccountId, AuraId};
 	use paseo_runtime_constants::system_parachain::ASSET_HUB_ID;
+	use polkadot_runtime_common::claims as pallet_claims;
 	use sp_keyring::Sr25519Keyring;
 	use sp_runtime::{
 		generic,
 		transaction_validity::{InvalidTransaction, TransactionValidityError},
-		MultiSignature,
 	};
+	use xcm::latest::Location;
 
 	use asset_test_utils::ExtBuilder;
 
-	use super::ALICE;
+	use super::{assert_asset_fee_goes_to_staking_pot, sign_v1, ALICE};
 
 	/// Builds a signed extrinsic whose `ChargePGAS` has the PGAS path enabled. The `dap` module's
-	/// helper cannot be reused: it goes through `EthExtraImpl::get_eth_extension`, which
-	/// constructs `ChargePGAS` with `new_skip_pgas`.
+	/// helper cannot be reused: it intentionally creates a legacy V0 signed transaction with
+	/// ordinary asset payment rather than a V1 `ChargePGAS` transaction.
 	fn construct_extrinsic(sender: Sr25519Keyring, call: RuntimeCall) -> UncheckedExtrinsic {
+		construct_extrinsic_with_payment(sender, call, 0, None)
+	}
+
+	fn construct_extrinsic_with_tip(
+		sender: Sr25519Keyring,
+		call: RuntimeCall,
+		tip: u128,
+	) -> UncheckedExtrinsic {
+		construct_extrinsic_with_payment(sender, call, tip, None)
+	}
+
+	/// Builds the V1 extrinsic. `ChargeAssetTxPayment` pays in `asset_id`, or natively for `None`,
+	/// when `ChargePGAS` does not take the fee in PGAS.
+	fn construct_extrinsic_with_payment(
+		sender: Sr25519Keyring,
+		call: RuntimeCall,
+		tip: u128,
+		asset_id: Option<Location>,
+	) -> UncheckedExtrinsic {
 		let account_id = AccountId::from(sender.public());
 		let nonce = frame_system::Pallet::<Runtime>::account(&account_id).nonce;
-		let tx_ext = TxExtension::from((
-			(
-				(),
-				pallet_scarcity::extension::AsScarcity::<Runtime>::new(None),
-				frame_system::AuthorizeCall::<Runtime>::new(),
-				indiv_pallet_pgas::AsPgas::<Runtime>::new(None),
-				indiv_pallet_dotns_gateway::AsDotnsGateway::<Runtime>::new(None),
-			),
-			indiv_pallet_origin_restriction::RestrictOrigin::<Runtime>::new(true),
-			frame_system::CheckNonZeroSender::<Runtime>::new(),
-			frame_system::CheckSpecVersion::<Runtime>::new(),
-			frame_system::CheckTxVersion::<Runtime>::new(),
-			frame_system::CheckGenesis::<Runtime>::new(),
-			frame_system::CheckEra::<Runtime>::from(generic::Era::Immortal),
-			frame_system::CheckNonce::<Runtime>::from(nonce),
-			frame_system::CheckWeight::<Runtime>::new(),
-			pallet_pgas_allowance::ChargePGAS::<
-				Runtime,
-				pallet_asset_conversion_tx_payment::ChargeAssetTxPayment<Runtime>,
-			>::from(pallet_asset_conversion_tx_payment::ChargeAssetTxPayment::<Runtime>::from(
-				0, None,
-			)),
-			frame_metadata_hash_extension::CheckMetadataHash::<Runtime>::new(false),
-			pallet_revive::evm::tx_extension::SetOrigin::<Runtime>::default(),
-		));
-		let payload = generic::SignedPayload::new(call.clone(), tx_ext.clone()).unwrap();
-		let signature = payload.using_encoded(|e| sender.sign(e));
-		UncheckedExtrinsic::new_signed_transaction(
+		sign_v1(
+			sender,
 			call,
-			account_id.into(),
-			MultiSignature::Sr25519(signature),
-			tx_ext,
+			TxExtensionV1::from((
+				(
+					(),
+					pallet_verify_signature::VerifySignature::<Runtime>::Disabled,
+					indiv_pallet_scarcity::extension::AsScarcity::<Runtime>::new(None),
+					frame_system::AuthorizeCall::<Runtime>::new(),
+					indiv_pallet_pgas::AsPgas::<Runtime>::new(None),
+					indiv_pallet_dotns_gateway::AsDotnsGateway::<Runtime>::new(None),
+				),
+				indiv_pallet_origin_restriction::RestrictOrigin::<Runtime>::new(true),
+				frame_system::CheckNonZeroSender::<Runtime>::new(),
+				frame_system::CheckSpecVersion::<Runtime>::new(),
+				frame_system::CheckTxVersion::<Runtime>::new(),
+				frame_system::CheckGenesis::<Runtime>::new(),
+				frame_system::CheckEra::<Runtime>::from(generic::Era::Immortal),
+				frame_system::CheckNonce::<Runtime>::from(nonce),
+				frame_system::CheckWeight::<Runtime>::new(),
+				pallet_pgas_allowance::ChargePGAS::<
+					Runtime,
+					pallet_asset_conversion_tx_payment::ChargeAssetTxPayment<Runtime>,
+				>::from(
+					pallet_asset_conversion_tx_payment::ChargeAssetTxPayment::<Runtime>::from(
+						tip, asset_id,
+					),
+				),
+				pallet_claims::PrevalidateAttests::<Runtime>::new(),
+				(
+					frame_metadata_hash_extension::CheckMetadataHash::<Runtime>::new(false),
+					pallet_revive::evm::tx_extension::SetOrigin::<Runtime>::default(),
+				),
+			)),
 		)
+	}
+
+	#[test]
+	fn general_v1_signature_is_encoded_and_rejects_call_tampering_and_replay() {
+		let alice = AccountId::from(ALICE);
+		let bob = AccountId::from(Sr25519Keyring::Bob.public());
+		let endowment = 100 * ExistentialDeposit::get();
+
+		ExtBuilder::<Runtime>::default()
+			.with_collators(vec![alice.clone()])
+			.with_session_keys(vec![(
+				alice.clone(),
+				alice,
+				SessionKeys { aura: AuraId::from(sp_core::sr25519::Public::from_raw(ALICE)) },
+			)])
+			.with_balances(vec![
+				(bob.clone(), endowment),
+				(pallet_dap::Pallet::<Runtime>::staging_account(), ExistentialDeposit::get()),
+			])
+			.with_para_id(ASSET_HUB_ID.into())
+			.build()
+			.execute_with(|| {
+				let call = RuntimeCall::System(frame_system::Call::remark_with_event {
+					remark: b"original".to_vec(),
+				});
+				let encoded = construct_extrinsic(Sr25519Keyring::Bob, call).encode();
+				let decoded = UncheckedExtrinsic::decode(&mut &encoded[..])
+					.expect("a V1 general transaction decodes using the real runtime type");
+				assert!(matches!(
+					decoded.0.preamble,
+					generic::Preamble::General(sp_runtime::traits::ExtensionVariant::Other(_))
+				));
+
+				let mut tampered = decoded.clone();
+				tampered.0.function = RuntimeCall::System(frame_system::Call::remark_with_event {
+					remark: b"tampered".to_vec(),
+				});
+				tampered.0.encoded_call = None;
+				assert_eq!(
+					Executive::apply_extrinsic(tampered),
+					Err(TransactionValidityError::Invalid(InvalidTransaction::BadProof)),
+					"VerifySignature must cover the V1 call"
+				);
+
+				assert_ok!(Executive::apply_extrinsic(decoded.clone()).unwrap());
+				assert_eq!(frame_system::Pallet::<Runtime>::account_nonce(&bob), 1);
+				assert_eq!(
+					Executive::apply_extrinsic(decoded),
+					Err(TransactionValidityError::Invalid(InvalidTransaction::Stale)),
+					"a consumed V1 transaction must fail nonce validation when replayed"
+				);
+			});
+	}
+
+	#[test]
+	fn general_v1_signature_allows_the_payment_tip_it_signed() {
+		let alice = AccountId::from(ALICE);
+		let bob = AccountId::from(Sr25519Keyring::Bob.public());
+		let endowment = 100 * ExistentialDeposit::get();
+
+		ExtBuilder::<Runtime>::default()
+			.with_collators(vec![alice.clone()])
+			.with_session_keys(vec![(
+				alice.clone(),
+				alice,
+				SessionKeys { aura: AuraId::from(sp_core::sr25519::Public::from_raw(ALICE)) },
+			)])
+			.with_balances(vec![
+				(bob.clone(), endowment),
+				(pallet_dap::Pallet::<Runtime>::staging_account(), ExistentialDeposit::get()),
+			])
+			.with_para_id(ASSET_HUB_ID.into())
+			.build()
+			.execute_with(|| {
+				let call = RuntimeCall::System(frame_system::Call::remark_with_event {
+					remark: b"signed payment tip".to_vec(),
+				});
+				let tip = ExistentialDeposit::get();
+
+				let untipped = construct_extrinsic_with_tip(Sr25519Keyring::Bob, call.clone(), 0);
+				let before = <Balances as FungibleInspect<AccountId>>::balance(&bob);
+				let untipped_len = untipped.encode().len();
+				assert_ok!(Executive::apply_extrinsic(untipped).unwrap());
+				let untipped_cost =
+					before - <Balances as FungibleInspect<AccountId>>::balance(&bob);
+
+				// A larger tip encodes to more bytes, so the length fee grows with it.
+				let tipped = construct_extrinsic_with_tip(Sr25519Keyring::Bob, call, tip);
+				let length_fee_delta = TransactionPayment::length_to_fee(
+					(tipped.encode().len() - untipped_len) as u32,
+				);
+				let before = <Balances as FungibleInspect<AccountId>>::balance(&bob);
+				assert_ok!(Executive::apply_extrinsic(tipped).unwrap());
+				assert_eq!(
+					before - <Balances as FungibleInspect<AccountId>>::balance(&bob),
+					untipped_cost + tip + length_fee_delta,
+					"the tip the V1 signature covers is charged on top of the fee"
+				);
+			});
 	}
 
 	#[test]
@@ -1254,7 +1829,7 @@ mod pgas_fees {
 				assert_ok!(Scarcity::do_define_item(
 					owner.clone(),
 					collection,
-					pallet_scarcity::Transferability::Transferable,
+					indiv_pallet_scarcity::Transferability::Transferable,
 					Vec::new()
 				));
 				assert_ok!(NftClaims::set_collection_minter(
@@ -1304,10 +1879,11 @@ mod pgas_fees {
 
 				assert_ok!(Executive::apply_extrinsic(xt).unwrap());
 
-				assert!(indiv_pallet_nft_claims::ClaimedCredits::<Runtime>::contains_key(
-					1u32, leaf
+				assert!(indiv_pallet_nft_claims::Pallet::<Runtime>::leaf_is_claimed(
+					&indiv_pallet_nft_claims::ClaimedLeaves::<Runtime>::get(1u32),
+					0
 				));
-				assert!(pallet_scarcity::NftsByOwner::<Runtime>::contains_key(&mint_to));
+				assert!(indiv_pallet_scarcity::NftsByOwner::<Runtime>::contains_key(&mint_to));
 
 				let paid = endowment - <Assets as FungiblesInspect<AccountId>>::balance(pgas, &bob);
 				assert!(paid > 0, "the claim's fee should have been taken in PGAS");
@@ -1403,6 +1979,61 @@ mod pgas_fees {
 				);
 			});
 	}
+
+	/// A native fee that a V1 transaction pays goes to the DAP buffer, as with V0.
+	#[test]
+	fn native_fee_goes_to_dap_buffer() {
+		let alice = AccountId::from(ALICE);
+		let bob = AccountId::from(Sr25519Keyring::Bob.public());
+		let buffer = pallet_dap::Pallet::<Runtime>::buffer_account();
+		let staging = pallet_dap::Pallet::<Runtime>::staging_account();
+		let ed = ExistentialDeposit::get();
+
+		// `on_idle` drains staging with `Preservation::Preserve`, so staging holds ED.
+		ExtBuilder::<Runtime>::default()
+			.with_collators(vec![alice.clone()])
+			.with_session_keys(vec![(
+				alice.clone(),
+				alice,
+				SessionKeys { aura: AuraId::from(sp_core::sr25519::Public::from_raw(ALICE)) },
+			)])
+			.with_balances(vec![(bob.clone(), 100 * ed), (buffer.clone(), ed), (staging, ed)])
+			.with_para_id(ASSET_HUB_ID.into())
+			.build()
+			.execute_with(|| {
+				let bob_before = <Balances as FungibleInspect<AccountId>>::balance(&bob);
+				let buffer_before = <Balances as FungibleInspect<AccountId>>::balance(&buffer);
+				let issuance_before = <Balances as FungibleInspect<AccountId>>::total_issuance();
+
+				let call = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+				let xt = construct_extrinsic(Sr25519Keyring::Bob, call);
+				assert_ok!(Executive::apply_extrinsic(xt).unwrap());
+
+				let paid = bob_before - <Balances as FungibleInspect<AccountId>>::balance(&bob);
+				assert!(paid > 0, "the fee should have been taken from the native balance");
+
+				<AllPalletsWithoutSystem as OnIdle<_>>::on_idle(
+					System::block_number(),
+					Weight::MAX,
+				);
+
+				assert_eq!(
+					<Balances as FungibleInspect<AccountId>>::balance(&buffer),
+					buffer_before + paid
+				);
+				assert_eq!(
+					<Balances as FungibleInspect<AccountId>>::total_issuance(),
+					issuance_before
+				);
+			});
+	}
+
+	#[test]
+	fn asset_fee_goes_to_staking_pot() {
+		assert_asset_fee_goes_to_staking_pot(|sender, call, asset_id| {
+			construct_extrinsic_with_payment(sender, call, 0, Some(asset_id))
+		});
+	}
 }
 
 mod external_asset_teleport {
@@ -1468,18 +2099,37 @@ mod external_asset_teleport {
 /// The transaction pipeline is what decides whether a call can reach dispatch unpaid, so its shape
 /// is an invariant of this chain, not an implementation detail.
 mod tx_extension_pipeline {
-	use next_asset_hub_paseo_runtime::{RuntimeCall, TxExtension};
+	use asset_test_utils::ExtBuilder;
+	use codec::Decode;
+	use next_asset_hub_paseo_runtime::{Runtime, RuntimeCall, TxExtensionV0, TxExtensionV1};
 	use sp_runtime::traits::TransactionExtension;
 
-	/// Every extension of the pipeline, in the order it runs.
+	const V0_PIPELINE: [&str; 13] = [
+		"AuthorizeCall",
+		"CheckNonZeroSender",
+		"CheckSpecVersion",
+		"CheckTxVersion",
+		"CheckGenesis",
+		"CheckMortality",
+		"CheckNonce",
+		"CheckWeight",
+		"ChargeAssetTxPayment",
+		"PrevalidateAttests",
+		"CheckMetadataHash",
+		"EthSetOrigin",
+		"StorageWeightReclaim",
+	];
+
+	/// Every extension of the V1 pipeline, in the order it runs.
 	///
-	/// The four ahead of `RestrictOrigins` are the ones that replace the origin, and everything
+	/// The five ahead of `RestrictOrigins` are the ones that replace the origin, and everything
 	/// that charges the transaction runs after it. An extension that installs an origin the
 	/// payment extensions do not charge therefore needs an allowance in
 	/// `pallet-origin-restriction` to bound it, which is why an addition anywhere in this list is
 	/// a deliberate change rather than an implementation detail.
-	const PIPELINE: [&str; 17] = [
+	const V1_PIPELINE: [&str; 19] = [
 		"UnitTransactionExtension",
+		"VerifyMultiSignature",
 		"AsScarcity",
 		"AuthorizeCall",
 		"AsPgas",
@@ -1493,6 +2143,7 @@ mod tx_extension_pipeline {
 		"CheckNonce",
 		"CheckWeight",
 		"ChargeAssetTxPayment",
+		"PrevalidateAttests",
 		"CheckMetadataHash",
 		"EthSetOrigin",
 		"StorageWeightReclaim",
@@ -1500,12 +2151,155 @@ mod tx_extension_pipeline {
 
 	#[test]
 	fn the_pipeline_is_the_expected_one() {
-		let identifiers = <TxExtension as TransactionExtension<RuntimeCall>>::metadata()
+		let v0 = <TxExtensionV0 as TransactionExtension<RuntimeCall>>::metadata()
+			.into_iter()
+			.map(|meta| meta.identifier)
+			.collect::<Vec<_>>();
+		assert_eq!(v0, V0_PIPELINE);
+
+		let identifiers = <TxExtensionV1 as TransactionExtension<RuntimeCall>>::metadata()
 			.into_iter()
 			.map(|meta| meta.identifier)
 			.collect::<Vec<_>>();
 
-		assert_eq!(identifiers, PIPELINE);
+		assert_eq!(identifiers, V1_PIPELINE);
+	}
+
+	#[test]
+	fn runtime_metadata_advertises_the_frozen_v0_and_individuality_v1_pipelines() {
+		ExtBuilder::<Runtime>::default().build().execute_with(|| {
+			let v15 = Runtime::metadata_at_version(15).expect("V15 metadata is supported");
+			let v15 = frame_metadata::RuntimeMetadataPrefixed::decode(&mut &v15[..])
+				.expect("the runtime API returns decodable V15 metadata");
+			let frame_metadata::RuntimeMetadata::V15(v15) = v15.1 else {
+				panic!("metadata_at_version(15) must return V15 metadata")
+			};
+			let v15_identifiers = v15
+				.extrinsic
+				.signed_extensions
+				.iter()
+				.map(|extension| extension.identifier.as_str())
+				.collect::<Vec<_>>();
+			assert_eq!(v15_identifiers, V0_PIPELINE);
+
+			let v16 = Runtime::metadata_at_version(16).expect("V16 metadata is supported");
+			let v16 = frame_metadata::RuntimeMetadataPrefixed::decode(&mut &v16[..])
+				.expect("the runtime API returns decodable V16 metadata");
+			let frame_metadata::RuntimeMetadata::V16(v16) = v16.1 else {
+				panic!("metadata_at_version(16) must return V16 metadata")
+			};
+			let pipelines = v16
+				.extrinsic
+				.transaction_extensions_by_version
+				.iter()
+				.map(|(version, references)| {
+					let identifiers = references
+						.iter()
+						.map(|codec::Compact(index)| {
+							v16.extrinsic.transaction_extensions[*index as usize]
+								.identifier
+								.as_str()
+						})
+						.collect::<Vec<_>>();
+					(*version, identifiers)
+				})
+				.collect::<Vec<_>>();
+			assert_eq!(pipelines, vec![(0, V0_PIPELINE.to_vec()), (1, V1_PIPELINE.to_vec())]);
+		});
+	}
+}
+
+/// Runtime-created members-subscriber retries select V0 and keep call authorization.
+mod authorized_ocw {
+	use asset_test_utils::ExtBuilder;
+	use codec::{Decode, Encode};
+	use frame_support::assert_ok;
+	use frame_system::offchain::CreateAuthorizedTransaction;
+	use indiv_pallet_members_subscriber::{
+		types::{RingCollectionState, SubscriptionStatus},
+		RingCollectionStates, Subscription,
+	};
+	use next_asset_hub_paseo_runtime::{Executive, Runtime, RuntimeCall, UncheckedExtrinsic};
+	use sp_runtime::{
+		generic,
+		traits::ExtensionVariant,
+		transaction_validity::{InvalidTransaction, TransactionValidityError},
+		BoundedVec,
+	};
+
+	fn due_replay_missing_roots_call() -> RuntimeCall {
+		let identifier = *indiv_pallet_alias_accounts::PEOPLE_IDENTIFIER;
+		RuntimeCall::MembersSubscriber(
+			indiv_pallet_members_subscriber::Call::replay_missing_roots {
+				identifier,
+				indices: BoundedVec::try_from(vec![0])
+					.expect("one index is within the runtime bound"),
+				discriminator: 0,
+			},
+		)
+	}
+
+	fn set_due_replay_missing_root() {
+		let identifier = *indiv_pallet_alias_accounts::PEOPLE_IDENTIFIER;
+		let mut state = RingCollectionState::default();
+		state
+			.missing_indices
+			.try_insert(0, 0)
+			.expect("one missing root is within the runtime bound");
+		RingCollectionStates::<Runtime>::insert(identifier, state);
+		Subscription::<Runtime>::put(SubscriptionStatus::Active { initialized_at_sequence: 0 });
+		pallet_timestamp::Now::<Runtime>::put(61_000u64);
+	}
+
+	fn missing_root_attempts() -> Option<u32> {
+		let identifier = *indiv_pallet_alias_accounts::PEOPLE_IDENTIFIER;
+		RingCollectionStates::<Runtime>::get(identifier)
+			.missing_indices
+			.get(&0)
+			.copied()
+	}
+
+	fn ocw_transaction(call: RuntimeCall) -> UncheckedExtrinsic {
+		let encoded =
+			<Runtime as CreateAuthorizedTransaction<RuntimeCall>>::create_authorized_transaction(
+				call,
+			)
+			.encode();
+		UncheckedExtrinsic::decode(&mut &encoded[..])
+			.expect("the runtime-created authorized transaction decodes")
+	}
+
+	#[test]
+	fn due_authorized_replay_selects_v0_and_dispatches_only_while_due() {
+		ExtBuilder::<Runtime>::default().build().execute_with(|| {
+			let identifier = *indiv_pallet_alias_accounts::PEOPLE_IDENTIFIER;
+			set_due_replay_missing_root();
+			let xt = ocw_transaction(due_replay_missing_roots_call());
+			assert!(
+				matches!(xt.0.preamble, generic::Preamble::General(ExtensionVariant::V0(_))),
+				"the authorized OCW transaction must select V0"
+			);
+
+			assert_ok!(Executive::apply_extrinsic(xt).unwrap());
+			assert_eq!(
+				missing_root_attempts(),
+				Some(1),
+				"the due authorized call dispatches and records its replay attempt"
+			);
+
+			// Model receipt of the root and move past the cooldown. The retry must fail
+			// because this root is no longer missing.
+			RingCollectionStates::<Runtime>::mutate(identifier, |state| {
+				state.missing_indices.remove(&0);
+			});
+			pallet_timestamp::Now::<Runtime>::put(1_000_000u64);
+			assert_eq!(
+				Executive::apply_extrinsic(ocw_transaction(due_replay_missing_roots_call()))
+					.unwrap_err(),
+				TransactionValidityError::Invalid(InvalidTransaction::Stale),
+				"AuthorizeCall must not bypass the replay preconditions"
+			);
+		});
 	}
 }
 
@@ -1742,6 +2536,326 @@ mod members_subscriber_xcm_budget {
 					"`{name}` worst-case weight {weight:?} exceeds the XCM message budget {budget:?}",
 				);
 			}
+		});
+	}
+}
+
+/// The removal of a credit tree, from the claim that mints its last credit to the message the game
+/// chain receives. These tests run against the runtime's own configuration, not the pallet's mock.
+mod credit_tree_removal {
+	use super::*;
+	use cumulus_primitives_core::XcmpMessageSource;
+	use frame_support::{pallet_prelude::TransactionSource, BoundedVec};
+	use indiv_pallet_nft_claims::{ClaimantKind, CreditTrees, PendingTreeDeletions, TreeExpiries};
+	use indiv_support::{
+		credit_trees::{
+			credit_leaf, expiry_deadline, oldest_expiry, CreditProofNode, CreditTreeBlock,
+			CreditTreeDelivery, ExpiryTimestamp, NftClaimCreditTree,
+		},
+		identity::AccountOrPerson,
+	};
+	use next_asset_hub_paseo_runtime::{
+		Balances, CreditTreeTtl, ExistentialDeposit, NftClaims, Runtime, RuntimeEvent,
+		RuntimeOrigin, Scarcity, System, XcmpQueue,
+	};
+	use paseo_runtime_constants::system_parachain::{ASSET_HUB_ID, PEOPLE_ID};
+
+	const BLOCK: CreditTreeBlock = 1;
+	/// The wall-clock time the delivered tree commits to. The value is arbitrary, because
+	/// `due_at` derives the deadline from it.
+	const TIMESTAMP: u32 = 1_000_000;
+
+	/// The first second at which the delivered tree is past its deadline.
+	fn due_at() -> u64 {
+		expiry_deadline(TIMESTAMP, CreditTreeTtl::get())
+	}
+
+	fn game_chain_origin() -> RuntimeOrigin {
+		cumulus_pallet_xcm::Origin::SiblingParachain(PEOPLE_ID.into()).into()
+	}
+
+	fn set_now(secs: u64) {
+		pallet_timestamp::Now::<Runtime>::put(secs.saturating_mul(1_000));
+	}
+
+	/// Creates the collection and item a claim mints into, and registers it for claims as its owner
+	/// does beforehand. Returns the collection's identifier.
+	fn prepare_collection() -> indiv_pallet_scarcity::CollectionId {
+		use frame_support::traits::fungible::Mutate;
+		use indiv_pallet_nft_claims::ItemSelection;
+
+		let owner = AccountId::from([254u8; 32]);
+		Balances::set_balance(&owner, 1_000 * ExistentialDeposit::get());
+		let collection = indiv_pallet_scarcity::NextCollectionId::<Runtime>::get();
+		assert_ok!(Scarcity::do_create_collection(owner.clone()));
+		assert_ok!(Scarcity::do_define_item(
+			owner.clone(),
+			collection,
+			indiv_pallet_scarcity::Transferability::Transferable,
+			Vec::new()
+		));
+		assert_ok!(NftClaims::set_collection_minter(
+			RuntimeOrigin::signed(owner),
+			collection,
+			Some(ItemSelection::Random)
+		));
+
+		collection
+	}
+
+	/// Delivers a one-leaf tree for [`BLOCK`] that commits to `claimant`'s `credit`, as the game
+	/// chain does. Returns its leaf.
+	fn deliver_tree(
+		claimant: &AccountOrPerson<AccountId>,
+		credit: [u8; 32],
+	) -> indiv_support::credit_trees::NftClaimCreditLeaf {
+		let leaf = credit_leaf(claimant, &credit);
+		let tree = NftClaimCreditTree {
+			game_index: 0,
+			root: CreditProofNode(sp_io::hashing::blake2_256(&leaf.encode())),
+			leaf_count: 1,
+			timestamp: TIMESTAMP,
+		};
+		assert_ok!(NftClaims::receive_credit_trees(
+			game_chain_origin(),
+			indiv_support::credit_trees::CreditTreeBatch {
+				source_time: TIMESTAMP as u64,
+				trees: BoundedVec::truncate_from(vec![CreditTreeDelivery {
+					sequence: Some(0),
+					block: BLOCK,
+					tree,
+				}]),
+			}
+		));
+		leaf
+	}
+
+	fn ext() -> sp_io::TestExternalities {
+		let mut ext = ExtBuilder::<Runtime>::default().with_para_id(ASSET_HUB_ID.into()).build();
+		ext.execute_with(|| {
+			System::set_block_number(1);
+			set_now(TIMESTAMP as u64);
+			open_channel_to_game_chain();
+			// The router refuses a destination whose XCM version it does not know.
+			assert_ok!(PolkadotXcm::force_default_xcm_version(
+				RuntimeOrigin::root(),
+				Some(xcm::latest::VERSION)
+			));
+		});
+		ext
+	}
+
+	/// Opens the egress HRMP channel the deletions travel over. The router checks it before it
+	/// accepts a message.
+	fn open_channel_to_game_chain() {
+		use cumulus_pallet_parachain_system::RelevantMessagingState;
+		use cumulus_primitives_core::relay_chain::AbridgedHrmpChannel;
+
+		let channel = AbridgedHrmpChannel {
+			max_capacity: 1000,
+			max_total_size: 1_000_000,
+			max_message_size: 102_400,
+			msg_count: 0,
+			total_size: 0,
+			mqc_head: None,
+		};
+		RelevantMessagingState::<Runtime>::put(
+			cumulus_pallet_parachain_system::relay_state_snapshot::MessagingStateSnapshot {
+				dmq_mqc_head: Default::default(),
+				relay_dispatch_queue_remaining_capacity: Default::default(),
+				ingress_channels: Vec::new(),
+				egress_channels: vec![(PEOPLE_ID.into(), channel)],
+			},
+		);
+	}
+
+	#[test]
+	fn the_last_claim_of_a_tree_queues_the_game_chains_deletion() {
+		ext().execute_with(|| {
+			let collection = prepare_collection();
+			let claimant = AccountId::from([1u8; 32]);
+			let credit = [7u8; 32];
+			deliver_tree(&AccountOrPerson::Account(claimant.clone()), credit);
+			assert!(TreeExpiries::<Runtime>::contains_key(ExpiryTimestamp::from(TIMESTAMP), BLOCK));
+
+			assert_ok!(NftClaims::claim(
+				RuntimeOrigin::signed(claimant),
+				ClaimantKind::Account,
+				BLOCK,
+				credit,
+				0,
+				Default::default(),
+				collection,
+				AccountId::from([2u8; 32])
+			));
+
+			assert!(
+				!CreditTrees::<Runtime>::contains_key(BLOCK),
+				"the fully claimed tree is removed"
+			);
+			assert_eq!(PendingTreeDeletions::<Runtime>::get().to_vec(), vec![BLOCK]);
+			// The spent leaf and the expiry entry that gets it removed outlive the tree.
+			assert!(indiv_pallet_nft_claims::Pallet::<Runtime>::leaf_is_claimed(
+				&indiv_pallet_nft_claims::ClaimedLeaves::<Runtime>::get(BLOCK),
+				0
+			));
+			assert!(TreeExpiries::<Runtime>::contains_key(ExpiryTimestamp::from(TIMESTAMP), BLOCK));
+		});
+	}
+
+	#[test]
+	fn a_tree_past_its_deadline_is_swept_and_its_deletion_queued() {
+		ext().execute_with(|| {
+			let claimant = AccountId::from([1u8; 32]);
+			deliver_tree(&AccountOrPerson::Account(claimant), [7u8; 32]);
+			assert_eq!(oldest_expiry::<TreeExpiries<Runtime>, CreditTreeBlock>(), Some(TIMESTAMP));
+
+			// One second before the tree falls due, the pallet's own check rejects the sweep.
+			set_now(due_at() - 1);
+			assert!(NftClaims::authorize_sweep_expired_trees(TransactionSource::Local, &TIMESTAMP)
+				.is_err());
+
+			set_now(due_at());
+			assert!(NftClaims::authorize_sweep_expired_trees(TransactionSource::Local, &TIMESTAMP)
+				.is_ok());
+			assert_ok!(NftClaims::sweep_expired_trees(
+				RuntimeOrigin::from(frame_system::RawOrigin::Authorized),
+				TIMESTAMP,
+				1
+			));
+
+			assert!(!CreditTrees::<Runtime>::contains_key(BLOCK));
+			assert_eq!(PendingTreeDeletions::<Runtime>::get().to_vec(), vec![BLOCK]);
+			assert_eq!(oldest_expiry::<TreeExpiries<Runtime>, CreditTreeBlock>(), None);
+			assert!(System::events().iter().any(|record| matches!(
+				record.event,
+				RuntimeEvent::NftClaims(indiv_pallet_nft_claims::Event::CreditTreesExpired {
+					count,
+				}) if count == 1
+			)));
+		});
+	}
+
+	#[test]
+	fn a_tree_delivered_past_its_deadline_is_not_stored() {
+		ext().execute_with(|| {
+			set_now(TIMESTAMP as u64 + CreditTreeTtl::get());
+
+			let claimant = AccountId::from([1u8; 32]);
+			deliver_tree(&AccountOrPerson::Account(claimant), [7u8; 32]);
+
+			assert!(!CreditTrees::<Runtime>::contains_key(BLOCK));
+			assert_eq!(oldest_expiry::<TreeExpiries<Runtime>, CreditTreeBlock>(), None);
+		});
+	}
+
+	/// The message the deletions travel in has to name the dispatchable that receives them on the
+	/// game chain. Only configuration makes the two chains agree, so this compares the encoded
+	/// call against what next-people-paseo's own `RuntimeCall` encodes to.
+	#[test]
+	fn the_deletion_message_names_the_game_chains_dispatchable() {
+		use xcm::latest::{Instruction, Xcm};
+
+		ext().execute_with(|| {
+			let claimant = AccountId::from([1u8; 32]);
+			deliver_tree(&AccountOrPerson::Account(claimant), [7u8; 32]);
+			set_now(due_at());
+			assert_ok!(NftClaims::sweep_expired_trees(
+				RuntimeOrigin::from(frame_system::RawOrigin::Authorized),
+				TIMESTAMP,
+				1
+			));
+
+			// The sweep queued the one tree delivered, so `BLOCK` is the front it left.
+			assert_ok!(NftClaims::send_tree_deletions(
+				RuntimeOrigin::from(frame_system::RawOrigin::Authorized),
+				BLOCK,
+				1
+			));
+			assert!(PendingTreeDeletions::<Runtime>::get().is_empty());
+
+			// The call the pallet built, read back out of the message it queued.
+			let encoded = XcmpQueue::take_outbound_messages(usize::MAX, &[])
+				.into_iter()
+				.find_map(|(para, data)| (u32::from(para) == PEOPLE_ID).then_some(data))
+				.expect("a message went to the game chain");
+			// The page carries a one-byte format prefix ahead of the versioned fragment.
+			let mut bytes = &encoded[1..];
+			let message: Xcm<()> = xcm::VersionedXcm::<()>::decode(&mut bytes)
+				.expect("the fragment decodes")
+				.try_into()
+				.expect("the fragment is the latest version");
+			let call = message
+				.0
+				.into_iter()
+				.find_map(|instruction| match instruction {
+					Instruction::Transact { call, .. } => Some(call.encoded().to_vec()),
+					_ => None,
+				})
+				.expect("the XCM carries a Transact");
+
+			let expected = (57u8, 20u8, codec::Compact(1u32), BLOCK).encode();
+			assert_eq!(call, expected, "the pallet and call indices are the game chain's");
+		});
+	}
+}
+
+/// The alias-accounts view functions return the values that governance sets through
+/// `pallet_parameters`.
+mod alias_accounts_view_functions {
+	use super::*;
+	use frame_support::view_functions::ViewFunction;
+	use indiv_pallet_alias_accounts::{
+		GetAliasFeeViewFunction, GetOffchainWorkerIntervalViewFunction,
+	};
+	use next_asset_hub_paseo_runtime::{
+		dynamic_params::alias_accounts::{AliasFee, Parameters, StaleAliasSweepInterval},
+		RuntimeParameters,
+	};
+	use parachains_common::BlockNumber;
+
+	fn set_parameter(parameter: Parameters) {
+		assert_ok!(pallet_parameters::Pallet::<Runtime>::set_parameter(
+			RuntimeOrigin::root(),
+			RuntimeParameters::AliasAccounts(parameter)
+		));
+	}
+
+	/// Runs a view function without arguments through the runtime dispatch that clients call.
+	fn execute_view_function<Query: ViewFunction>() -> Query::ReturnType
+	where
+		Query::ReturnType: Decode,
+	{
+		let output = Runtime::execute_view_function(Query::id(), Vec::new())
+			.expect("the runtime dispatches the view function");
+		Decode::decode(&mut &output[..]).expect("the output decodes as the return type")
+	}
+
+	#[test]
+	fn alias_fee_view_function_returns_the_updated_parameter() {
+		sp_io::TestExternalities::default().execute_with(|| {
+			assert_eq!(execute_view_function::<GetAliasFeeViewFunction<Runtime>>(), None);
+
+			set_parameter(Parameters::AliasFee(AliasFee, Some(Some(7))));
+
+			assert_eq!(execute_view_function::<GetAliasFeeViewFunction<Runtime>>(), Some(7));
+		});
+	}
+
+	#[test]
+	fn offchain_worker_interval_view_function_returns_the_interval_that_the_sweep_uses() {
+		sp_io::TestExternalities::default().execute_with(|| {
+			let interval = |blocks: BlockNumber| {
+				set_parameter(Parameters::StaleAliasSweepInterval(
+					StaleAliasSweepInterval,
+					Some(blocks),
+				));
+				execute_view_function::<GetOffchainWorkerIntervalViewFunction<Runtime>>()
+			};
+
+			assert_eq!(interval(9), 9);
+			// The runtime keeps the interval non-zero whatever governance stores.
+			assert_eq!(interval(0), 1);
 		});
 	}
 }

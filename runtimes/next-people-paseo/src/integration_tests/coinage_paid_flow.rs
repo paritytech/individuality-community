@@ -45,7 +45,7 @@ fn build_unload_paid_ext(
 
 	// 1. Calculate the inherited implication hash
 	let rest_ext_for_implication = (
-		(tx_ext.0 .0 .9.clone(), tx_ext.0 .0 .10.clone()),
+		(tx_ext.0 .0 .8.clone(), tx_ext.0 .0 .9.clone(), tx_ext.0 .0 .10.clone()),
 		tx_ext.0 .1.clone(),
 		tx_ext.0 .2.clone(),
 		tx_ext.0 .3.clone(),
@@ -55,10 +55,11 @@ fn build_unload_paid_ext(
 		tx_ext.0 .7.clone(),
 		tx_ext.0 .8.clone(),
 		tx_ext.0 .9.clone(),
+		tx_ext.0 .10.clone(),
 	);
 
 	let encoded_implications = {
-		let implication_base = (0u8, &call);
+		let implication_base = (INDIVIDUALITY_EXTENSION_VERSION, &call);
 		let implication_explicit = &rest_ext_for_implication;
 		let implication_implicit = &rest_ext_for_implication.implicit().unwrap();
 		(implication_base, implication_explicit, implication_implicit).encode()
@@ -146,8 +147,8 @@ fn build_unload_paid_ext(
 		alias_proofs,
 	};
 
-	// 5. Update the extension (Index 0.0.8)
-	tx_ext.0 .0 .8 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(info));
+	// 5. Update the extension (Index 0.0.7)
+	tx_ext.0 .0 .7 = indiv_pallet_coinage::extension::AsCoinage::<Runtime>::new(Some(info));
 
 	finalize_uxt(call, tx_ext)
 }

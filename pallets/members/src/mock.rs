@@ -397,6 +397,31 @@ parameter_types! {
 	pub const FlexibleRingExp: indiv_support::traits::RingExponent = indiv_support::traits::RingExponent::R2e9;
 }
 
+/// A ring root change as the pallet reports it to `OnRingRootChange`.
+pub type RingRootChange = (Identifier, RingIndex, RingRootOp<MembersOf<Test>>);
+
+thread_local! {
+	static RING_ROOT_CHANGES: RefCell<Vec<RingRootChange>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Records every ring root change in order.
+pub struct RingRootChangeRecorder;
+impl OnRingRootChange<MembersOf<Test>> for RingRootChangeRecorder {
+	fn on_ring_root_change(
+		identifier: Identifier,
+		ring_index: RingIndex,
+		op: RingRootOp<&MembersOf<Test>>,
+	) {
+		RING_ROOT_CHANGES
+			.with_borrow_mut(|changes| changes.push((identifier, ring_index, op.cloned())));
+	}
+}
+
+/// Returns the ring root changes recorded since the last call and clears the record.
+pub fn take_ring_root_changes() -> Vec<RingRootChange> {
+	RING_ROOT_CHANGES.take()
+}
+
 impl crate::Config for Test {
 	type WeightInfo = MockWeights;
 	type Crypto = MockCrypto;
@@ -412,7 +437,7 @@ impl crate::Config for Test {
 	type MaxFlexibleRingExponent = FlexibleRingExp;
 	type RingBuildingMemberLimit = ConstU32<100>;
 	type OldRootRetentionDuration = ConstU64<600>; // 10 minutes in seconds for old root retention.
-	type OnRingRootChange = ();
+	type OnRingRootChange = RingRootChangeRecorder;
 	type OffchainWorkerInterval = ConstU64<1>;
 	type ManagerOrigin = frame_system::EnsureRoot<Self::AccountId>;
 	#[cfg(feature = "runtime-benchmarks")]
@@ -494,6 +519,7 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
 	let (offchain, _state) = TestOffchainExt::new();
 	let (pool, state) = TestTransactionPoolExt::new();
 	TRANSACTION_POOL.set(state);
+	RING_ROOT_CHANGES.take();
 	ext.register_extension(OffchainDbExt::new(offchain.clone()));
 	ext.register_extension(OffchainWorkerExt::new(offchain));
 	ext.register_extension(TransactionPoolExt::new(pool));

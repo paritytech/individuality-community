@@ -23,23 +23,18 @@
 //! period. A notification allowance authorizes a statement account to publish a notification
 //! without revealing the member's identity.
 //!
-//! # Deprecated: username management
-//!
-//! Only the username-related state and extrinsics in this pallet
-//! (`register_lite_person`, `register_person`, `remove_expired_username_reservation`,
-//! `set_username_reservation_duration`, plus the `UsernameReservationQueue` /
-//! `UsernameReservationDuration` storage items) are being superseded by the
-//! `pallets/dotns-gateway` pallet, which manages usernames through the dotNS
-//! smart contract. New integrations should prefer `dotns_gateway::reserve_name`
-//! / `dotns_gateway::register_name` for username registration.
+//! `Call::replace_statement_store_account` pays no transaction fee. A runtime must rate-limit
+//! `Origin::StmtStoreHolder`, for example with the origin restriction pallet.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+use alloc::vec::Vec;
 
 #[cfg(feature = "runtime-benchmarks")]
 pub mod benchmarking;
 pub mod extension;
+pub mod migration;
 pub mod types;
 pub mod weights;
 
@@ -53,15 +48,15 @@ pub use weights::WeightInfo;
 
 use frame_support::{
 	dispatch::DispatchResultWithPostInfo,
-	traits::{DefensiveOption, EnsureOriginWithArg, IsSubType, OriginTrait, UnixTime},
+	migrations::MultiStepMigrator,
+	traits::{EnsureOriginWithArg, IsSubType, OriginTrait, UnixTime},
 };
 use frame_system::offchain::{CreateAuthorizedTransaction, SubmitTransaction};
 use indiv_support::{
 	context::{build_product_context, personhood, ProductContextSuffix},
-	labels::is_lite_person_label,
 	traits::{
 		Alias, AllocateStorage, AppendOnlyMembers, CommunicationIdentifier, ConsumerRegistrar,
-		Context, MembershipProver, RingExponent, Username,
+		Context, MembershipProver, RingExponent,
 	},
 	tx_priority,
 	utils::BigEndianU32,
@@ -70,10 +65,21 @@ use indiv_support::{
 use sp_runtime::traits::{IdentifyAccount, Verify};
 use types::{
 	ConsumerInfo, Credibility, LongTermStorageAllocation, MembershipCollection,
-	NotificationReference, PersonalUsernameChoice, ReservationQueueEntryOf,
-	StmtStoreAllowanceEntry,
+	NotificationReference, StmtStoreAllowanceEntry,
 };
 use verifiable::GenerateVerifiable;
+
+/// Notified when the cleanup removes a statement store slot entry.
+pub trait OnStmtStoreSlotCleared {
+	/// Called inside `clear_expired_stmt_store_allowances` for each drained entry, with the
+	/// alias the entry was keyed by. The cost must stay constant per call, since that
+	/// benchmark covers it.
+	fn on_cleared(alias: &Alias);
+}
+
+impl OnStmtStoreSlotCleared for () {
+	fn on_cleared(_alias: &Alias) {}
+}
 
 #[frame_support::pallet]
 pub mod pallet {
@@ -86,7 +92,13 @@ pub mod pallet {
 	const LOG_TARGET: &str = "runtime::indiv-pallet-resources";
 	pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
 
+	/// The prefix of the message a lite consumer account signs in [`Call::register_person`].
+	pub const REGISTER_PERSON_MSG_PREFIX: &[u8] = b"pop:resources:register_person";
+
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
+
 	#[pallet::pallet]
+	#[pallet::storage_version(STORAGE_VERSION)]
 	pub struct Pallet<T>(_);
 
 	#[pallet::config]
@@ -127,10 +139,6 @@ pub mod pallet {
 				>,
 			>;
 
-		/// The minimum length of a username.
-		#[pallet::constant]
-		type MinUsernameLength: Get<u32>;
-
 		/// The duration of time, in seconds, for which a person's authorization is valid. After
 		/// this period elapses, people will no longer be considered active, but their resource
 		/// allowances should default to the same values used for lite people.
@@ -142,43 +150,40 @@ pub mod pallet {
 		#[pallet::constant]
 		type MinPersonAuthUpdateInterval: Get<u32>;
 
-		/// Maximum number of accounts that can queue for a single reserved username.
-		#[pallet::constant]
-		type MaxReservationQueueLength: Get<u32>;
-
 		/// The Statement Store allowance for the accounts API.
-		#[pallet::constant]
+		///
+		/// This parameter can be changed at any time.
 		type AccountsApiAllowance: Get<StatementAllowance>;
 
 		/// Maximum number of statement store slots a person can claim within one period.
-		#[pallet::constant]
+		///
+		/// This parameter can be changed at any time.
 		type StmtStoreSlotsPerPeriod: Get<u32>;
 
 		/// Maximum number of statement store slots a lite person can claim within one period.
 		///
 		/// Same semantics as `StmtStoreSlotsPerPeriod` but applied when the proof targets the
 		/// lite-people collection via `MembershipCollection::LitePeople`.
-		#[pallet::constant]
+		///
+		/// This parameter can be changed at any time.
 		type LiteStmtStoreSlotsPerPeriod: Get<u32>;
 
 		/// Maximum number of stale statement store allowance entries to remove per cleanup call.
-		#[pallet::constant]
+		///
+		/// This parameter can be changed at any time.
 		type StmtStoreCleanupLimit: Get<u32>;
-
-		/// Minimum time, in seconds, that must pass before an alias can replace its own
-		/// statement store allowance entry within the same period.
-		#[pallet::constant]
-		type StmtStoreReplacementCooldown: Get<u32>;
 
 		/// Extra time, in seconds, during which statement-store allowances from an ended period
 		/// remain active before cleanup may revoke them.
 		///
 		/// After this elapses, the allowances will eventually be cleaned by the OCW.
-		#[pallet::constant]
+		///
+		/// This parameter can be changed at any time.
 		type StmtStoreGraceWindow: Get<u32>;
 
 		/// The Statement Store allowance for notification statement registration.
-		#[pallet::constant]
+		///
+		/// This parameter can be changed at any time.
 		type NotificationAllowance: Get<StatementAllowance>;
 
 		/// Highest valid notification slot identifier for a person within one period.
@@ -189,14 +194,16 @@ pub mod pallet {
 		/// For example, if this is `8`, the valid slot identifiers are `0..=8`, so each person
 		/// can claim up to 9 notification allowances during the period selected by
 		/// `NotificationPeriodDuration`. When the period advances, the slots reset.
-		#[pallet::constant]
+		///
+		/// This parameter can be changed at any time.
 		type NotificationSlotsPerPeriod: Get<u8>;
 
 		/// Highest valid notification slot identifier for a lite person within one period.
 		///
 		/// Same semantics as `NotificationSlotsPerPeriod` but applied when the proof targets the
 		/// lite-people collection via `MembershipCollection::LitePeople`.
-		#[pallet::constant]
+		///
+		/// This parameter can be changed at any time.
 		type LiteNotificationSlotsPerPeriod: Get<u8>;
 
 		/// Rolling time window for rate-limiting notifications, in seconds.
@@ -208,6 +215,8 @@ pub mod pallet {
 		/// Unix epoch, period `1` is the next 24 hours, and so on. Combined with
 		/// `NotificationSlotsPerPeriod`, this defines how many notifications can be sent in each
 		/// period.
+		///
+		/// Changing this value requires a migration that updates the existing state.
 		#[pallet::constant]
 		type NotificationPeriodDuration: Get<u32>;
 
@@ -221,16 +230,18 @@ pub mod pallet {
 		/// How to recognise an origin representing a lite person.
 		type EnsureLitePerson: EnsureOrigin<OriginFor<Self>, Success = Self::AccountId>;
 
-		/// The origin allowed to perform privileged management operations on this pallet.
-		type ManagerOrigin: EnsureOrigin<Self::RuntimeOrigin>;
-
 		/// The source of time.
 		type Clock: UnixTime;
 
-		/// Signature type for ensuring ownership of provided accounts in case of registrations
-		/// through alias.
+		/// Signature type that proves ownership of a statement account, on registration through
+		/// an alias and on replacement of a statement store slot by its holder.
 		type OffchainSignature: Verify<Signer: IdentifyAccount<AccountId = Self::AccountId>>
-			+ Parameter;
+			+ Parameter
+			+ Send
+			+ Sync;
+
+		/// Hook run by the statement store slot cleanup, see [`OnStmtStoreSlotCleared`].
+		type OnStmtStoreSlotCleared: OnStmtStoreSlotCleared;
 
 		/// The limit for the statement store usage for lite people.
 		type LitePersonStatementLimit: Get<StatementAllowance>;
@@ -244,6 +255,8 @@ pub mod pallet {
 		/// Time is divided into fixed-duration periods. The period index is computed as
 		/// `now_secs / LongTermStoragePeriodDuration`. Each person can submit up to
 		/// `LongTermStorageClaimsPerPeriod` claims per period.
+		///
+		/// Changing this value requires a migration that updates the existing state.
 		#[pallet::constant]
 		type LongTermStoragePeriodDuration: Get<u32>;
 
@@ -251,7 +264,8 @@ pub mod pallet {
 		///
 		/// Each claim uses a different counter value (0..claims_per_period) which produces a
 		/// distinct alias in the proof context, ensuring one claim per counter slot.
-		#[pallet::constant]
+		///
+		/// This parameter can be changed at any time.
 		type LongTermStorageClaimsPerPeriod: Get<u8>;
 
 		/// Extra time, in seconds, during which the previous long-term storage period is still
@@ -259,6 +273,8 @@ pub mod pallet {
 		///
 		/// Extra time, in seconds, during which the previous long-term storage period is accepted
 		/// after a rollover.
+		///
+		/// Changing this value requires a migration that updates the existing state.
 		#[pallet::constant]
 		type LongTermStorageGraceWindow: Get<u32>;
 
@@ -276,7 +292,8 @@ pub mod pallet {
 		///
 		/// Bounds the worst-case weight of the cleanup extrinsic; callers must pass a `limit`
 		/// no greater than this value.
-		#[pallet::constant]
+		///
+		/// This parameter can be changed at any time.
 		type LongTermStorageCleanupLimit: Get<u32>;
 
 		/// Benchmark helper trait.
@@ -297,6 +314,10 @@ pub mod pallet {
 		/// A long-term storage claim origin, produced by the `AsResources` transaction extension.
 		/// Carries the anonymous alias and the collection used for proof verification.
 		LongTermStorageClaim(Alias, MembershipCollection),
+		/// A statement store slot holder origin, produced by the `AsResources` transaction
+		/// extension after validating the signature of the account that holds the slot of the
+		/// alias. It carries no proof of personhood.
+		StmtStoreHolder(Alias),
 	}
 
 	/// Accounts used to identify consumers mapped to their consumer information.
@@ -362,42 +383,10 @@ pub mod pallet {
 	pub type SpentLongTermStorageAliases<T: Config> =
 		StorageDoubleMap<_, Identity, BigEndianU32, Blake2_128Concat, Alias, (), OptionQuery>;
 
-	/// Reverse lookup from `username` to the `AccountId` that has registered it. The `owner` value
-	/// should be a key in the `Consumers` map. There can be at most 2 usernames pointing to the
-	/// same `owner`:
-	/// - username associated with a consumer's lite person identity - this will always be present;
-	/// - optionally another username associated with the consumer's full person identity, if
-	///   applicable.
-	#[pallet::storage]
-	pub type UsernameOwnerOf<T: Config> =
-		StorageMap<_, Blake2_128Concat, Username, T::AccountId, OptionQuery>;
-
 	/// Reverse lookup from registered aliases to the `AccountId` used to register as a consumer.
 	#[pallet::storage]
 	pub type AccountOfAlias<T: Config> =
 		StorageMap<_, Blake2_128Concat, Alias, T::AccountId, OptionQuery>;
-
-	/// The amount of time for which a username reservation is valid, in seconds. After this
-	/// time period elapses, the reservation can be voided.
-	#[pallet::storage]
-	pub type UsernameReservationDuration<T: Config> = StorageValue<_, u64, ValueQuery>;
-
-	/// Map from a reserved `username` to a queue of `ReservationQueueEntry` items, each holding an
-	/// account and the timestamp when it joined. Old reservations can be removed from storage.
-	#[pallet::storage]
-	pub type UsernameReservationQueue<T: Config> = StorageMap<
-		_,
-		Blake2_128Concat,
-		Username,
-		BoundedVec<ReservationQueueEntryOf<T>, T::MaxReservationQueueLength>,
-		OptionQuery,
-	>;
-
-	/// Reverse lookup from an account to the username it has reserved. Each account can have at
-	/// most one active reservation at a time.
-	#[pallet::storage]
-	pub type ReservationOf<T: Config> =
-		StorageMap<_, Blake2_128Concat, T::AccountId, Username, OptionQuery>;
 
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -412,12 +401,8 @@ pub mod pallet {
 		NotificationStmtUsageRemoved { account: T::AccountId },
 		/// A person's authorization was touched.
 		PersonAuthorizationTouched { account: T::AccountId },
-		/// An expired username reservation was removed.
-		ExpiredUsernameReservationRemoved { username: Username, account: T::AccountId },
 		/// A consumer's identifier key was updated.
 		IdentifierKeyUpdated { account: T::AccountId },
-		/// The username reservation duration was set.
-		UsernameReservationDurationSet { duration: u64 },
 		/// An anonymous statement store allowance was granted.
 		StmtStoreAllowanceSet { alias: Alias, period: u32, seq: u32, account: T::AccountId },
 		/// Expired statement store allowances were cleaned up.
@@ -443,14 +428,18 @@ pub mod pallet {
 		},
 		/// Expired long-term storage aliases have been cleared for a period.
 		LongTermStorageAliasesCleared { period: u32, count: u32 },
+		/// The statement account holding a statement store slot was replaced.
+		StmtStoreAccountReplaced {
+			alias: Alias,
+			period: u32,
+			seq: u32,
+			previous_account: T::AccountId,
+			new_account: T::AccountId,
+		},
 	}
 
 	#[pallet::error]
 	pub enum Error<T> {
-		/// Username does not fit the requirements.
-		InvalidUsername,
-		/// Username is already taken.
-		UsernameTaken,
 		/// Consumer is already registered.
 		AlreadyRegistered,
 		/// Provided proof of ownership is invalid.
@@ -461,14 +450,6 @@ pub mod pallet {
 		NotFullPerson,
 		/// Attempted to update person authorization too early.
 		TouchNotReady,
-		/// Reservation is not active.
-		NoReservation,
-		/// The linked lite identity is not the active holder of the reservation.
-		NotReservationHolder,
-		/// The username in the reservation request is already taken.
-		UsernameReservationTaken,
-		/// The reservation has not expired.
-		ReservationFresh,
 		/// There is no lite consumer to be linked.
 		NoLinkedIdentity,
 		/// The lite consumer is already linked to a full person consumer.
@@ -477,12 +458,6 @@ pub mod pallet {
 		PersonAuthNotExpired,
 		/// The person has already been demoted.
 		AlreadyDemoted,
-		/// Queue for this username is full.
-		QueueFull,
-		/// Account is not in the queue for this username.
-		NotInQueue,
-		/// Account already has a reservation for another username.
-		AlreadyHasReservation,
 		/// Notification sequence is invalid for the consumer.
 		InvalidNotificationSequence,
 		/// Notification period is outside the accepted claim window.
@@ -491,16 +466,29 @@ pub mod pallet {
 		NotificationRegistrationNotExpired,
 		/// Notification registration already exists for the alias/context.
 		NotificationRegistrationAlreadyExists,
-		/// The replacement cooldown has not elapsed since the entry was last set.
+		/// The statement store slot entry was written at the current timestamp.
 		StmtStoreReplacementTooEarly,
 		/// The provided `limit` exceeds `LongTermStorageCleanupLimit`.
 		LongTermStorageCleanupLimitExceeded,
+		/// The statement store slot already has an entry for this period.
+		StmtStoreSlotAlreadyClaimed,
+		/// No statement store allowance entry exists for the alias in this period.
+		StmtStoreEntryNotFound,
+		/// The statement account already holds the statement store slot.
+		StmtStoreReplacementSameAccount,
+		/// The `since` witness differs from the timestamp recorded in the slot entry.
+		StmtStoreReplacementSinceMismatch,
 	}
 
 	#[pallet::hooks]
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
 		fn offchain_worker(block_number: BlockNumberFor<T>) {
 			if !(block_number % T::OffchainWorkerInterval::get()).is_zero() {
+				return;
+			}
+			// Blocks hold only inherents while a multi-block migration runs. Entries that the
+			// migration has not reached yet do not decode.
+			if <T as frame_system::Config>::MultiBlockMigrator::ongoing() {
 				return;
 			}
 
@@ -594,14 +582,6 @@ pub mod pallet {
 				"LiteStmtStoreSlotsPerPeriod must be <= StmtStoreSlotsPerPeriod",
 			);
 			assert!(T::StmtStoreCleanupLimit::get() > 0, "StmtStoreCleanupLimit must be non-zero",);
-			assert!(
-				T::StmtStoreReplacementCooldown::get() > 0,
-				"StmtStoreReplacementCooldown must be non-zero",
-			);
-			assert!(
-				(T::StmtStoreReplacementCooldown::get() as u64) <= SECONDS_PER_DAY,
-				"StmtStoreReplacementCooldown must be at most one day (the period length)",
-			);
 			assert!(T::StmtStoreGraceWindow::get() > 0, "StmtStoreGraceWindow must be non-zero",);
 			assert!(
 				T::LongTermStoragePeriodDuration::get() > 0,
@@ -660,17 +640,10 @@ pub mod pallet {
 		pub fn register_lite_person(
 			origin: OriginFor<T>,
 			identifier_key: CommunicationIdentifier,
-			username: Username,
-			reserved_username: Option<Username>,
 		) -> DispatchResultWithPostInfo {
 			// Ensure this is a lite person.
 			let lite_person_account = T::EnsureLitePerson::ensure_origin(origin)?;
-			Self::register_lite_consumer_inner(
-				lite_person_account,
-				identifier_key,
-				username,
-				reserved_username,
-			)?;
+			Self::register_lite_consumer_inner(lite_person_account, identifier_key)?;
 			Ok(Pays::No.into())
 		}
 
@@ -678,37 +651,60 @@ pub mod pallet {
 		///
 		/// The person must link a previously recognized lite identity, which will be upgraded to a
 		/// full person consumer. In order to prove they hold the lite identity they want to link,
-		/// users must provide a `lite_identity_proof` signature, created by signing the alias bytes
-		/// using their lite consumer account.
-		///
-		/// The consumer can choose if they want to have a new username or use an existing
-		/// reservation made in the name of the lite consumer who will be linked.
+		/// users must provide a `lite_identity_proof` signature. The lite consumer account signs
+		/// [`Pallet::account_signing_payload`] of [`Pallet::register_person_message`].
 		#[pallet::call_index(1)]
-		#[pallet::weight(Pallet::<T>::register_person_weight(username_choice))]
+		#[pallet::weight(<T as Config>::WeightInfo::register_person())]
 		pub fn register_person(
 			origin: OriginFor<T>,
 			linked_lite_identity: T::AccountId,
 			lite_identity_proof: T::OffchainSignature,
-			username_choice: PersonalUsernameChoice,
 		) -> DispatchResultWithPostInfo {
-			match username_choice {
-				PersonalUsernameChoice::Standalone(username) => Self::register_person_standalone(
-					origin,
-					linked_lite_identity,
-					lite_identity_proof,
-					username,
+			let alias = T::EnsurePerson::ensure_origin(origin, &Self::resources_context())?;
+			ensure!(!AccountOfAlias::<T>::contains_key(alias), Error::<T>::AlreadyRegistered);
+
+			// Verifying proof of ownership of the linked lite person.
+			ensure!(
+				lite_identity_proof.verify(
+					&Self::account_signing_payload(&Self::register_person_message(&alias))[..],
+					&linked_lite_identity
 				),
-				PersonalUsernameChoice::Reservation(reservation) =>
-					Self::register_person_reservation(
-						origin,
-						linked_lite_identity,
-						lite_identity_proof,
-						reservation,
-					),
-			}
+				Error::<T>::InvalidProofOfOwnership,
+			);
+			// Ensuring the linked lite person was not already linked to another full person.
+			let mut linked_consumer_info =
+				Consumers::<T>::get(&linked_lite_identity).ok_or(Error::<T>::NoLinkedIdentity)?;
+			ensure!(
+				matches!(linked_consumer_info.credibility, Credibility::Lite),
+				Error::<T>::AlreadyLinked
+			);
+
+			// Updating the linked lite consumer's record with the full person credibility. From
+			// this moment onward, this consumer will be registered as a full person through this
+			// upgrade.
+			let now = T::Clock::now().as_secs();
+			linked_consumer_info.credibility =
+				Credibility::Person { alias, last_update: now, demoted: false };
+
+			// Marking the alias as used.
+			AccountOfAlias::<T>::insert(alias, &linked_lite_identity);
+
+			Self::set_consumer_allowance(
+				&linked_lite_identity,
+				&mut linked_consumer_info,
+				T::PersonStatementLimit::get(),
+			);
+			// Setting the consumer's record.
+			Consumers::<T>::insert(&linked_lite_identity, linked_consumer_info);
+
+			Self::deposit_event(Event::PersonRegistered { alias, account: linked_lite_identity });
+			Ok(Pays::No.into())
 		}
 
 		/// Update a person's authorization by ensuring they can still authenticate as people.
+		///
+		/// The person receives the current `PersonStatementLimit` as allowance, so a person picks
+		/// up a changed limit on the next touch.
 		///
 		/// This call must be performed at least `MinPersonAuthUpdateInterval` seconds after the
 		/// last update in order to prevent spam.
@@ -718,10 +714,9 @@ pub mod pallet {
 			// Ensure this is a person.
 			let alias = T::EnsurePerson::ensure_origin(origin, &Self::resources_context())?;
 			let account = AccountOfAlias::<T>::get(alias).ok_or(Error::<T>::NotRegistered)?;
-			let consumer_info = Consumers::<T>::get(&account).ok_or(Error::<T>::NotRegistered)?;
-			let Credibility::Person { last_update, demoted: was_demoted, .. } =
-				consumer_info.credibility
-			else {
+			let mut consumer_info =
+				Consumers::<T>::get(&account).ok_or(Error::<T>::NotRegistered)?;
+			let Credibility::Person { last_update, .. } = consumer_info.credibility else {
 				return Err(Error::<T>::NotFullPerson.into());
 			};
 			// Ensure the authorization is old enough to be touched.
@@ -731,60 +726,16 @@ pub mod pallet {
 				Error::<T>::TouchNotReady
 			);
 
-			// Set the consumer's updated record.
-			Consumers::<T>::insert(
+			Self::set_consumer_allowance(
 				&account,
-				ConsumerInfo {
-					credibility: Credibility::Person { alias, last_update: now, demoted: false },
-					..consumer_info
-				},
+				&mut consumer_info,
+				T::PersonStatementLimit::get(),
 			);
-
-			if was_demoted {
-				// A person's allowance should be given back.
-				let person_allowance = T::PersonStatementLimit::get();
-				let lite_person_allowance = T::LitePersonStatementLimit::get();
-				let remaining_allowance = person_allowance.saturating_sub(lite_person_allowance);
-				increase_allowance_by(account.clone().into(), remaining_allowance);
-			}
+			consumer_info.credibility =
+				Credibility::Person { alias, last_update: now, demoted: false };
+			Consumers::<T>::insert(&account, consumer_info);
 
 			Self::deposit_event(Event::PersonAuthorizationTouched { account });
-			Ok(Pays::No.into())
-		}
-
-		/// Remove an expired entry from a username reservation queue. The target entry is
-		/// identified by `account` and can be at any position in the queue.
-		/// Each call removes exactly one entry, so it must be called repeatedly to
-		/// clear multiple expired reservations.
-		///
-		/// This is a permissionless call; the origin must be authorized. The `account`
-		/// parameter is also used for transaction pool deduplication, allowing parallel
-		/// submissions that target different expired entries in the same queue.
-		#[pallet::call_index(3)]
-		#[pallet::authorize(|_source, username, account| {
-			Self::validate_reservation_expiry(username, account)
-				.map_err(|_| crate::extension::CustomValidity::InvalidExpiredUsernameReservationRemoval)?;
-			ValidTransaction::with_tag_prefix("PersonhoodResourcesRemoveExpiredReservation")
-				.and_provides(account)
-				.propagate(true)
-				.priority(tx_priority::CLEANUP)
-				.build().map(|valid_tx| (valid_tx, Weight::zero()))
-		})]
-		#[pallet::weight_of_authorize(<T as Config>::WeightInfo::validate_reservation_expiry())]
-		#[pallet::weight(<T as Config>::WeightInfo::remove_expired_username_reservation())]
-		pub fn remove_expired_username_reservation(
-			origin: OriginFor<T>,
-			username: Username,
-			account: T::AccountId,
-		) -> DispatchResultWithPostInfo {
-			ensure_authorized(origin)?;
-			let queue =
-				UsernameReservationQueue::<T>::get(&username).ok_or(Error::<T>::NoReservation)?;
-			let pos =
-				queue.iter().position(|e| e.account == account).ok_or(Error::<T>::NotInQueue)?;
-			Self::remove_username_reservation(&username, pos)?;
-
-			Self::deposit_event(Event::ExpiredUsernameReservationRemoved { username, account });
 			Ok(Pays::No.into())
 		}
 
@@ -806,21 +757,6 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Set the duration for which a username reservation is valid, in seconds.
-		///
-		/// The origin must be root.
-		#[pallet::call_index(5)]
-		#[pallet::weight(<T as Config>::WeightInfo::set_username_reservation_duration())]
-		pub fn set_username_reservation_duration(
-			origin: OriginFor<T>,
-			duration: u64,
-		) -> DispatchResult {
-			T::ManagerOrigin::ensure_origin_or_root(origin)?;
-			UsernameReservationDuration::<T>::put(duration);
-			Self::deposit_event(Event::UsernameReservationDurationSet { duration });
-			Ok(())
-		}
-
 		/// Demote a full person to a lite person after their authorization has expired.
 		///
 		/// This is a permissionless call; the origin must be authorized.
@@ -832,18 +768,16 @@ pub mod pallet {
 		#[pallet::weight(<T as Config>::WeightInfo::demote_auth_expired())]
 		pub fn demote_auth_expired(origin: OriginFor<T>, account: T::AccountId) -> DispatchResult {
 			ensure_authorized(origin)?;
-			let consumer_info = Self::validate_demotion(&account)?;
+			let mut consumer_info = Self::validate_demotion(&account)?;
 			if let Credibility::Person { alias, last_update, .. } = consumer_info.credibility {
-				let allowance = T::PersonStatementLimit::get()
-					.saturating_sub(T::LitePersonStatementLimit::get());
-				decrease_allowance_by(account.clone().into(), allowance);
-				Consumers::<T>::insert(
+				Self::set_consumer_allowance(
 					&account,
-					ConsumerInfo {
-						credibility: Credibility::Person { alias, last_update, demoted: true },
-						..consumer_info
-					},
+					&mut consumer_info,
+					T::LitePersonStatementLimit::get(),
 				);
+				consumer_info.credibility =
+					Credibility::Person { alias, last_update, demoted: true };
+				Consumers::<T>::insert(&account, consumer_info);
 			}
 			Self::deposit_event(Event::PersonDemoted { account });
 			Ok(())
@@ -881,10 +815,15 @@ pub mod pallet {
 
 			Self::validate_notification_registration(alias, &account_id)?;
 
-			increase_allowance_by(account_id.clone().into(), T::NotificationAllowance::get());
+			let allowance = T::NotificationAllowance::get();
+			increase_allowance_by(account_id.clone().into(), allowance.clone());
 			NotificationRegistrationByAlias::<T>::insert(
 				alias,
-				types::NotificationRegistration { account_id: account_id.clone(), reference },
+				types::NotificationRegistration {
+					account_id: account_id.clone(),
+					reference,
+					allowance: allowance.into(),
+				},
 			);
 			NotificationAliasByAccount::<T>::insert(&account_id, alias);
 
@@ -920,9 +859,15 @@ pub mod pallet {
 		) -> DispatchResultWithPostInfo {
 			ensure_authorized(origin)?;
 			let alias = Self::notification_alias_for_account(&account)?;
-			NotificationRegistrationByAlias::<T>::remove(alias);
+			let Some(registration) = NotificationRegistrationByAlias::<T>::take(alias) else {
+				log::error!(
+					target: LOG_TARGET,
+					"notification storage corruption: missing registration for alias {alias:?} mapped from account {account:?}",
+				);
+				return Err(Error::<T>::InvalidNotificationSequence.into());
+			};
 			NotificationAliasByAccount::<T>::remove(&account);
-			decrease_allowance_by(account.clone().into(), T::NotificationAllowance::get());
+			decrease_allowance_by(account.clone().into(), registration.allowance.into());
 
 			Self::deposit_event(Event::NotificationStmtUsageRemoved { account });
 			Ok(Pays::No.into())
@@ -933,7 +878,8 @@ pub mod pallet {
 		/// The origin must be `Origin::StmtStoreAlias`, produced by the `AsResources`
 		/// (`RegisterStatementStoreAllowance(..)`) transaction extension after proof validation.
 		/// On success, increases the statement allowance for `target_account` and stores the
-		/// mapping in `StatementStoreAllowances`.
+		/// mapping in `StatementStoreAllowances`. Fails if the slot already has an entry in this
+		/// period. [`Call::replace_statement_store_account`] moves a slot to another account.
 		///
 		/// Parameters:
 		/// * `period`: day number since Unix epoch. Must be in the accepted period window.
@@ -949,41 +895,73 @@ pub mod pallet {
 		) -> DispatchResultWithPostInfo {
 			let alias = Self::ensure_stmt_store_alias(origin)?;
 			let period_key = BigEndianU32::from(period);
-			let now = T::Clock::now().as_secs();
-
-			// If an entry already exists for this alias in this period, the cooldown
-			// since `existing.since` must have elapsed before it can be replaced.
-			if let Some(existing) = StatementStoreAllowances::<T>::get(period_key, alias) {
-				ensure!(
-					now > existing
-						.since
-						.saturating_add(T::StmtStoreReplacementCooldown::get() as u64),
-					Error::<T>::StmtStoreReplacementTooEarly
-				);
-				// Revoke the old allowance and clear the reverse lookup.
-				decrease_allowance_by(
-					existing.account_id.clone().into(),
-					T::AccountsApiAllowance::get(),
-				);
-				StmtStoreAllowanceByAccount::<T>::remove(
-					&existing.account_id,
-					(period_key, existing.seq, alias),
-				);
-			}
-
-			// Grant the statement store allowance to the target account.
-			increase_allowance_by(target_account.clone().into(), T::AccountsApiAllowance::get());
-			StatementStoreAllowances::<T>::insert(
-				period_key,
-				alias,
-				StmtStoreAllowanceEntry { account_id: target_account.clone(), seq, since: now },
+			// Sanity check, should be covered already by the extension granting the origin.
+			ensure!(
+				!StatementStoreAllowances::<T>::contains_key(period_key, alias),
+				Error::<T>::StmtStoreSlotAlreadyClaimed
 			);
-			StmtStoreAllowanceByAccount::<T>::insert(&target_account, (period_key, seq, alias), ());
+
+			Self::grant_stmt_store_slot(period_key, alias, seq, target_account.clone());
 			Self::deposit_event(Event::StmtStoreAllowanceSet {
 				alias,
 				period,
 				seq,
 				account: target_account,
+			});
+			Ok(().into())
+		}
+
+		/// Move a claimed statement store slot to another statement account.
+		///
+		/// The origin must be `Origin::StmtStoreHolder`, produced by the `AsResources`
+		/// (`ReplaceStatementStoreAccount(..)`) transaction extension after it verifies the
+		/// signature of the account that holds the slot. Revokes that account's allowance and
+		/// grants the current allowance to `new_account`.
+		///
+		/// The entry timestamp must be earlier than the current timestamp, so submit after a
+		/// block whose timestamp is later than the one in the entry.
+		///
+		/// Parameters:
+		/// * `period`: day number since Unix epoch. Must be the current period.
+		/// * `alias`: the alias the slot was claimed under. Must match the origin.
+		/// * `new_account`: statement account that takes over the slot.
+		/// * `since`: the timestamp recorded in the slot's entry. Must match the entry.
+		#[pallet::call_index(14)]
+		#[pallet::weight(<T as Config>::WeightInfo::replace_statement_store_account())]
+		pub fn replace_statement_store_account(
+			origin: OriginFor<T>,
+			period: u32,
+			alias: Alias,
+			new_account: T::AccountId,
+			since: u64,
+		) -> DispatchResultWithPostInfo {
+			ensure!(Self::ensure_stmt_store_holder(origin)? == alias, DispatchError::BadOrigin);
+			let period_key = BigEndianU32::from(period);
+			let existing = StatementStoreAllowances::<T>::get(period_key, alias)
+				.ok_or(Error::<T>::StmtStoreEntryNotFound)?;
+			// Sanity checks, should be covered already by the extension granting the origin.
+			ensure!(
+				existing.account_id != new_account,
+				Error::<T>::StmtStoreReplacementSameAccount
+			);
+			ensure!(existing.since == since, Error::<T>::StmtStoreReplacementSinceMismatch);
+			ensure!(
+				T::Clock::now().as_secs() > existing.since,
+				Error::<T>::StmtStoreReplacementTooEarly
+			);
+
+			decrease_allowance_by(existing.account_id.clone().into(), existing.allowance.into());
+			StmtStoreAllowanceByAccount::<T>::remove(
+				&existing.account_id,
+				(period_key, existing.seq, alias),
+			);
+			Self::grant_stmt_store_slot(period_key, alias, existing.seq, new_account.clone());
+			Self::deposit_event(Event::StmtStoreAccountReplaced {
+				alias,
+				period,
+				seq: existing.seq,
+				previous_account: existing.account_id,
+				new_account,
 			});
 			Ok(().into())
 		}
@@ -1013,14 +991,12 @@ pub mod pallet {
 			for (alias, entry) in
 				StatementStoreAllowances::<T>::drain_prefix(period_key).take(limit as usize)
 			{
-				decrease_allowance_by(
-					entry.account_id.clone().into(),
-					T::AccountsApiAllowance::get(),
-				);
+				decrease_allowance_by(entry.account_id.clone().into(), entry.allowance.into());
 				StmtStoreAllowanceByAccount::<T>::remove(
 					entry.account_id,
 					(period_key, entry.seq, alias),
 				);
+				T::OnStmtStoreSlotCleared::on_cleared(&alias);
 				count = count.saturating_add(1);
 			}
 
@@ -1146,6 +1122,78 @@ pub mod pallet {
 		/// `period` and `seq`.
 		pub fn notification_context_for(period: u32, seq: u8) -> Context {
 			Self::notification_context(NotificationReference { period, seq })
+		}
+
+		/// Returns the current value of [`Config::StmtStoreSlotsPerPeriod`].
+		pub fn get_stmt_store_slots_per_period() -> u32 {
+			T::StmtStoreSlotsPerPeriod::get()
+		}
+
+		/// Returns the current value of [`Config::LiteStmtStoreSlotsPerPeriod`].
+		pub fn get_lite_stmt_store_slots_per_period() -> u32 {
+			T::LiteStmtStoreSlotsPerPeriod::get()
+		}
+
+		/// Returns the current value of [`Config::StmtStoreCleanupLimit`].
+		pub fn get_stmt_store_cleanup_limit() -> u32 {
+			T::StmtStoreCleanupLimit::get()
+		}
+
+		/// Returns the current value of [`Config::StmtStoreGraceWindow`].
+		pub fn get_stmt_store_grace_window() -> u32 {
+			T::StmtStoreGraceWindow::get()
+		}
+
+		/// Returns the current value of [`Config::NotificationSlotsPerPeriod`].
+		pub fn get_notification_slots_per_period() -> u8 {
+			T::NotificationSlotsPerPeriod::get()
+		}
+
+		/// Returns the current value of [`Config::LiteNotificationSlotsPerPeriod`].
+		pub fn get_lite_notification_slots_per_period() -> u8 {
+			T::LiteNotificationSlotsPerPeriod::get()
+		}
+
+		/// Returns the current value of [`Config::AccountsApiAllowance`].
+		pub fn get_accounts_api_allowance() -> StatementAllowance {
+			T::AccountsApiAllowance::get()
+		}
+
+		/// Returns the current value of [`Config::NotificationAllowance`].
+		pub fn get_notification_allowance() -> StatementAllowance {
+			T::NotificationAllowance::get()
+		}
+
+		/// Returns the current value of [`Config::LitePersonStatementLimit`].
+		pub fn get_lite_person_statement_limit() -> StatementAllowance {
+			T::LitePersonStatementLimit::get()
+		}
+
+		/// Returns the current value of [`Config::PersonStatementLimit`].
+		///
+		/// The value is the whole limit of a person. It includes the lite person limit.
+		pub fn get_person_statement_limit() -> StatementAllowance {
+			T::PersonStatementLimit::get()
+		}
+
+		/// Returns the current value of [`Config::LongTermStorageClaimsPerPeriod`].
+		pub fn get_long_term_storage_claims_per_period() -> u8 {
+			T::LongTermStorageClaimsPerPeriod::get()
+		}
+
+		/// Returns the current value of [`Config::LongTermStorageAllowanceForPeople`].
+		pub fn get_long_term_storage_allowance_for_people() -> LongTermStorageAllocation {
+			T::LongTermStorageAllowanceForPeople::get()
+		}
+
+		/// Returns the current value of [`Config::LongTermStorageAllowanceForLitePeople`].
+		pub fn get_long_term_storage_allowance_for_lite_people() -> LongTermStorageAllocation {
+			T::LongTermStorageAllowanceForLitePeople::get()
+		}
+
+		/// Returns the current value of [`Config::LongTermStorageCleanupLimit`].
+		pub fn get_long_term_storage_cleanup_limit() -> u32 {
+			T::LongTermStorageCleanupLimit::get()
 		}
 	}
 
@@ -1282,136 +1330,6 @@ pub mod pallet {
 			.map(|valid_tx| (valid_tx, Weight::zero()))
 		}
 
-		/// Weight of `register_person` dispatched to the correct branch.
-		fn register_person_weight(username_choice: &PersonalUsernameChoice) -> Weight {
-			match username_choice {
-				PersonalUsernameChoice::Standalone(_) =>
-					T::WeightInfo::register_person_standalone(),
-				PersonalUsernameChoice::Reservation(_) =>
-					T::WeightInfo::register_person_reservation(),
-			}
-		}
-
-		/// Register a proven person as a consumer using a new standalone username.
-		///
-		/// If the linked lite identity has a pending username reservation, it will be
-		/// automatically left.
-		pub(crate) fn register_person_standalone(
-			origin: OriginFor<T>,
-			linked_lite_identity: T::AccountId,
-			lite_identity_proof: T::OffchainSignature,
-			username: Username,
-		) -> DispatchResultWithPostInfo {
-			let alias = T::EnsurePerson::ensure_origin(origin, &Self::resources_context())?;
-			ensure!(!AccountOfAlias::<T>::contains_key(alias), Error::<T>::AlreadyRegistered);
-
-			// Validate the username, including that it is not already taken.
-			ensure!(!UsernameOwnerOf::<T>::contains_key(&username), Error::<T>::UsernameTaken);
-			ensure!(
-				!UsernameReservationQueue::<T>::contains_key(&username),
-				Error::<T>::UsernameTaken
-			);
-			// If the lite identity has a pending username reservation, auto-leave it.
-			if let Some(reservation) = ReservationOf::<T>::get(&linked_lite_identity) {
-				let queue = UsernameReservationQueue::<T>::get(&reservation)
-					.ok_or(Error::<T>::NotInQueue)?;
-				let pos = queue
-					.iter()
-					.position(|e| e.account == linked_lite_identity)
-					.ok_or(Error::<T>::NotInQueue)?;
-				Self::remove_username_reservation(&reservation, pos)?;
-			}
-
-			Self::validate_username(&username, true)?;
-			Self::register_person_inner(
-				alias,
-				&linked_lite_identity,
-				&lite_identity_proof,
-				username,
-			)
-		}
-
-		/// Register a proven person as a consumer using a previously reserved username.
-		///
-		/// The linked lite identity must be the active holder (front of queue) of the reserved
-		/// username. Claiming consumes the entire reservation queue.
-		pub(crate) fn register_person_reservation(
-			origin: OriginFor<T>,
-			linked_lite_identity: T::AccountId,
-			lite_identity_proof: T::OffchainSignature,
-			reserved_username: Username,
-		) -> DispatchResultWithPostInfo {
-			let alias = T::EnsurePerson::ensure_origin(origin, &Self::resources_context())?;
-			ensure!(!AccountOfAlias::<T>::contains_key(alias), Error::<T>::AlreadyRegistered);
-
-			let queue = UsernameReservationQueue::<T>::get(&reserved_username)
-				.ok_or(Error::<T>::NoReservation)?;
-			let front = queue.first().ok_or(Error::<T>::NoReservation)?;
-
-			// Check that the lite person which will be linked with this full person was the
-			// one who reserved this username.
-			ensure!(front.account == linked_lite_identity, Error::<T>::NotReservationHolder);
-			// Clean up the entire queue and all ReservationOf entries.
-			for entry in queue.iter() {
-				ReservationOf::<T>::remove(&entry.account);
-			}
-			UsernameReservationQueue::<T>::remove(&reserved_username);
-
-			Self::register_person_inner(
-				alias,
-				&linked_lite_identity,
-				&lite_identity_proof,
-				reserved_username,
-			)
-		}
-
-		/// Common logic shared by `register_person_standalone` and `register_person_reservation`.
-		fn register_person_inner(
-			alias: Alias,
-			linked_lite_identity: &T::AccountId,
-			lite_identity_proof: &T::OffchainSignature,
-			username: Username,
-		) -> DispatchResultWithPostInfo {
-			// Verify proof of ownership of the linked lite person.
-			ensure!(
-				lite_identity_proof.verify(&alias[..], linked_lite_identity),
-				Error::<T>::InvalidProofOfOwnership,
-			);
-			// Ensure the linked lite person was not already linked to another full person.
-			let mut linked_consumer_info =
-				Consumers::<T>::get(linked_lite_identity).ok_or(Error::<T>::NoLinkedIdentity)?;
-			ensure!(linked_consumer_info.full_username.is_none(), Error::<T>::AlreadyLinked);
-
-			// Update the linked lite consumer's record with the full person username.
-			linked_consumer_info.full_username = Some(username.clone());
-			// Update the linked lite consumer's record with the full person credibility. From this
-			// moment onward, this consumer will be registered as a full person through this
-			// upgrade.
-			let now = T::Clock::now().as_secs();
-			linked_consumer_info.credibility =
-				Credibility::Person { alias, last_update: now, demoted: false };
-
-			// Add the username to the list.
-			UsernameOwnerOf::<T>::insert(&username, linked_lite_identity);
-			// Mark the alias as used.
-			AccountOfAlias::<T>::insert(alias, linked_lite_identity);
-
-			// Set the consumer's record.
-			Consumers::<T>::insert(linked_lite_identity, linked_consumer_info);
-
-			// Increase the allowance by the difference between the lite person allowance the user
-			// already has and the full person allowance they now have.
-			let allowance =
-				T::PersonStatementLimit::get().saturating_sub(T::LitePersonStatementLimit::get());
-			increase_allowance_by(linked_lite_identity.clone().into(), allowance);
-
-			Self::deposit_event(Event::PersonRegistered {
-				alias,
-				account: linked_lite_identity.clone(),
-			});
-			Ok(Pays::No.into())
-		}
-
 		pub fn notification_period_from_timestamp(now_secs: u64) -> u32 {
 			let period_duration = u64::from(T::NotificationPeriodDuration::get().max(1));
 			let period = now_secs.checked_div(period_duration).unwrap_or(0);
@@ -1435,6 +1353,31 @@ pub mod pallet {
 		pub fn resources_context() -> Context {
 			Self::build_context(personhood::RESOURCES)
 		}
+	}
+
+	#[pallet::extra_constants]
+	impl<T: Config> Pallet<T> {
+		/// The personhood signing context on this network. An account signs this context
+		/// followed by the message when it signs a message that is not a transaction; see
+		/// [`Pallet::account_signing_payload`].
+		#[pallet::constant_name(SigningContext)]
+		pub fn signing_context() -> Context {
+			indiv_support::context::signing_context(personhood::PRODUCT_NAME, &T::Suffix::get())
+		}
+	}
+
+	impl<T: Config> Pallet<T> {
+		/// Returns the bytes an account signs for `msg`: the personhood signing context followed by
+		/// `msg`.
+		pub fn account_signing_payload(msg: &[u8]) -> Vec<u8> {
+			[&Self::signing_context()[..], msg].concat()
+		}
+
+		/// Returns the message a lite consumer account signs to link itself to `alias` in
+		/// [`Call::register_person`].
+		pub fn register_person_message(alias: &Alias) -> Vec<u8> {
+			[REGISTER_PERSON_MSG_PREFIX, &alias[..]].concat()
+		}
 
 		pub fn notification_context(reference: NotificationReference) -> Context {
 			Self::build_context(personhood::resources_notification(reference.period, reference.seq))
@@ -1445,6 +1388,29 @@ pub mod pallet {
 		/// The raw suffix contains the allocated family followed by the period and sequence.
 		pub fn stmt_store_slot_context(period: u32, seq: u32) -> Context {
 			Self::build_context(personhood::statement_store_slot(period, seq))
+		}
+
+		/// Grant the current accounts API allowance to `target_account` for a statement store
+		/// slot and record the entry and its reverse lookup.
+		fn grant_stmt_store_slot(
+			period_key: BigEndianU32,
+			alias: Alias,
+			seq: u32,
+			target_account: T::AccountId,
+		) {
+			let allowance = T::AccountsApiAllowance::get();
+			increase_allowance_by(target_account.clone().into(), allowance.clone());
+			StatementStoreAllowances::<T>::insert(
+				period_key,
+				alias,
+				StmtStoreAllowanceEntry {
+					account_id: target_account.clone(),
+					seq,
+					since: T::Clock::now().as_secs(),
+					allowance: allowance.into(),
+				},
+			);
+			StmtStoreAllowanceByAccount::<T>::insert(&target_account, (period_key, seq, alias), ());
 		}
 
 		/// Compute the statement store period from a timestamp.
@@ -1475,6 +1441,13 @@ pub mod pallet {
 		fn ensure_stmt_store_alias(origin: OriginFor<T>) -> Result<Alias, DispatchError> {
 			match origin.into_caller().try_into() {
 				Ok(Origin::StmtStoreAlias(alias)) => Ok(alias),
+				_ => Err(DispatchError::BadOrigin),
+			}
+		}
+
+		fn ensure_stmt_store_holder(origin: OriginFor<T>) -> Result<Alias, DispatchError> {
+			match origin.into_caller().try_into() {
+				Ok(Origin::StmtStoreHolder(alias)) => Ok(alias),
 				_ => Err(DispatchError::BadOrigin),
 			}
 		}
@@ -1612,44 +1585,6 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Ensure a username is valid depending on the owner's credibility.
-		pub fn validate_username(username: &Username, person: bool) -> Result<(), Error<T>> {
-			// Ensure the username is available.
-			if person {
-				// People can choose any username of minimum length `MinUsernameLength`, as long as
-				// it contains lowercase ASCII letters only.
-				ensure!(
-					username.len() >= T::MinUsernameLength::get() as usize,
-					Error::<T>::InvalidUsername
-				);
-				ensure!(
-					username.iter().all(|byte| byte.is_ascii_lowercase()),
-					Error::<T>::InvalidUsername
-				);
-			} else {
-				// Usernames for lite people must follow a pattern of at least `MinUsernameLength`
-				// lowercase letters, followed by at least `MIN_LITE_USERNAME_DIGITS` digits.
-				let username_bytes = username.as_slice();
-				ensure!(is_lite_person_label(username_bytes), Error::<T>::InvalidUsername);
-				// `is_lite_person_label` guarantees a single `.`.
-				let separator_index = username_bytes
-					.iter()
-					.position(|byte| *byte == b'.')
-					.ok_or(Error::<T>::InvalidUsername)?;
-				// Letter part must be at least `MinUsernameLength` characters long.
-				ensure!(
-					separator_index as u32 >= T::MinUsernameLength::get(),
-					Error::<T>::InvalidUsername
-				);
-				// Stem must be lowercase ASCII letters only
-				ensure!(
-					username_bytes[..separator_index].iter().all(|byte| byte.is_ascii_lowercase()),
-					Error::<T>::InvalidUsername
-				);
-			}
-			Ok(())
-		}
-
 		/// Register a lite consumer using the provided information.
 		///
 		/// IMPORTANT
@@ -1660,68 +1595,50 @@ pub mod pallet {
 		pub fn register_lite_consumer_inner(
 			account: T::AccountId,
 			identifier_key: CommunicationIdentifier,
-			username: Username,
-			reserved_username: Option<Username>,
 		) -> Result<(), Error<T>> {
 			// Must not already be registered.
 			ensure!(!Consumers::<T>::contains_key(&account), Error::<T>::AlreadyRegistered);
-			// Validate the username, including that it is not already taken.
-			ensure!(!UsernameOwnerOf::<T>::contains_key(&username), Error::<T>::UsernameTaken);
-			Self::validate_username(&username, false)?;
-			if let Some(reserved_username) = reserved_username {
-				ensure!(reserved_username != username, Error::<T>::InvalidUsername);
-				// Already-owned usernames cannot be reserved.
-				ensure!(
-					!UsernameOwnerOf::<T>::contains_key(&reserved_username),
-					Error::<T>::UsernameReservationTaken
-				);
-				// Each account can only have one reservation at a time.
-				ensure!(
-					!ReservationOf::<T>::contains_key(&account),
-					Error::<T>::AlreadyHasReservation
-				);
-				Self::validate_username(&reserved_username, true)?;
-				// Add to the reservation queue (front = active holder).
-				Self::push_username_reservation(&account, &reserved_username)?;
-			}
-			// Add the username to the list.
-			UsernameOwnerOf::<T>::insert(&username, &account);
+			// A new lite person has been registered, so the initial allowance should be given.
+			let allowance = T::LitePersonStatementLimit::get();
+			increase_allowance_by(account.clone().into(), allowance.clone());
 			// Set the consumer's record.
 			Consumers::<T>::insert(
 				&account,
 				ConsumerInfo {
 					identifier_key,
-					full_username: None,
-					lite_username: username,
 					credibility: Credibility::Lite,
+					allowance: allowance.into(),
 				},
 			);
 			frame_system::Pallet::<T>::inc_sufficients(&account);
-
-			// A new lite person has been registered, so the initial allowance should be given
-			increase_allowance_by(account.clone().into(), T::LitePersonStatementLimit::get());
 
 			Self::deposit_event(Event::LitePersonRegistered { account });
 			Ok(())
 		}
 
-		/// Validate that `account` is in the reservation queue for `username` and that its
-		/// entry has expired. Returns the position of the entry in the queue.
-		pub(crate) fn validate_reservation_expiry(
-			username: &Username,
+		/// Replace the personhood statement allowance of `account` with `allowance` and record it
+		/// in `info`. The caller writes `info` back to [`Consumers`].
+		///
+		/// It grants before it revokes, because a depleted dimension removes the whole allowance
+		/// of the account.
+		fn set_consumer_allowance(
 			account: &T::AccountId,
-		) -> Result<usize, Error<T>> {
-			let queue =
-				UsernameReservationQueue::<T>::get(username).ok_or(Error::<T>::NoReservation)?;
-			let pos =
-				queue.iter().position(|e| e.account == *account).ok_or(Error::<T>::NotInQueue)?;
-			let now = T::Clock::now();
-			ensure!(
-				now.as_secs() >
-					queue[pos].joined_at.saturating_add(UsernameReservationDuration::<T>::get()),
-				Error::<T>::ReservationFresh
-			);
-			Ok(pos)
+			info: &mut ConsumerInfo,
+			allowance: StatementAllowance,
+		) {
+			increase_allowance_by(account.clone().into(), allowance.clone());
+			decrease_allowance_by(account.clone().into(), info.allowance.clone().into());
+			info.allowance = allowance.into();
+		}
+
+		/// The personhood statement allowance that a consumer with `credibility` holds under the
+		/// current limits.
+		pub(crate) fn credibility_allowance(credibility: &Credibility) -> StatementAllowance {
+			match credibility {
+				Credibility::Person { demoted: false, .. } => T::PersonStatementLimit::get(),
+				Credibility::Lite | Credibility::Person { demoted: true, .. } =>
+					T::LitePersonStatementLimit::get(),
+			}
 		}
 
 		fn validate_demotion(account: &T::AccountId) -> Result<ConsumerInfo, Error<T>> {
@@ -1737,41 +1654,6 @@ pub mod pallet {
 			ensure!(!demoted, Error::<T>::AlreadyDemoted);
 			Ok(consumer_info)
 		}
-
-		/// Push an account into the reservation queue for a username and record the reverse lookup.
-		fn push_username_reservation(
-			account: &T::AccountId,
-			username: &Username,
-		) -> Result<(), Error<T>> {
-			UsernameReservationQueue::<T>::try_mutate(username, |queue| -> Result<(), Error<T>> {
-				let vec = queue.get_or_insert_with(BoundedVec::default);
-				vec.try_push(ReservationQueueEntryOf::<T> {
-					account: account.clone(),
-					joined_at: T::Clock::now().as_secs(),
-				})
-				.map_err(|_| Error::<T>::QueueFull)?;
-				Ok(())
-			})?;
-			ReservationOf::<T>::insert(account, username);
-			Ok(())
-		}
-
-		/// Remove the entry at `pos` from the reservation queue for `username`, clean up
-		/// its `ReservationOf` reverse lookup, and clear the queue entirely when it
-		/// becomes empty. When the active holder (position 0) is removed the next entry
-		/// naturally becomes the new front
-		fn remove_username_reservation(username: &Username, pos: usize) -> Result<(), Error<T>> {
-			UsernameReservationQueue::<T>::try_mutate(username, |queue| -> Result<(), Error<T>> {
-				let vec = queue.as_mut().ok_or(Error::<T>::NotInQueue)?;
-				vec.get(pos).defensive_ok_or(Error::<T>::NotInQueue)?;
-				let entry = vec.remove(pos);
-				ReservationOf::<T>::remove(&entry.account);
-				if vec.is_empty() {
-					*queue = None;
-				}
-				Ok(())
-			})
-		}
 	}
 
 	impl<T: Config> ConsumerRegistrar<T::AccountId> for Pallet<T> {
@@ -1780,10 +1662,8 @@ pub mod pallet {
 		fn register_lite_consumer(
 			account: T::AccountId,
 			identifier_key: CommunicationIdentifier,
-			username: Username,
-			reserved_username: Option<Username>,
 		) -> Result<(), Error<T>> {
-			Self::register_lite_consumer_inner(account, identifier_key, username, reserved_username)
+			Self::register_lite_consumer_inner(account, identifier_key)
 		}
 	}
 }
