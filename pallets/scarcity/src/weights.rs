@@ -73,6 +73,9 @@ pub trait WeightInfo {
 	fn delete_collection() -> Weight;
 	fn claim_collection_ownership() -> Weight;
 	fn as_scarcity_pipeline() -> Weight;
+	fn set_delegate() -> Weight;
+	fn seize_feeless() -> Weight;
+	fn as_scarcity_delegate_pipeline() -> Weight;
 	fn migrate_location() -> Weight;
 	fn migrate_pledge() -> Weight;
 }
@@ -473,6 +476,39 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Minimum execution time: 37_023_000 picoseconds.
 		Weight::from_parts(38_834_000, 6202)
 			.saturating_add(T::DbWeight::get().reads(6_u64))
+			.saturating_add(T::DbWeight::get().writes(2_u64))
+	}
+	/// Not yet benchmarked: an upper bound above the values of `release`, which reads and writes
+	/// as much.
+	/// Storage: `Scarcity::Instances` (r:1 w:0)
+	/// Storage: `Scarcity::NftsByOwner` (r:1 w:1)
+	/// Storage: `Timestamp::Now` (r:1 w:0)
+	fn set_delegate() -> Weight {
+		Weight::from_parts(29_445_000, 6157)
+			.saturating_add(T::DbWeight::get().reads(4_u64))
+			.saturating_add(T::DbWeight::get().writes(4_u64))
+	}
+	/// Not yet benchmarked: an upper bound from the values of `seize`, which reads and writes
+	/// more.
+	/// Storage: `Scarcity::NftsByOwner` (r:1 w:1)
+	/// Storage: `Scarcity::ItemDefs` (r:1 w:0)
+	/// Storage: `Timestamp::Now` (r:1 w:0)
+	/// Storage: `Scarcity::Instances` (r:0 w:1)
+	fn seize_feeless() -> Weight {
+		Weight::from_parts(48_313_000, 6198)
+			.saturating_add(T::DbWeight::get().reads(6_u64))
+			.saturating_add(T::DbWeight::get().writes(5_u64))
+	}
+	/// Not yet benchmarked: an upper bound from the values of `as_scarcity_pipeline`, with one
+	/// more read for the instance's holder.
+	/// Storage: `Scarcity::Instances` (r:1 w:0)
+	/// Storage: `Scarcity::NftsByOwner` (r:2 w:1)
+	/// Storage: `Scarcity::ItemDefs` (r:1 w:0)
+	/// Storage: `Timestamp::Now` (r:1 w:0)
+	/// Storage: `Scarcity::Locked` (r:0 w:1)
+	fn as_scarcity_delegate_pipeline() -> Weight {
+		Weight::from_parts(38_834_000, 8679)
+			.saturating_add(T::DbWeight::get().reads(7_u64))
 			.saturating_add(T::DbWeight::get().writes(2_u64))
 	}
 	/// Storage: `Scarcity::Instances` (r:2 w:1)
@@ -898,6 +934,39 @@ impl WeightInfo for () {
 		// Minimum execution time: 37_023_000 picoseconds.
 		Weight::from_parts(38_834_000, 6202)
 			.saturating_add(RocksDbWeight::get().reads(6_u64))
+			.saturating_add(RocksDbWeight::get().writes(2_u64))
+	}
+	/// Not yet benchmarked: an upper bound above the values of `release`, which reads and writes
+	/// as much.
+	/// Storage: `Scarcity::Instances` (r:1 w:0)
+	/// Storage: `Scarcity::NftsByOwner` (r:1 w:1)
+	/// Storage: `Timestamp::Now` (r:1 w:0)
+	fn set_delegate() -> Weight {
+		Weight::from_parts(29_445_000, 6157)
+			.saturating_add(RocksDbWeight::get().reads(4_u64))
+			.saturating_add(RocksDbWeight::get().writes(4_u64))
+	}
+	/// Not yet benchmarked: an upper bound from the values of `seize`, which reads and writes
+	/// more.
+	/// Storage: `Scarcity::NftsByOwner` (r:1 w:1)
+	/// Storage: `Scarcity::ItemDefs` (r:1 w:0)
+	/// Storage: `Timestamp::Now` (r:1 w:0)
+	/// Storage: `Scarcity::Instances` (r:0 w:1)
+	fn seize_feeless() -> Weight {
+		Weight::from_parts(48_313_000, 6198)
+			.saturating_add(RocksDbWeight::get().reads(6_u64))
+			.saturating_add(RocksDbWeight::get().writes(5_u64))
+	}
+	/// Not yet benchmarked: an upper bound from the values of `as_scarcity_pipeline`, with one
+	/// more read for the instance's holder.
+	/// Storage: `Scarcity::Instances` (r:1 w:0)
+	/// Storage: `Scarcity::NftsByOwner` (r:2 w:1)
+	/// Storage: `Scarcity::ItemDefs` (r:1 w:0)
+	/// Storage: `Timestamp::Now` (r:1 w:0)
+	/// Storage: `Scarcity::Locked` (r:0 w:1)
+	fn as_scarcity_delegate_pipeline() -> Weight {
+		Weight::from_parts(38_834_000, 8679)
+			.saturating_add(RocksDbWeight::get().reads(7_u64))
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 	}
 	/// Storage: `Scarcity::Instances` (r:2 w:1)

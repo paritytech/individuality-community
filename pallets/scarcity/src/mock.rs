@@ -118,8 +118,22 @@ impl crate::Config for Test {
 	type OnPurseOccupied = RecordPurseOccupancy;
 	type MetadataPolicy = RejectReservedValue;
 	type ContractAccounts = MockContracts;
+	type DelegateSigners = MockDelegateSigners;
 	#[cfg(feature = "runtime-benchmarks")]
 	type BenchmarkHelper = ();
+}
+
+parameter_types! {
+	/// Pairs of a delegate account and another signer the mock accepts for it.
+	pub storage DelegateAliases: alloc::vec::Vec<(u64, u64)> = alloc::vec![];
+}
+
+/// Accepts the delegate account and the signers that [`DelegateAliases`] pairs with it.
+pub struct MockDelegateSigners;
+impl crate::DelegateSigners<u64> for MockDelegateSigners {
+	fn is_signer(delegate: &u64, signer: &u64) -> bool {
+		delegate == signer || DelegateAliases::get().contains(&(*delegate, *signer))
+	}
 }
 
 parameter_types! {

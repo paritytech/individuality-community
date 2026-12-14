@@ -54,7 +54,9 @@ pragma solidity ^0.8.30;
 /// the token and cannot revoke the pledge. The pledgee ends the pledge: @custom:function seize moves the token to an empty
 /// purse key or a contract the pledgee names, and @custom:function release gives it up. The
 /// collection owner's @custom:function forceTransfer and @custom:function forceBurn also end it.
-/// A token in a contract's custody cannot be pledged.
+/// A token in a contract's custody cannot be pledged. The pledgee can also name a delegate with
+/// @custom:function setDelegate, which then seizes the token fee-less with its own key until the
+/// pledge ends.
 /// A pledge is not an approval: @custom:function getApproved does not report it and the pledgee
 /// cannot call @custom:function transferFrom; read it with @custom:function pledgeOf.
 ///
@@ -65,14 +67,17 @@ pragma solidity ^0.8.30;
 ///
 /// After `until` the holder can move the token, and @custom:function forceTransfer clears a pledge
 /// at any time. In both cases the holder at that time can pledge the token to the same contract
-/// again. So the contract seizes or releases a token only before the time it checked `until`
-/// against, and only while @custom:function ownerOf returns the holder it credited.
-/// @custom:function ownerOf, @custom:function seize and @custom:function release revert for a
-/// burned token. @custom:function seize and @custom:function release also revert for a token with
-/// no pledge with effect for the caller. A call that acts on several tokens reverts as a whole
-/// when one of these calls reverts, unless it catches the revert. The contract seizes into its own
+/// again. So the contract seizes or releases a token, or names its delegate, only before the time
+/// it checked `until` against, and only while @custom:function ownerOf returns the holder it
+/// credited. @custom:function ownerOf, @custom:function seize, @custom:function release and
+/// @custom:function setDelegate revert for a burned token. @custom:function seize,
+/// @custom:function release and @custom:function setDelegate also revert for a token with no
+/// pledge with effect for the caller. A call that acts on several tokens reverts as a whole when
+/// one of these calls reverts, unless it catches the revert. The contract seizes into its own
 /// custody, because anyone can send a token to an empty purse key first and make a seize into that
-/// key revert.
+/// key revert. Or it names the recipient as delegate and leaves the seize to it, before `until`. A
+/// delegate's seize spends a feeless move, so such a contract counts a pledge only while
+/// @custom:function instanceInfo reports one left.
 /// @custom:reverts "unknown collection"
 /// @custom:reverts "this precompile does not accept value"
 /// @custom:reverts "illegal to call this pre-compile via delegate call"
@@ -120,8 +125,8 @@ interface IScarcityCollection {
     /// soulbound, and by @custom:function pledge.
     /// @dev A soulbound token stays locked. A pledged token unlocks when its pledgee or the
     /// collection owner ends the pledge, which emits @custom:emits Unlocked, or when the pledge
-    /// expires, which emits nothing. A native pledge emits nothing either, so @custom:function locked is the reliable
-    /// read.
+    /// expires or its delegate seizes the token, which emit nothing. A native pledge emits nothing
+    /// either, so @custom:function locked is the reliable read.
     /// @param tokenId The soulbound or pledged instance.
     event Locked(uint256 tokenId);
 
@@ -420,6 +425,24 @@ interface IScarcityCollection {
     /// @custom:reverts "instance state nonce exhausted"
     /// @custom:emits Unlocked
     function release(uint256 tokenId) external;
+
+    /// @notice Name `delegate` as the account that may seize `tokenId` fee-less, as its pledgee.
+    /// @dev This precompile's own function, not part of any ERC standard. The caller must hold a
+    /// pledge on the token with effect now. The delegate seizes with the native fee-less call its
+    /// own key signs, into an empty key or a contract it picks, until the pledge ends. That seize
+    /// spends one of the token's feeless moves and refills none. Like every native move it emits
+    /// no log, so no `Transfer` and no `Unlocked` announces it. No function reports the delegate.
+    /// The zero address removes the delegate. The delegate acts by its address, so the key of an
+    /// account that is unmapped when it is named still seizes. A contract cannot be the delegate,
+    /// because no contract signs the native call; the pledgee moves the token to a contract with
+    /// @custom:function seize. A game names the winner's stake key, so the winner's wallet takes
+    /// each prize into a fresh key without a fee.
+    /// @param tokenId The pledged instance.
+    /// @param delegate The account that may seize the instance, or the zero address for none.
+    /// @custom:reverts "unknown token"
+    /// @custom:reverts "caller holds no pledge on this token"
+    /// @custom:reverts "delegate is a contract: the delegate signs the native seize, which a contract cannot"
+    function setDelegate(uint256 tokenId, address delegate) external;
 
     /// @notice Define a new immutable item in this collection with shared metadata defaults.
     /// @dev This precompile's own function, not part of any ERC standard. Only the collection owner

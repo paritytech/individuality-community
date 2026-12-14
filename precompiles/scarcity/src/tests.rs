@@ -17,8 +17,15 @@
 use super::*;
 use crate::mock::*;
 
-use frame_support::{assert_ok, traits::Currency};
-use indiv_pallet_scarcity::{ContractNftCount, Instances, Location};
+use frame_support::{
+	assert_ok,
+	dispatch::{DispatchResultWithPostInfo, GetDispatchInfo},
+	traits::Currency,
+};
+use indiv_pallet_scarcity::{
+	extension::{AsScarcity, AsScarcityInfo, CustomInvalidity},
+	ContractNftCount, Instances, Location,
+};
 use pallet_revive::{
 	precompiles::alloy::{
 		primitives::Bytes,
@@ -27,7 +34,11 @@ use pallet_revive::{
 	sp_runtime::Weight,
 	ExecConfig, TransactionLimits,
 };
-use sp_runtime::AccountId32;
+use sp_runtime::{
+	traits::{DispatchTransaction, TransactionExtension, TxBaseImplication},
+	transaction_validity::{TransactionSource, TransactionValidityError},
+	AccountId32,
+};
 use IScarcityCollection::IScarcityCollectionCalls;
 use IScarcityFactory::IScarcityFactoryCalls;
 
@@ -2364,6 +2375,10 @@ fn all_collection_calls(
 			to: empty
 		}),
 		IScarcityCollectionCalls::release(IScarcityCollection::releaseCall { tokenId: token }),
+		IScarcityCollectionCalls::setDelegate(IScarcityCollection::setDelegateCall {
+			tokenId: token,
+			delegate: empty
+		}),
 		IScarcityCollectionCalls::defineItem(IScarcityCollection::defineItemCall {
 			soulbound: false,
 			keys: alloc::vec![],
@@ -3230,9 +3245,9 @@ fn collection_owner_deposit_reports_aggregate() {
 /// metadata and fails on any that starts trapping instead of reverting.
 #[test]
 fn mapped_scarcity_errors_are_exhaustive() {
-	// The ABI covers the pallet's whole owner, holder and pledgee surface, so every error variant
-	// is reachable.
-	const UNREACHABLE: [&str; 0] = [];
+	// The ABI covers the pallet's whole owner, holder and pledgee surface. Only the delegate's
+	// fee-less seize is native, so its refusal never reaches this precompile.
+	const UNREACHABLE: [&str; 1] = ["NotDelegate"];
 
 	let pallet_index = match DispatchError::from(indiv_pallet_scarcity::Error::<Test>::NoPermission)
 	{
@@ -3742,6 +3757,57 @@ impl PledgeWorld {
 	}
 }
 
+/// The extension that authorizes the delegate's seize of the instance that `holder` holds now.
+fn delegate_authorization(holder: &AccountId32) -> AsScarcity<Test> {
+	let nft = NftsByOwner::<Test>::get(holder).expect("the holder holds the instance");
+	AsScarcity::new(Some(AsScarcityInfo::AsDelegate {
+		instance: nft.instance,
+		state_nonce: nft.state_nonce,
+	}))
+}
+
+fn seize_feeless_call(to: AccountId32) -> RuntimeCall {
+	RuntimeCall::Scarcity(indiv_pallet_scarcity::Call::seize_feeless { to })
+}
+
+/// The answer of `AsScarcity` when `signer` submits the delegate's seize of the instance that
+/// `holder` holds into `to`.
+fn validate_delegate_seize(
+	signer: &AccountId32,
+	holder: &AccountId32,
+	to: AccountId32,
+) -> Result<(), TransactionValidityError> {
+	delegate_authorization(holder)
+		.validate(
+			RuntimeOrigin::signed(signer.clone()),
+			&seize_feeless_call(to),
+			&Default::default(),
+			0,
+			(),
+			&TxBaseImplication(()),
+			TransactionSource::External,
+		)
+		.map(|_| ())
+}
+
+/// Run the delegate's seize of the instance that `holder` holds into `to`, signed by `signer`,
+/// through validation, preparation, dispatch and post-dispatch of `AsScarcity`.
+fn seize_as_delegate(
+	signer: &AccountId32,
+	holder: &AccountId32,
+	to: AccountId32,
+) -> Result<DispatchResultWithPostInfo, TransactionValidityError> {
+	let call = seize_feeless_call(to);
+	let info = call.get_dispatch_info();
+	delegate_authorization(holder).dispatch_transaction(
+		RuntimeOrigin::signed(signer.clone()),
+		call,
+		&info,
+		0,
+		0,
+	)
+}
+
 #[test]
 fn pledge_of_reports_only_a_pledge_with_effect() {
 	new_test_ext().execute_with(|| {
@@ -3845,7 +3911,8 @@ fn the_holder_pledges_through_the_precompile() {
 			after.pledge,
 			Some(indiv_pallet_scarcity::Pledge {
 				pledgee: world.pledgee.clone(),
-				until: PLEDGE_UNTIL
+				until: PLEDGE_UNTIL,
+				delegate: None
 			})
 		);
 		assert_eq!(after.moves, before.moves, "a paid pledge spends no feeless move");
@@ -3971,6 +4038,45 @@ fn the_pledgee_releases_and_the_token_stays() {
 
 		let (empty, _) = purse(0xCC);
 		call_ok(&world.holder, world.target, world.transfer_from(empty.0.into()));
+	});
+}
+
+#[test]
+fn the_pledgee_names_and_removes_a_delegate() {
+	new_test_ext().execute_with(|| {
+		let world = PledgeWorld::new();
+		world.pledge_natively();
+		let (delegate_address, delegate) = purse(0xCD);
+		let name = |delegate: Address| {
+			IScarcityCollection::setDelegateCall { tokenId: world.token, delegate }.abi_encode()
+		};
+		let delegate_of = || {
+			NftsByOwner::<Test>::get(&world.holder)
+				.unwrap()
+				.pledge
+				.and_then(|pledge| pledge.delegate)
+		};
+
+		let named = name(delegate_address.0.into());
+		let unknown = IScarcityCollection::setDelegateCall {
+			tokenId: U256::from(world.instance + 1),
+			delegate: delegate_address.0.into(),
+		};
+		call_reverted_with(&world.pledgee, world.target, unknown.abi_encode(), ERR_UNKNOWN_TOKEN);
+		call_reverted_with(&world.alice, world.target, named.clone(), ERR_NOT_PLEDGEE);
+		call_reverted_with(&world.holder, world.target, named.clone(), ERR_NOT_PLEDGEE);
+		call_ok(&world.pledgee, world.target, named.clone());
+
+		assert_no_contract_event();
+		assert_eq!(delegate_of(), Some(delegate));
+		assert_eq!(world.pledge_of(), (world.pledgee_address, PLEDGE_UNTIL));
+		assert!(world.locked(), "a delegate leaves the token locked to its holder");
+
+		call_ok(&world.pledgee, world.target, name(Address::ZERO));
+		assert_eq!(delegate_of(), None, "the zero address removes the delegate");
+
+		MockNow::set(PLEDGE_UNTIL);
+		call_reverted_with(&world.pledgee, world.target, named, ERR_NOT_PLEDGEE);
 	});
 }
 
@@ -4118,10 +4224,44 @@ fn seize_charges_the_move_only_past_its_refusals() {
 	});
 }
 
-/// How a pledgee ends a pledge.
-enum PledgeEnd {
+/// `setDelegate` charges the pallet entry only for a caller that holds the pledge.
+///
+/// The mock prices the entry in proof size, so a charge moved ahead of the refusal or dropped
+/// fails the bound.
+#[test]
+fn set_delegate_charges_the_pallet_entry_only_past_its_refusal() {
+	new_test_ext().execute_with(|| {
+		let world = PledgeWorld::new();
+		world.pledge_natively();
+		let (delegate, _) = purse(0xCD);
+		let name = IScarcityCollection::setDelegateCall {
+			tokenId: world.token,
+			delegate: delegate.0.into(),
+		}
+		.abi_encode();
+		let weigh = |caller: &AccountId32, reverts: bool| {
+			let result = call_full(caller, world.target, name.clone());
+			assert_eq!(result.result.expect("call executes").did_revert(), reverts);
+			result.weight_consumed
+		};
+
+		let refused = weigh(&world.holder, true);
+		let named = weigh(&world.pledgee, false);
+
+		let entry = <() as indiv_pallet_scarcity::weights::WeightInfo>::set_delegate();
+		assert!(entry.proof_size() > 0, "the mock must price the entry");
+		assert!(
+			named.proof_size() >= refused.proof_size() + entry.proof_size(),
+			"only the pledgee pays the entry: named {named:?}, refused {refused:?}"
+		);
+	});
+}
+
+/// A call the pledgee makes on its pledge.
+enum PledgeeCall {
 	Seize,
 	Release,
+	SetDelegate,
 }
 
 /// A pledge to the address of an unmapped account stores the fallback account. The owner then
@@ -4129,7 +4269,7 @@ enum PledgeEnd {
 /// pledgee, because both accounts have the same address.
 #[test]
 fn a_pledgee_that_maps_its_account_after_the_pledge_keeps_it() {
-	for end in [PledgeEnd::Seize, PledgeEnd::Release] {
+	for call in [PledgeeCall::Seize, PledgeeCall::Release, PledgeeCall::SetDelegate] {
 		new_test_ext().execute_with(|| {
 			let world = PledgeWorld::new();
 			let late = id_to_account(7);
@@ -4157,12 +4297,12 @@ fn a_pledgee_that_maps_its_account_after_the_pledge_keeps_it() {
 				world.transfer_from(to_address),
 				ERR_PLEDGEE_TRANSFER,
 			);
-			match end {
-				PledgeEnd::Seize => {
+			match call {
+				PledgeeCall::Seize => {
 					call_ok(&late, world.target, world.seize(to_address));
 					assert_eq!(NftsByOwner::<Test>::get(&to).unwrap().instance, world.instance);
 				},
-				PledgeEnd::Release => {
+				PledgeeCall::Release => {
 					call_ok(
 						&late,
 						world.target,
@@ -4170,17 +4310,72 @@ fn a_pledgee_that_maps_its_account_after_the_pledge_keeps_it() {
 					);
 					assert_eq!(NftsByOwner::<Test>::get(&world.holder).unwrap().pledge, None);
 				},
+				PledgeeCall::SetDelegate => {
+					call_ok(
+						&late,
+						world.target,
+						IScarcityCollection::setDelegateCall {
+							tokenId: world.token,
+							delegate: to_address,
+						}
+						.abi_encode(),
+					);
+					let pledge = NftsByOwner::<Test>::get(&world.holder).unwrap().pledge.unwrap();
+					assert_eq!(pledge.delegate, Some(to));
+				},
 			}
 		});
 	}
 }
 
+/// `setDelegate` stores the account its address resolves to, and the key that has the address
+/// signs the seize, whether or not the stored account is its own.
+#[test]
+fn the_key_that_has_the_delegate_address_signs_the_seize() {
+	new_test_ext().execute_with(|| {
+		let world = PledgeWorld::new();
+		world.pledge_natively();
+		let name = |delegate: &AccountId32| {
+			let delegate = address_of::<Test>(delegate);
+			call_ok(
+				&world.pledgee,
+				world.target,
+				IScarcityCollection::setDelegateCall { tokenId: world.token, delegate }
+					.abi_encode(),
+			);
+			NftsByOwner::<Test>::get(&world.holder)
+				.unwrap()
+				.pledge
+				.unwrap()
+				.delegate
+				.unwrap()
+		};
+		let validate =
+			|signer: &AccountId32| validate_delegate_seize(signer, &world.holder, purse(0xCC).1);
+		let not_delegate = Err(CustomInvalidity::NotDelegate.into());
+
+		let mapped = id_to_account(8);
+		map_account(&mapped);
+		assert_eq!(name(&mapped), mapped, "a mapped key is stored as its own account");
+		assert_eq!(validate(&mapped), Ok(()));
+
+		let late = id_to_account(7);
+		assert_ne!(name(&late), late, "an unmapped key is stored as the fallback account");
+		assert_eq!(validate(&late), Ok(()));
+		assert_eq!(validate(&mapped), not_delegate, "the replaced delegate");
+		assert_eq!(validate(&world.alice), not_delegate, "a key with another address");
+
+		map_account(&late);
+		assert_eq!(validate(&late), Ok(()), "the key keeps the delegation once it is mapped");
+	});
+}
+
 /// A holder cannot pledge to its own address through the precompile. A native pledge to the
 /// fallback account of that address passes the pallet's check, and the holder still cannot seize
-/// or release it through the precompile.
+/// or release it or name its delegate through the precompile.
 #[test]
 fn a_holder_cannot_act_as_the_pledgee_of_its_own_address() {
-	for end in [PledgeEnd::Seize, PledgeEnd::Release] {
+	for call in [PledgeeCall::Seize, PledgeeCall::Release, PledgeeCall::SetDelegate] {
 		new_test_ext().execute_with(|| {
 			let world = PledgeWorld::new();
 			let holder = id_to_account(7);
@@ -4228,17 +4423,21 @@ fn a_holder_cannot_act_as_the_pledgee_of_its_own_address() {
 				"pledgeOf reports the holder's own address"
 			);
 			let (to_address, _) = purse(0xCC);
-			let input = match end {
-				PledgeEnd::Seize =>
-					IScarcityCollection::seizeCall { tokenId: token, to: to_address.0.into() }
-						.abi_encode(),
-				PledgeEnd::Release =>
+			let to: Address = to_address.0.into();
+			let input = match call {
+				PledgeeCall::Seize =>
+					IScarcityCollection::seizeCall { tokenId: token, to }.abi_encode(),
+				PledgeeCall::Release =>
 					IScarcityCollection::releaseCall { tokenId: token }.abi_encode(),
+				PledgeeCall::SetDelegate =>
+					IScarcityCollection::setDelegateCall { tokenId: token, delegate: to }
+						.abi_encode(),
 			};
 
 			call_reverted_with(&holder, world.target, input, ERR_NOT_PLEDGEE);
 
-			assert!(NftsByOwner::<Test>::get(&holder).unwrap().pledge.is_some());
+			let pledge = NftsByOwner::<Test>::get(&holder).unwrap().pledge.unwrap();
+			assert_eq!(pledge.delegate, None);
 		});
 	}
 }
@@ -4411,7 +4610,7 @@ mod guards {
 			// A tripwire, not a safety net: `all_collection_calls` already pins that every selector
 			// is driven, and a new mutator classified as a read leaves this count untouched. That
 			// one is caught by review or not at all.
-			assert_eq!(mutating, 23, "mutating arm count changed; update this test deliberately");
+			assert_eq!(mutating, 24, "mutating arm count changed; update this test deliberately");
 
 			let factory = run_precompile::<ScarcityFactory<Test, FACTORY_INDEX>, _>(
 				&mut ext,
@@ -4951,11 +5150,13 @@ mod evm_fixture {
 		interface IPledgeGame {
 			function join(uint256 tokenId) external;
 			function settle(uint256 winningToken) external;
+			function settleIntoCustody(uint256 winningToken) external;
 			function claimPrize(uint256 tokenId, address to) external;
 			function stakerOf(uint256 tokenId) external view returns (address staker);
 			function stakeCount() external view returns (uint256 count);
 			error NotPledgedHere();
 			error PledgeTooShort();
+			error NoFeelessMove();
 			error AlreadyJoined();
 			error Settled();
 			error NotOperator();
@@ -4978,7 +5179,9 @@ mod evm_fixture {
 	const GAME_NOW: u64 = 1_000;
 	/// The Unix second from which a round can no longer settle.
 	const GAME_DEADLINE: u64 = 1_500;
-	/// When the pledges the players make stop having effect, after the deadline.
+	/// `PledgeGame.CLAIM_WINDOW`: the seconds a stake's pledge must outlive the deadline.
+	const GAME_CLAIM_WINDOW: u64 = 300;
+	/// When the pledges the players make stop having effect, after the claim window.
 	const GAME_PLEDGE_UNTIL: u64 = 2_000;
 
 	fn pledge_game_codes() -> [(&'static str, Vec<u8>); 2] {
@@ -4997,6 +5200,8 @@ mod evm_fixture {
 		alice: AccountId32,
 		game: H160,
 		game_account: AccountId32,
+		collection: CollectionId,
+		item: indiv_pallet_scarcity::ItemIndex,
 		target: H160,
 		players: [Player; 2],
 	}
@@ -5016,7 +5221,23 @@ mod evm_fixture {
 				Player { address, account, token: U256::from(instance) }
 			});
 			let game_account = account_of::<Test>(&alloy_address(game));
-			Self { alice, game, game_account, target: collection_address(collection), players }
+			let target = collection_address(collection);
+			Self { alice, game, game_account, collection, item, target, players }
+		}
+
+		/// Mint a token of the round's collection to the native key `account`, which the mint
+		/// registers.
+		fn native_player(&self, account: AccountId32) -> Player {
+			let instance = indiv_pallet_scarcity::Pallet::<Test>::do_mint(
+				self.alice.clone(),
+				self.collection,
+				self.item,
+				account.clone(),
+				alloc::vec![],
+			)
+			.unwrap();
+			let address = <Test as pallet_revive::Config>::AddressMapper::to_address(&account);
+			Player { address, account, token: U256::from(instance) }
 		}
 
 		/// Pledge `player`'s token natively, as `AsScarcity` dispatches it: the record leaves the
@@ -5050,6 +5271,30 @@ mod evm_fixture {
 			)
 		}
 
+		fn settle_into_custody(
+			&self,
+			caller: &AccountId32,
+			winner: U256,
+		) -> pallet_revive::ExecReturnValue {
+			call_precompile(
+				caller,
+				self.game,
+				IPledgeGame::settleIntoCustodyCall { winningToken: winner }.abi_encode(),
+			)
+		}
+
+		/// Try both ways to settle, for a round that both refuse.
+		fn settlements(
+			&self,
+			caller: &AccountId32,
+			winner: U256,
+		) -> [(&'static str, pallet_revive::ExecReturnValue); 2] {
+			[
+				("settle", self.settle(caller, winner)),
+				("settleIntoCustody", self.settle_into_custody(caller, winner)),
+			]
+		}
+
 		fn claim_prize(
 			&self,
 			caller: &AccountId32,
@@ -5079,8 +5324,131 @@ mod evm_fixture {
 		assert_eq!(output.data.get(..4), Some(&selector[..]), "{case}: wrong revert {output:?}");
 	}
 
-	/// Settling releases the winner's stake and seizes the loser's into the game contract, and
-	/// only the winner moves it out.
+	/// `setDelegate` refuses a contract, which cannot sign the native seize.
+	#[test]
+	fn set_delegate_refuses_a_contract() {
+		new_test_ext().execute_with(|| {
+			// Deployed first: the balances of the pledge world saturate the total issuance, and an
+			// instantiation then overflows.
+			let alice = id_to_account(1);
+			map_account(&alice);
+			let vault = deploy(&alice, fixture_code("TokenVault"));
+			let world = PledgeWorld::new();
+			world.pledge_natively();
+
+			call_reverted_with(
+				&world.pledgee,
+				world.target,
+				IScarcityCollection::setDelegateCall {
+					tokenId: world.token,
+					delegate: alloy_address(vault),
+				}
+				.abi_encode(),
+				ERR_CONTRACT_DELEGATE,
+			);
+
+			let pledge = NftsByOwner::<Test>::get(&world.holder).unwrap().pledge.unwrap();
+			assert_eq!(pledge.delegate, None);
+		});
+	}
+
+	/// Two players pledge and join, settling releases the winner's stake and names the winner's
+	/// stake key the delegate of the loser's, and the winner seizes it fee-less into a fresh key.
+	#[test]
+	fn a_round_settles_on_pledges() {
+		for (compiler, code) in pledge_game_codes() {
+			new_test_ext().execute_with(|| {
+				let game = Game::new(code);
+				let [winner, loser] = &game.players;
+				for player in &game.players {
+					game.pledge_to_game(player);
+					assert!(!game.join(&game.alice, player.token).did_revert(), "{compiler}");
+				}
+				let (_, prize) = purse(0xC1);
+
+				assert_custom_error(
+					&game.settle(&winner.account, winner.token),
+					IPledgeGame::NotOperator::SELECTOR,
+					compiler,
+				);
+				let settled = game.settle(&game.alice, winner.token);
+				assert!(!settled.did_revert(), "{compiler}: {settled:?}");
+
+				let kept = NftsByOwner::<Test>::get(&winner.account).expect("the winner keeps");
+				assert_eq!(U256::from(kept.instance), winner.token, "{compiler}");
+				assert_eq!(kept.pledge, None, "{compiler}: the winner's stake is released");
+				let staked = NftsByOwner::<Test>::get(&loser.account).expect("the loser holds");
+				let pledge = staked.pledge.clone().expect("the loser's pledge stands");
+				assert_eq!(pledge.pledgee, game.game_account, "{compiler}");
+				assert_eq!(
+					pledge.delegate.as_ref(),
+					Some(&winner.account),
+					"{compiler}: the winner's stake key is the delegate"
+				);
+
+				assert_ok!(seize_as_delegate(&winner.account, &loser.account, prize.clone())
+					.expect("the winner's seize is valid"));
+
+				let moved = NftsByOwner::<Test>::get(&prize).expect("the prize key holds a token");
+				assert_eq!(U256::from(moved.instance), loser.token, "{compiler}");
+				assert_eq!(moved.pledge, None, "{compiler}");
+				assert_eq!(moved.moves, staked.moves + 1, "{compiler}: the seize spends a move");
+				assert!(NftsByOwner::<Test>::get(&loser.account).is_none(), "{compiler}");
+
+				assert_custom_error(
+					&game.settle(&game.alice, winner.token),
+					IPledgeGame::Settled::SELECTOR,
+					compiler,
+				);
+			});
+		}
+	}
+
+	/// A winner whose stake key lost its registration to a reap still seizes: `settle` names the
+	/// fallback account of the key's address, and the key signs for it.
+	#[test]
+	fn a_winner_whose_stake_key_was_reaped_still_seizes() {
+		for (compiler, code) in pledge_game_codes() {
+			new_test_ext().execute_with(|| {
+				let game = Game::new(code);
+				let [_, loser] = &game.players;
+				let winner = game.native_player(id_to_account(10));
+				for player in [&winner, loser] {
+					game.pledge_to_game(player);
+					assert!(!game.join(&game.alice, player.token).did_revert(), "{compiler}");
+				}
+				// The key receives funds and spends them all, and the reap removes its
+				// registration.
+				Balances::make_free_balance_be(&winner.account, 1_000_000);
+				Balances::make_free_balance_be(&winner.account, 0);
+				assert!(!<Test as pallet_revive::Config>::AddressMapper::is_mapped(
+					&winner.account
+				));
+
+				let settled = game.settle(&game.alice, winner.token);
+				assert!(!settled.did_revert(), "{compiler}: {settled:?}");
+				let staked = NftsByOwner::<Test>::get(&loser.account).expect("the loser holds");
+				let delegate = staked.pledge.and_then(|pledge| pledge.delegate);
+				assert_ne!(
+					delegate,
+					Some(winner.account.clone()),
+					"{compiler}: the pledge stores the fallback account"
+				);
+
+				let (_, prize) = purse(0xC1);
+				assert_ok!(seize_as_delegate(&winner.account, &loser.account, prize.clone())
+					.expect("the winner's key signs for the fallback account"));
+				assert_eq!(
+					NftsByOwner::<Test>::get(&prize).map(|nft| U256::from(nft.instance)),
+					Some(loser.token),
+					"{compiler}"
+				);
+			});
+		}
+	}
+
+	/// Settling into custody releases the winner's stake and seizes the loser's into the game
+	/// contract, and only the winner moves it out.
 	#[test]
 	fn a_round_settles_into_the_game_contract() {
 		for (compiler, code) in pledge_game_codes() {
@@ -5093,14 +5461,14 @@ mod evm_fixture {
 				}
 
 				assert_custom_error(
-					&game.settle(&winner.account, winner.token),
+					&game.settle_into_custody(&winner.account, winner.token),
 					IPledgeGame::NotOperator::SELECTOR,
 					compiler,
 				);
-				let settled = game.settle(&game.alice, winner.token);
+				let settled = game.settle_into_custody(&game.alice, winner.token);
 				assert!(!settled.did_revert(), "{compiler}: {settled:?}");
 				assert_custom_error(
-					&game.settle(&game.alice, winner.token),
+					&game.settle_into_custody(&game.alice, winner.token),
 					IPledgeGame::Settled::SELECTOR,
 					compiler,
 				);
@@ -5129,8 +5497,9 @@ mod evm_fixture {
 		}
 	}
 
-	/// From the deadline on, settling fails although every pledge still has effect. A later pledge
-	/// could belong to a new holder, so the round acts only on the pledges `join` counted.
+	/// From the deadline on, settling fails in both ways although every pledge still has effect. A
+	/// later pledge could belong to a new holder, so the round acts only on the pledges `join`
+	/// counted.
 	#[test]
 	fn a_round_does_not_settle_from_its_deadline_on() {
 		for (compiler, code) in pledge_game_codes() {
@@ -5143,11 +5512,13 @@ mod evm_fixture {
 				}
 				MockNow::set(GAME_DEADLINE);
 
-				assert_custom_error(
-					&game.settle(&game.alice, winner.token),
-					IPledgeGame::PastDeadline::SELECTOR,
-					compiler,
-				);
+				for (way, late) in game.settlements(&game.alice, winner.token) {
+					assert_custom_error(
+						&late,
+						IPledgeGame::PastDeadline::SELECTOR,
+						&alloc::format!("{compiler}: {way}"),
+					);
+				}
 				let kept = NftsByOwner::<Test>::get(&loser.account).expect("the loser keeps");
 				assert_eq!(U256::from(kept.instance), loser.token, "{compiler}");
 				assert!(
@@ -5158,9 +5529,10 @@ mod evm_fixture {
 		}
 	}
 
-	/// A `forceTransfer` moves a stake to a new holder, who pledges it to the round again. `settle`
-	/// reverts with `StakeMoved`, whether the stake wins or loses, because the stake no longer has
-	/// the holder `join` credited.
+	/// A `forceTransfer` moves a stake to a new holder, who pledges it to the round again. Both
+	/// settlements revert with `StakeMoved`, whether the stake wins or loses, because the stake no
+	/// longer has the holder `join` credited. They revert as a whole, so the other stake stays
+	/// pledged.
 	#[test]
 	fn a_round_does_not_settle_a_stake_that_a_force_move_moved_to_a_new_holder() {
 		for (compiler, code) in pledge_game_codes() {
@@ -5187,14 +5559,22 @@ mod evm_fixture {
 					game.pledge_to_game(&new_holder);
 
 					let case = alloc::format!("{compiler}: stake {moved} moved");
-					assert_custom_error(
-						&game.settle(&game.alice, winner.token),
-						IPledgeGame::StakeMoved::SELECTOR,
-						&case,
-					);
+					for (way, refused) in game.settlements(&game.alice, winner.token) {
+						assert_custom_error(
+							&refused,
+							IPledgeGame::StakeMoved::SELECTOR,
+							&alloc::format!("{case}: {way}"),
+						);
+					}
 					let kept = NftsByOwner::<Test>::get(&new_holder.account)
 						.expect("the new holder keeps the stake");
 					assert_eq!(U256::from(kept.instance), stake, "{case}");
+					assert_eq!(kept.pledge.and_then(|pledge| pledge.delegate), None, "{case}");
+					let other = &game.players[1 - moved];
+					let pledge = NftsByOwner::<Test>::get(&other.account)
+						.and_then(|nft| nft.pledge)
+						.expect("the other stake stays pledged");
+					assert_eq!(pledge.delegate, None, "{case}");
 				});
 			}
 		}
@@ -5225,7 +5605,7 @@ mod evm_fixture {
 		}
 	}
 
-	/// `join` counts only a pledge that names the round and outlives its deadline.
+	/// `join` counts only a pledge that names the round and outlives its claim window.
 	#[test]
 	fn join_refuses_a_pledge_that_does_not_bind_the_token_to_the_round() {
 		for (compiler, code) in pledge_game_codes() {
@@ -5244,12 +5624,70 @@ mod evm_fixture {
 					IPledgeGame::NotPledgedHere::SELECTOR,
 					&alloc::format!("{compiler}: a token pledged elsewhere"),
 				);
-				game.pledge_natively(second, game.game_account.clone(), GAME_DEADLINE);
+				let window_end = GAME_DEADLINE + GAME_CLAIM_WINDOW;
+				game.pledge_natively(second, game.game_account.clone(), window_end);
 				assert_custom_error(
 					&game.join(&game.alice, second.token),
 					IPledgeGame::PledgeTooShort::SELECTOR,
-					&alloc::format!("{compiler}: a pledge that ends at the deadline"),
+					&alloc::format!("{compiler}: a pledge that ends with the claim window"),
 				);
+			});
+		}
+	}
+
+	/// The shortest pledge `join` accepts leaves the winner the whole claim window after a settle
+	/// in the last second before the deadline.
+	#[test]
+	fn the_shortest_stake_leaves_the_winner_the_claim_window() {
+		for (compiler, code) in pledge_game_codes() {
+			new_test_ext().execute_with(|| {
+				let game = Game::new(code);
+				let [winner, loser] = &game.players;
+				let window_end = GAME_DEADLINE + GAME_CLAIM_WINDOW;
+				game.pledge_to_game(winner);
+				game.pledge_natively(loser, game.game_account.clone(), window_end + 1);
+				for player in &game.players {
+					assert!(!game.join(&game.alice, player.token).did_revert(), "{compiler}");
+				}
+
+				MockNow::set(GAME_DEADLINE - 1);
+				let settled = game.settle(&game.alice, winner.token);
+				assert!(!settled.did_revert(), "{compiler}: {settled:?}");
+
+				MockNow::set(window_end);
+				let (_, prize) = purse(0xC1);
+				assert_eq!(
+					validate_delegate_seize(&winner.account, &loser.account, prize),
+					Ok(()),
+					"{compiler}"
+				);
+			});
+		}
+	}
+
+	/// `join` refuses a stake whose pledge spent its last feeless move, which the winner's seize
+	/// needs.
+	#[test]
+	fn join_refuses_a_stake_without_a_feeless_move() {
+		for (compiler, code) in pledge_game_codes() {
+			new_test_ext().execute_with(|| {
+				let game = Game::new(code);
+				let [spent, fresh] = &game.players;
+				let maximum_moves: u16 =
+					<Test as indiv_pallet_scarcity::Config>::MaximumMoves::get();
+				NftsByOwner::<Test>::mutate(&spent.account, |nft| {
+					nft.as_mut().expect("the player holds a token").moves = maximum_moves - 1;
+				});
+				for player in &game.players {
+					game.pledge_to_game(player);
+				}
+
+				assert_custom_error(
+					&game.join(&game.alice, spent.token),
+					IPledgeGame::NoFeelessMove::SELECTOR,
+					compiler,
+				);
+				assert!(!game.join(&game.alice, fresh.token).did_revert(), "{compiler}");
 			});
 		}
 	}
@@ -5268,11 +5706,13 @@ mod evm_fixture {
 				}
 				MockNow::set(GAME_PLEDGE_UNTIL);
 
-				assert_custom_error(
-					&game.settle(&game.alice, first.token),
-					IPledgeGame::PastDeadline::SELECTOR,
-					compiler,
-				);
+				for (way, late) in game.settlements(&game.alice, first.token) {
+					assert_custom_error(
+						&late,
+						IPledgeGame::PastDeadline::SELECTOR,
+						&alloc::format!("{compiler}: {way}"),
+					);
+				}
 				assert_eq!(
 					NftsByOwner::<Test>::get(&second.account).map(|nft| U256::from(nft.instance)),
 					Some(second.token),
@@ -5291,6 +5731,31 @@ mod evm_fixture {
 					.abi_encode(),
 				);
 				assert!(NftsByOwner::<Test>::contains_key(&to), "{compiler}");
+			});
+		}
+	}
+
+	/// `settle` names the winner on every other stake, before and after the winning one.
+	#[test]
+	fn settle_names_the_winner_on_every_other_stake() {
+		for (compiler, code) in pledge_game_codes() {
+			new_test_ext().execute_with(|| {
+				let game = Game::new(code);
+				let [first, winner] = &game.players;
+				let last = game.native_player(id_to_account(10));
+				for player in [first, winner, &last] {
+					game.pledge_to_game(player);
+					assert!(!game.join(&game.alice, player.token).did_revert(), "{compiler}");
+				}
+
+				let settled = game.settle(&game.alice, winner.token);
+				assert!(!settled.did_revert(), "{compiler}: {settled:?}");
+
+				for loser in [first, &last] {
+					let staked = NftsByOwner::<Test>::get(&loser.account).expect("the loser holds");
+					let delegate = staked.pledge.and_then(|pledge| pledge.delegate);
+					assert_eq!(delegate, Some(winner.account.clone()), "{compiler}");
+				}
 			});
 		}
 	}
