@@ -30,26 +30,30 @@ import "../../scarcity/sol/IScarcityCollection.sol";
 ///   seizes each prize fee-less into a fresh key, so it names no keys in advance.
 /// - `settleIntoCustody` seizes each other stake into this contract, which holds any number, and
 ///   the winner takes each prize out with `claimPrize`. The winner names no keys in advance.
+/// The contract does not seize into a key, because anyone can send a token to an empty key first
+/// and make the whole settlement revert.
 /// The contract follows the rules `IScarcityCollection` sets for contracts that take pledges:
 /// - `join` counts a token only when the pledge names this contract and outlives `deadline` by
 ///   more than `CLAIM_WINDOW`.
 /// - `join` counts a token only while it has a feeless move left, which the winner's seize spends.
 /// - `join` credits `ownerOf`, never `msg.sender`, so a front-run `join` credits the holder.
-/// - Settlement runs while every pledge still has effect, or it reverts as a whole. After `settle`,
-///   the winner seizes before the pledges expire, or the losers keep their stakes. A round settled
-///   by `deadline` leaves the winner `CLAIM_WINDOW` to seize.
+/// - `settle` and `settleIntoCustody` run only before `deadline` and check that each stake still
+///   has its credited holder, so every stake they act on is pledged here by the holder `join`
+///   credited. A settlement reverts as a whole.
+/// - After `settle`, the winner has at least `CLAIM_WINDOW` to seize. The losers keep the stakes
+///   it does not seize before the pledges expire.
 /// A fixture: it accepts one collection, fixed at deployment, and keeps no other record.
 /// @custom:security-contact admin@parity.io
 contract PledgeGame {
     /// @notice The most stakes one round holds, which bounds `settle`.
     uint256 public constant MAX_STAKES = 8;
-    /// @notice The seconds the winner has to seize the prizes of a round settled at `deadline`.
+    /// @notice The shortest time in seconds the winner has to seize the prizes after `settle`.
     uint64 public constant CLAIM_WINDOW = 5 minutes;
 
     /// @notice The collection whose tokens this round takes.
     IScarcityCollection public immutable collection;
-    /// @notice The Unix second by which the round settles. A stake's pledge must outlive it by
-    /// more than `CLAIM_WINDOW`.
+    /// @notice The Unix second from which the round can no longer settle. A stake's pledge must
+    /// outlive it by more than `CLAIM_WINDOW`.
     uint64 public immutable deadline;
     /// @notice The account that settles the round.
     address public immutable operator;
@@ -79,11 +83,15 @@ contract PledgeGame {
     error NotOperator();
     /// @notice The winning token is not a stake of this round.
     error UnknownStake();
+    /// @notice The round can no longer settle, because the time has reached `deadline`.
+    error PastDeadline();
+    /// @notice A stake no longer has the holder it was credited to.
+    error StakeMoved();
     /// @notice Only the winner of a round settled into custody may claim a prize.
     error NotWinner();
 
     /// @param collection_ The collection whose tokens this round takes.
-    /// @param deadline_ The Unix second by which the round settles.
+    /// @param deadline_ The Unix second from which the round can no longer settle.
     constructor(address collection_, uint64 deadline_) {
         collection = IScarcityCollection(collection_);
         deadline = deadline_;
@@ -113,16 +121,19 @@ contract PledgeGame {
     /// @dev The winner's key holds its own stake, so it cannot receive a prize. As delegate it
     /// seizes each prize into a fresh key with the native fee-less call, while the pledges last.
     /// Reverts for a winner that is a contract, which cannot sign that call; `settleIntoCustody`
-    /// serves such a winner.
+    /// serves such a winner. `settle` makes the checks of `settleIntoCustody`, for the same
+    /// reasons.
     /// @param winningToken The stake whose holder wins.
     function settle(uint256 winningToken) external {
         if (msg.sender != operator) revert NotOperator();
         if (settled) revert Settled();
+        if (block.timestamp >= deadline) revert PastDeadline();
         address staker = stakerOf[winningToken];
         if (staker == address(0)) revert UnknownStake();
         settled = true;
         for (uint256 i; i < stakes.length; ++i) {
             uint256 token = stakes[i];
+            if (collection.ownerOf(token) != stakerOf[token]) revert StakeMoved();
             if (token == winningToken) {
                 collection.release(token);
             } else {
@@ -133,17 +144,22 @@ contract PledgeGame {
 
     /// @notice Release the winner's stake and seize every other stake into this contract.
     /// @dev Each loser's stake moves through `seize` with this contract as the destination, so it
-    /// lands in the contract's custody next to the others.
+    /// lands in the contract's custody next to the others. Every pledge that `join` counted
+    /// outlives `deadline`, so no counted pledge lapses before the settlement runs. A
+    /// `forceTransfer` by the collection owner can move a stake to a new holder, who can then
+    /// pledge it here again. So the settlement checks `ownerOf` against the credited holder.
     /// @param winningToken The stake whose holder wins.
     function settleIntoCustody(uint256 winningToken) external {
         if (msg.sender != operator) revert NotOperator();
         if (settled) revert Settled();
+        if (block.timestamp >= deadline) revert PastDeadline();
         address staker = stakerOf[winningToken];
         if (staker == address(0)) revert UnknownStake();
         settled = true;
         winner = staker;
         for (uint256 i; i < stakes.length; ++i) {
             uint256 token = stakes[i];
+            if (collection.ownerOf(token) != stakerOf[token]) revert StakeMoved();
             if (token == winningToken) {
                 collection.release(token);
             } else {
