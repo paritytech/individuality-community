@@ -25,7 +25,9 @@ use indiv_precompile_support::test_helpers::{
 };
 use sp_runtime::{traits::Identity, AccountId32, BuildStorage};
 
-pub use indiv_precompile_support::test_helpers::{id_to_account, MockNow, MockUnixTime};
+pub use indiv_precompile_support::test_helpers::{
+	id_to_account, MockNow, MockReviveTime, MockUnixTime,
+};
 
 type Block = frame_system::mocking::MockBlock<Test>;
 
@@ -86,6 +88,7 @@ impl indiv_pallet_scarcity::Config for Test {
 	type LockPeriod = ConstU64<60>;
 	type MaxTransferPriority = ConstU64<1_000_000>;
 	type MaximumMoves = ConstU16<16>;
+	type MaxPledgeDuration = ConstU64<3_600>;
 	// Nothing in this mock keys state by a collection or its owner, so neither deletion nor a
 	// handover needs a cleanup hook.
 	type OnCollectionDeleted = ();
@@ -108,6 +111,7 @@ impl pallet_revive::Config for Test {
 		(ScarcityCollection<Self, COLLECTION_PREFIX>, ScarcityFactory<Self, FACTORY_INDEX>);
 	type UploadOrigin = frame_system::EnsureSigned<AccountId32>;
 	type InstantiateOrigin = frame_system::EnsureSigned<AccountId32>;
+	type Time = MockReviveTime;
 }
 
 /// The per-collection precompile address of `collection` under [`COLLECTION_PREFIX`].

@@ -48,6 +48,10 @@ runs:
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
         shared-key: individuality-cache-e2e-runtime-wasm
+        # Save only on main. Pull requests would otherwise save caches that only they
+        # can restore, and once all caches in the repository exceed GitHub's 10 GB limit,
+        # main's cache, which every pull request restores, could be evicted.
+        save-if: ${{ github.ref == 'refs/heads/main' }}
 
     # A build from source carries whatever is committed, which can be BEHIND the
     # deployed networks: a release bumps the value on main, so a branch cut before
