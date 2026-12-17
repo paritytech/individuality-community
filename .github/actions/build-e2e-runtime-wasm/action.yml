@@ -14,10 +14,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install updates and protobuf-compiler
-      run: sudo apt update && sudo apt install --assume-yes cmake protobuf-compiler build-essential clang
-      shell: bash
-
     - name: Load common env file
       run: cat .github/env >> "$GITHUB_ENV"
       shell: bash
