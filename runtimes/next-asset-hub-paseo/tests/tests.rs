@@ -28,6 +28,7 @@ use assets_common::local_and_foreign_assets::ForeignAssetReserveData;
 use codec::{Decode, Encode};
 use frame_support::{
 	assert_err, assert_ok,
+	genesis_builder_helper::build_state,
 	traits::{
 		fungible::Inspect as FungibleInspect,
 		fungibles::{
@@ -38,7 +39,7 @@ use frame_support::{
 	weights::Weight,
 };
 use next_asset_hub_paseo_runtime::{
-	genesis_config_presets::EXTERNAL_ASSET_ID,
+	genesis_config_presets::{self, EXTERNAL_ASSET_ID},
 	xcm_config::{
 		bridging, Barrier, CheckingAccount, DotLocation, ExternalAssetLocation,
 		LocationToAccountId, RelayChainLocation, StakingPot, TrustBackedAssetsPalletLocation,
@@ -47,9 +48,9 @@ use next_asset_hub_paseo_runtime::{
 	AllPalletsWithoutSystem, AssetConversion, AssetDeposit, Assets, Balances, Block, Executive,
 	ExistentialDeposit, ForeignAssets, ForeignAssetsInstance, GenericUncheckedExtrinsic,
 	MetadataDepositBase, MetadataDepositPerByte, ParachainSystem, PolkadotXcm, PoolAssets, Runtime,
-	RuntimeCall, RuntimeEvent, RuntimeOrigin, SessionKeys, System, ToKusamaXcmRouterInstance,
-	TrustBackedAssetsInstance, TxExtensionOtherVersions, TxExtensionV1, UncheckedExtrinsic,
-	XcmpQueue, INDIVIDUALITY_EXTENSION_VERSION, SLOT_DURATION,
+	RuntimeCall, RuntimeEvent, RuntimeGenesisConfig, RuntimeOrigin, SessionKeys, System,
+	ToKusamaXcmRouterInstance, TrustBackedAssetsInstance, TxExtensionOtherVersions, TxExtensionV1,
+	UncheckedExtrinsic, XcmpQueue, INDIVIDUALITY_EXTENSION_VERSION, SLOT_DURATION,
 };
 use parachains_common::{AccountId, AssetIdForTrustBackedAssets, AuraId, Balance};
 use paseo_runtime_constants::system_parachain::ASSET_HUB_ID;
@@ -1275,13 +1276,52 @@ fn governance_authorize_upgrade_works() {
 	>(GovernanceOrigin::Location(RelayChainLocation::get())));
 }
 
+/// `pallet_xcm`'s trap account migration funds the trap account and keeps old traps claimable.
+#[test]
+fn pallet_xcm_trap_account_migration_works() {
+	parachains_runtimes_test_utils::test_cases::pallet_xcm_trap_account_migration_works::<Runtime>(
+		collator_session_keys(),
+		ASSET_HUB_ID,
+	)
+}
+
+fn merge(base: &mut serde_json::Value, patch: serde_json::Value) {
+	match (base, patch) {
+		(serde_json::Value::Object(base), serde_json::Value::Object(patch)) =>
+			for (k, v) in patch {
+				merge(base.entry(k).or_insert(serde_json::Value::Null), v);
+			},
+		(base, patch) => *base = patch,
+	}
+}
+
+/// `pallet_xcm` requires the trap account to hold the existential deposit before it traps or
+/// claims assets.
+#[test]
+fn genesis_presets_endow_the_xcm_trap_account() {
+	for preset in genesis_config_presets::preset_names() {
+		sp_io::TestExternalities::default().execute_with(|| {
+			let patch = genesis_config_presets::get_preset(&preset).expect("preset exists");
+			let mut config = serde_json::to_value(RuntimeGenesisConfig::default())
+				.expect("the default genesis config serializes");
+			merge(&mut config, serde_json::from_slice(&patch).expect("preset is valid json"));
+
+			build_state::<RuntimeGenesisConfig>(
+				serde_json::to_vec(&config).expect("the genesis config serializes"),
+			)
+			.unwrap_or_else(|e| panic!("preset {preset:?} builds: {e}"));
+			assert_ok!(PolkadotXcm::try_state_trap_account());
+		});
+	}
+}
+
 mod dap {
 	use codec::{Decode, Encode};
 	use frame_support::{
 		assert_ok,
 		traits::{
 			fungible::{Inspect, Mutate},
-			Get, OnIdle, SignedTransactionBuilder,
+			Get, GetStorageVersion, OnIdle, SignedTransactionBuilder,
 		},
 		weights::Weight,
 	};
@@ -1418,6 +1458,11 @@ mod dap {
 			.with_para_id(ASSET_HUB_ID.into())
 			.build()
 			.execute_with(|| {
+				// Put the in-code storage version of revive, as the genesis of a chain does.
+				// Otherwise the storage version stays at 0 and revive refuses calls below its
+				// in-code storage version.
+				pallet_revive::Pallet::<Runtime>::in_code_storage_version()
+					.put::<pallet_revive::Pallet<Runtime>>();
 				let nonce_before = System::account_nonce(&account);
 				let remark = RuntimeCall::System(frame_system::Call::remark {
 					remark: b"signed ethereum transaction".to_vec(),

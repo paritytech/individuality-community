@@ -2679,20 +2679,6 @@ impl<T: frame_system::Config> pallet_revive::WeightInfo for WeightInfo<T> {
 			.saturating_add(T::DbWeight::get().reads(3))
 			.saturating_add(Weight::from_parts(0, 1).saturating_mul(n.into()))
 	}
-	/// Storage: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d2060e99e5378e562537cf3bc983e17b91` (r:2 w:1)
-	/// Proof: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d2060e99e5378e562537cf3bc983e17b91` (r:2 w:1)
-	/// Storage: `Revive::AccountInfoOf` (r:0 w:1)
-	/// Proof: `Revive::AccountInfoOf` (`max_values`: None, `max_size`: Some(301), added: 2776, mode: `MaxEncodedLen`)
-	fn v1_migration_step() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `136`
-		//  Estimated: `6076`
-		// Minimum execution time: 13_204_000 picoseconds.
-		Weight::from_parts(14_247_000, 0)
-			.saturating_add(Weight::from_parts(0, 6076))
-			.saturating_add(T::DbWeight::get().reads(2))
-			.saturating_add(T::DbWeight::get().writes(2))
-	}
 	/// Storage: `System::Account` (r:1 w:1)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
 	/// Storage: `Revive::CodeInfoOf` (r:2 w:1)
@@ -2724,42 +2710,6 @@ impl<T: frame_system::Config> pallet_revive::WeightInfo for WeightInfo<T> {
 			.saturating_add(Weight::from_parts(0, 6196))
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(3))
-	}
-	/// Storage: `Revive::CodeInfoOf` (r:2 w:0)
-	/// Proof: `Revive::CodeInfoOf` (`max_values`: None, `max_size`: Some(97), added: 2572, mode: `MaxEncodedLen`)
-	/// Storage: `Revive::NativeDepositOf` (r:1 w:1)
-	/// Proof: `Revive::NativeDepositOf` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
-	fn v4_code_upload_step() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `206`
-		//  Estimated: `6134`
-		// Minimum execution time: 16_286_000 picoseconds.
-		Weight::from_parts(17_339_000, 0)
-			.saturating_add(Weight::from_parts(0, 6134))
-			.saturating_add(T::DbWeight::get().reads(3))
-			.saturating_add(T::DbWeight::get().writes(1))
-	}
-	/// Storage: `Revive::AccountInfoOf` (r:2 w:0)
-	/// Proof: `Revive::AccountInfoOf` (`max_values`: None, `max_size`: Some(301), added: 2776, mode: `MaxEncodedLen`)
-	/// Storage: `Revive::OriginalAccount` (r:1 w:0)
-	/// Proof: `Revive::OriginalAccount` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
-	/// Storage: `Balances::Holds` (r:1 w:1)
-	/// Proof: `Balances::Holds` (`max_values`: None, `max_size`: Some(319), added: 2794, mode: `MaxEncodedLen`)
-	/// Storage: `Assets::Asset` (r:1 w:0)
-	/// Proof: `Assets::Asset` (`max_values`: None, `max_size`: Some(210), added: 2685, mode: `MaxEncodedLen`)
-	/// Storage: `AssetsFreezer::Freezes` (r:1 w:0)
-	/// Proof: `AssetsFreezer::Freezes` (`max_values`: None, `max_size`: Some(105), added: 2580, mode: `MaxEncodedLen`)
-	/// Storage: `System::Account` (r:1 w:1)
-	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
-	fn v4_contract_step() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `5130`
-		//  Estimated: `6542`
-		// Minimum execution time: 73_114_000 picoseconds.
-		Weight::from_parts(78_581_000, 0)
-			.saturating_add(Weight::from_parts(0, 6542))
-			.saturating_add(T::DbWeight::get().reads(7))
-			.saturating_add(T::DbWeight::get().writes(2))
 	}
 	/// Storage: `Revive::DeletionQueue` (r:2 w:1)
 	/// Proof: `Revive::DeletionQueue` (`max_values`: None, `max_size`: Some(174), added: 2649, mode: `MaxEncodedLen`)
@@ -2965,5 +2915,398 @@ impl<T: frame_system::Config> pallet_revive::WeightInfo for WeightInfo<T> {
 			.saturating_add(Weight::from_parts(8_377, 0).saturating_mul(d.into()))
 			.saturating_add(T::DbWeight::get().reads(3))
 			.saturating_add(T::DbWeight::get().writes(6))
+	}
+	/// The range of component `c` is `[0, 102400]`.
+	fn call_with_pvm_code_per_byte_hot(c: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 29_940_000 picoseconds.
+		Weight::from_parts(76_856_778, 0)
+			// Standard Error: 11
+			.saturating_add(Weight::from_parts(1_250, 0).saturating_mul(c.into()))
+	}
+	/// The range of component `c` is `[1, 24576]`.
+	fn call_with_evm_code_per_byte_hot(c: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 25_505_000 picoseconds.
+		Weight::from_parts(26_082_093, 0)
+			// Standard Error: 1
+			.saturating_add(Weight::from_parts(1_957, 0).saturating_mul(c.into()))
+	}
+	/// The range of component `n` is `[0, 383]`.
+	fn pvm_memory_rw_data_per_page(n: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 7_173_000 picoseconds.
+		Weight::from_parts(13_742_799, 0)
+			// Standard Error: 1_494
+			.saturating_add(Weight::from_parts(448_478, 0).saturating_mul(n.into()))
+	}
+	/// The range of component `n` is `[0, 252]`.
+	fn pvm_memory_rw_data_init_per_page(n: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 7_248_000 picoseconds.
+		Weight::from_parts(9_295_400, 0)
+			// Standard Error: 2_149
+			.saturating_add(Weight::from_parts(994_869, 0).saturating_mul(n.into()))
+	}
+	/// The range of component `n` is `[0, 383]`.
+	fn pvm_memory_stack_per_page(n: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 7_441_000 picoseconds.
+		Weight::from_parts(10_945_284, 0)
+			// Standard Error: 1_472
+			.saturating_add(Weight::from_parts(462_555, 0).saturating_mul(n.into()))
+	}
+	/// Storage: `Revive::CodeInfoOf` (r:1 w:1)
+	/// Proof: `Revive::CodeInfoOf` (`max_values`: None, `max_size`: Some(97), added: 2572, mode: `Measured`)
+	/// Storage: `Revive::PristineCode` (r:1 w:0)
+	/// Proof: `Revive::PristineCode` (`max_values`: None, `max_size`: None, mode: `Measured`)
+	/// The range of component `w` is `[0, 1]`.
+	fn code_load(w: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `625`
+		//  Estimated: `4090`
+		// Minimum execution time: 11_237_000 picoseconds.
+		Weight::from_parts(12_128_894, 4090)
+			// Standard Error: 9_220
+			.saturating_add(Weight::from_parts(2_494_449, 0).saturating_mul(w.into()))
+			.saturating_add(T::DbWeight::get().reads(2_u64))
+			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(w.into())))
+	}
+	/// Storage: `Revive::AccountInfoOf` (r:1 w:0)
+	/// Proof: `Revive::AccountInfoOf` (`max_values`: None, `max_size`: Some(317), added: 2792, mode: `Measured`)
+	fn chained_delegation_check() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `286`
+		//  Estimated: `3751`
+		// Minimum execution time: 9_697_000 picoseconds.
+		Weight::from_parts(10_544_000, 3751)
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+	}
+	fn chained_delegation_check_hot() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 3_769_000 picoseconds.
+		Weight::from_parts(4_140_000, 0)
+	}
+	/// Storage: `Revive::AccountInfoOf` (r:1 w:1)
+	/// Proof: `Revive::AccountInfoOf` (`max_values`: None, `max_size`: Some(317), added: 2792, mode: `Measured`)
+	/// Storage: `System::Account` (r:1 w:1)
+	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `Measured`)
+	/// The range of component `d` is `[0, 1]`.
+	fn burn(d: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `281`
+		//  Estimated: `3746`
+		// Minimum execution time: 33_981_000 picoseconds.
+		Weight::from_parts(35_951_488, 3746)
+			// Standard Error: 28_002
+			.saturating_add(Weight::from_parts(20_109_902, 0).saturating_mul(d.into()))
+			.saturating_add(T::DbWeight::get().reads(2_u64))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(d.into())))
+	}
+	fn access_list_touch_cold_address_empty() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 369_000 picoseconds.
+		Weight::from_parts(466_000, 0)
+	}
+	fn access_list_touch_hot_address_single_element() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 254_000 picoseconds.
+		Weight::from_parts(333_000, 0)
+	}
+	fn access_list_touch_cold_address_full() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 1_300_000 picoseconds.
+		Weight::from_parts(1_458_000, 0)
+	}
+	fn access_list_touch_hot_address_full() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 1_359_000 picoseconds.
+		Weight::from_parts(1_493_000, 0)
+	}
+	fn access_list_touch_hot_upgrade() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 5_217_000 picoseconds.
+		Weight::from_parts(5_677_000, 0)
+	}
+	fn access_list_touch_hot_address_upgrade() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 1_467_000 picoseconds.
+		Weight::from_parts(1_611_000, 0)
+	}
+	fn access_list_rollback_address_amortization() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 1_545_000 picoseconds.
+		Weight::from_parts(1_694_000, 0)
+	}
+	fn seal_call_hot() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 30_877_000 picoseconds.
+		Weight::from_parts(33_571_000, 0)
+	}
+	/// The range of component `d` is `[0, 1]`.
+	fn seal_call_transfer_hot(d: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 84_988_000 picoseconds.
+		Weight::from_parts(90_989_612, 0)
+			// Standard Error: 144_465
+			.saturating_add(Weight::from_parts(46_615_832, 0).saturating_mul(d.into()))
+	}
+	fn seal_delegate_call_hot() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 28_985_000 picoseconds.
+		Weight::from_parts(31_272_000, 0)
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_32(e: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 37_810_000 picoseconds.
+		Weight::from_parts(40_339_365, 0)
+			// Standard Error: 12_343
+			.saturating_add(Weight::from_parts(18_721_227, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_128(e: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 184_953_000 picoseconds.
+		Weight::from_parts(191_360_205, 0)
+			// Standard Error: 20_247
+			.saturating_add(Weight::from_parts(124_929_162, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_256(e: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 676_564_000 picoseconds.
+		Weight::from_parts(696_078_333, 0)
+			// Standard Error: 132_246
+			.saturating_add(Weight::from_parts(494_298_970, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_512(e: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 2_706_690_000 picoseconds.
+		Weight::from_parts(2_729_491_879, 0)
+			// Standard Error: 133_603
+			.saturating_add(Weight::from_parts(2_009_596_556, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_1024(e: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 10_887_795_000 picoseconds.
+		Weight::from_parts(10_909_913_768, 0)
+			// Standard Error: 719_317
+			.saturating_add(Weight::from_parts(8_154_381_039, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_32(e: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 12_492_000 picoseconds.
+		Weight::from_parts(18_409_288, 0)
+			// Standard Error: 2_197
+			.saturating_add(Weight::from_parts(1_874_702, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_128(e: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 18_799_000 picoseconds.
+		Weight::from_parts(27_973_717, 0)
+			// Standard Error: 2_329
+			.saturating_add(Weight::from_parts(6_661_145, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_256(e: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 24_117_000 picoseconds.
+		Weight::from_parts(34_389_204, 0)
+			// Standard Error: 2_606
+			.saturating_add(Weight::from_parts(20_487_549, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_512(e: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 28_404_000 picoseconds.
+		Weight::from_parts(43_566_007, 0)
+			// Standard Error: 9_802
+			.saturating_add(Weight::from_parts(68_653_462, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_1024(e: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 11_892_000 picoseconds.
+		Weight::from_parts(90_328_706, 0)
+			// Standard Error: 84_393
+			.saturating_add(Weight::from_parts(238_565_724, 0).saturating_mul(e.into()))
+	}
+	/// Storage: `Revive::CodeInfoOf` (r:2 w:0)
+	/// Proof: `Revive::CodeInfoOf` (`max_values`: None, `max_size`: Some(97), added: 2572, mode: `MaxEncodedLen`)
+	/// Storage: `Revive::AccountInfoOf` (r:1 w:0)
+	/// Proof: `Revive::AccountInfoOf` (`max_values`: None, `max_size`: Some(317), added: 2792, mode: `MaxEncodedLen`)
+	/// Storage: `Revive::NativeDepositOf` (r:1 w:1)
+	/// Proof: `Revive::NativeDepositOf` (`max_values`: None, `max_size`: Some(112), added: 2587, mode: `MaxEncodedLen`)
+	fn native_to_pgas_code_step() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `432`
+		//  Estimated: `6134`
+		// Minimum execution time: 21_953_000 picoseconds.
+		Weight::from_parts(23_418_000, 6134)
+			.saturating_add(T::DbWeight::get().reads(4_u64))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+	}
+	/// Storage: `Revive::AccountInfoOf` (r:2 w:0)
+	/// Proof: `Revive::AccountInfoOf` (`max_values`: None, `max_size`: Some(317), added: 2792, mode: `MaxEncodedLen`)
+	/// Storage: `Revive::OriginalAccount` (r:1 w:0)
+	/// Proof: `Revive::OriginalAccount` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
+	fn native_to_pgas_account_step() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `674`
+		//  Estimated: `6574`
+		// Minimum execution time: 17_640_000 picoseconds.
+		Weight::from_parts(18_933_000, 6574)
+			.saturating_add(T::DbWeight::get().reads(3_u64))
+	}
+	/// Storage: `Revive::NativeDepositOf` (r:2 w:0)
+	/// Proof: `Revive::NativeDepositOf` (`max_values`: None, `max_size`: Some(112), added: 2587, mode: `MaxEncodedLen`)
+	fn native_to_pgas_row_step() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `178`
+		//  Estimated: `6164`
+		// Minimum execution time: 11_001_000 picoseconds.
+		Weight::from_parts(11_635_000, 6164)
+			.saturating_add(T::DbWeight::get().reads(2_u64))
+	}
+	/// Storage: `Balances::Holds` (r:1 w:0)
+	/// Proof: `Balances::Holds` (`max_values`: None, `max_size`: Some(571), added: 3046, mode: `MaxEncodedLen`)
+	fn native_to_pgas_swap_step() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `93`
+		//  Estimated: `4036`
+		// Minimum execution time: 5_217_000 picoseconds.
+		Weight::from_parts(5_759_000, 4036)
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+	}
+	/// Storage: `Revive::AccountInfoOf` (r:3 w:2)
+	/// Proof: `Revive::AccountInfoOf` (`max_values`: None, `max_size`: Some(317), added: 2792, mode: `MaxEncodedLen`)
+	fn v5_account_info_step() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `366`
+		//  Estimated: `9366`
+		// Minimum execution time: 12_293_000 picoseconds.
+		Weight::from_parts(13_317_000, 9366)
+			.saturating_add(T::DbWeight::get().reads(3_u64))
+			.saturating_add(T::DbWeight::get().writes(2_u64))
+	}
+	/// Storage: `Revive::NativeDepositOf` (r:3 w:2)
+	/// Proof: `Revive::NativeDepositOf` (`max_values`: None, `max_size`: Some(112), added: 2587, mode: `MaxEncodedLen`)
+	fn v5_native_deposit_step() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `192`
+		//  Estimated: `8751`
+		// Minimum execution time: 11_986_000 picoseconds.
+		Weight::from_parts(12_883_000, 8751)
+			.saturating_add(T::DbWeight::get().reads(3_u64))
+			.saturating_add(T::DbWeight::get().writes(2_u64))
+	}
+	/// Storage: `Revive::AccountInfoOf` (r:2 w:0)
+	/// Proof: `Revive::AccountInfoOf` (`max_values`: None, `max_size`: Some(317), added: 2792, mode: `MaxEncodedLen`)
+	/// Storage: `Revive::OriginalAccount` (r:1 w:0)
+	/// Proof: `Revive::OriginalAccount` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
+	/// Storage: `System::Account` (r:1 w:1)
+	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
+	fn v6_account_info_step() -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `824`
+		//  Estimated: `6574`
+		// Minimum execution time: 26_116_000 picoseconds.
+		Weight::from_parts(28_168_000, 6574)
+			.saturating_add(T::DbWeight::get().reads(4_u64))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
 }

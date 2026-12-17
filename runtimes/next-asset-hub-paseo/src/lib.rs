@@ -881,6 +881,7 @@ impl cumulus_pallet_parachain_system::Config for Runtime {
 	type WeightInfo = weights::cumulus_pallet_parachain_system::WeightInfo<Runtime>;
 	type RelayParentOffset = ConstU32<RELAY_PARENT_OFFSET>;
 	type SchedulingSignatureVerifier = ();
+	type ConsumptionRecordSource = ();
 }
 
 type ConsensusHook = cumulus_pallet_aura_ext::FixedVelocityConsensusHook<
@@ -3177,7 +3178,10 @@ pub mod migrations {
 	use super::*;
 
 	/// Unreleased migrations. Add new ones here:
-	pub type Unreleased = ();
+	pub type Unreleased = (
+		// polkadot-sdk#13716: Tops up the trap account of `pallet_xcm` to the existential deposit.
+		pallet_xcm::migration::v2::MigrateToV2<Runtime>,
+	);
 
 	/// Migrations/checks that do not need to be versioned and can run on every update.
 	pub type Permanent =
@@ -3187,7 +3191,17 @@ pub mod migrations {
 	pub type SingleBlockMigrations = (Unreleased, Permanent);
 
 	/// MBM migrations to apply on runtime upgrade.
-	pub type MbmMigrations = (indiv_pallet_scarcity::migration::v4::MigrateToPledges<Runtime>,);
+	pub type MbmMigrations = (
+		indiv_pallet_scarcity::migration::v4::MigrateToPledges<Runtime>,
+		// polkadot-sdk#14063: Rewrites deletion queue entries of `pallet_revive` that have the old
+		// layout, and sets the storage version to 4.
+		pallet_revive::migrations::v4::Migration<Runtime>,
+		// polkadot-sdk#14063: Keys the account maps of `pallet_revive` with `Blake2_128Concat`.
+		pallet_revive::migrations::v5::Migration<Runtime>,
+		// polkadot-sdk#14151: Contract accounts are kept alive by references that the pallet
+		// holds.
+		pallet_revive::migrations::v6::Migration<Runtime>,
+	);
 }
 
 /// Executive: handles dispatch to the various modules.
@@ -3543,7 +3557,9 @@ mod benches {
 		}
 
 		fn batch_call(calls: Vec<RuntimeCall>) -> Option<RuntimeCall> {
-			Some(RuntimeCall::Utility(pallet_utility::Call::batch { calls }))
+			Some(RuntimeCall::Utility(pallet_utility::Call::batch {
+				calls: calls.into_iter().map(Into::into).collect(),
+			}))
 		}
 	}
 
