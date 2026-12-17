@@ -127,7 +127,7 @@ pub fn charge_reads<T: pallet_revive::Config>(
 pub mod test_helpers {
 	use frame_support::{
 		parameter_types,
-		traits::{Currency, UnixTime},
+		traits::{Currency, Time, UnixTime},
 	};
 	use pallet_revive::precompiles::{alloy::primitives::Address, AddressMapper, Precompile, H160};
 	use sp_runtime::AccountId32;
@@ -161,6 +161,18 @@ pub mod test_helpers {
 	impl UnixTime for MockUnixTime {
 		fn now() -> core::time::Duration {
 			core::time::Duration::from_secs(MockNow::get())
+		}
+	}
+
+	/// Millisecond time source reading [`MockNow`], for a mock's `pallet_revive::Config::Time`.
+	///
+	/// With it, `block.timestamp` in a contract equals the time [`MockUnixTime`] reports.
+	pub struct MockReviveTime;
+	impl Time for MockReviveTime {
+		type Moment = u64;
+
+		fn now() -> u64 {
+			MockNow::get().saturating_mul(1_000)
 		}
 	}
 

@@ -14,10 +14,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install updates and protobuf-compiler
-      run: sudo apt update && sudo apt install --assume-yes cmake protobuf-compiler build-essential clang
-      shell: bash
-
     - name: Load common env file
       run: cat .github/env >> "$GITHUB_ENV"
       shell: bash
@@ -48,6 +44,10 @@ runs:
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
         shared-key: individuality-cache-e2e-runtime-wasm
+        # Save only on main. Pull requests would otherwise save caches that only they
+        # can restore, and once all caches in the repository exceed GitHub's 10 GB limit,
+        # main's cache, which every pull request restores, could be evicted.
+        save-if: ${{ github.ref == 'refs/heads/main' }}
 
     # A build from source carries whatever is committed, which can be BEHIND the
     # deployed networks: a release bumps the value on main, so a branch cut before
@@ -86,8 +86,11 @@ runs:
     # production (lto, codegen-units=1) is the profile srtool uses for releases.
     # --release put people over the relay's 3 MiB max_code_size, so the chain
     # refused the upgrade with parachain_system TooBig.
+    # cargo build compiles both runtimes into wasms and into libraries.
+    # cargo check skips the libraries but still runs the build scripts
+    # that produce the wasms.
     - name: Build E2E runtime WASM artifacts
-      run: cargo build --profile production -p next-people-paseo-runtime -p next-asset-hub-paseo-runtime --locked
+      run: cargo check --profile production -p next-people-paseo-runtime -p next-asset-hub-paseo-runtime --locked
       shell: bash
 
     - name: Stage E2E runtime WASM artifacts

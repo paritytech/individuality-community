@@ -127,6 +127,48 @@ impl Direction {
 	}
 }
 
+/// Up and down votes on a subject.
+#[frame_support::stored]
+#[derive(Copy, Default)]
+pub struct VoteCounts {
+	/// Number of [`Direction::Honourable`] votes on the subject.
+	pub up: u32,
+	/// Number of [`Direction::Dishonourable`] votes on the subject.
+	pub down: u32,
+}
+
+impl VoteCounts {
+	/// The number of votes in `direction`.
+	pub fn of_mut(&mut self, direction: Direction) -> &mut u32 {
+		match direction {
+			Direction::Honourable => &mut self.up,
+			Direction::Dishonourable => &mut self.down,
+		}
+	}
+
+	/// Whether the subject holds no votes.
+	pub fn is_empty(&self) -> bool {
+		self.up == 0 && self.down == 0
+	}
+
+	/// The honour score of a subject with these votes: `up - down - 1`.
+	///
+	/// The score saturates at the bounds of [`Honour`].
+	pub fn score(&self) -> Honour {
+		let score = i64::from(self.up) - i64::from(self.down) + i64::from(SUBJECT_DEFAULT_SCORE);
+		Honour::try_from(score).unwrap_or(if score < 0 { Honour::MIN } else { Honour::MAX })
+	}
+}
+
+/// Whether a vote is added to or removed from the [`VoteCounts`] of its subject.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CountChange {
+	/// A point now holds the vote.
+	Add,
+	/// A point no longer holds the vote.
+	Remove,
+}
+
 /// Direct a point to a subject.
 #[derive(
 	Clone, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,

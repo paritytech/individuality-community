@@ -8,8 +8,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-smallvec = { workspace = true }
-
 array-bytes = { workspace = true }
 frame-support = { workspace = true }
 parachains-common = { workspace = true }

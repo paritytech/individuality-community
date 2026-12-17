@@ -297,7 +297,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_name: alloc::borrow::Cow::Borrowed("next-people-paseo"),
 	impl_name: alloc::borrow::Cow::Borrowed("next-people-paseo"),
 	authoring_version: 1,
-	spec_version: 3_006_000,
+	spec_version: 3_007_000,
 	impl_version: 0,
 	apis: RUNTIME_API_VERSIONS,
 	transaction_version: 8,
@@ -799,6 +799,9 @@ impl pallet_migrations::Config for Runtime {
 		// `people::PlayDepositReason` and the items in the code debt of `indiv_pallet_game`.
 		// Check first that no account holds `people::PlayDepositReason`.
 		indiv_pallet_game::migration::v3::MigrateV2ToV3<Runtime, people::V2PlayDeposit, Balance>,
+		// Single use! - remove once the upgrade carrying it is live. It requires
+		// `MigratePointsToActive` to run first.
+		indiv_pallet_honour::migration::v2::CountActivePoints<Runtime>,
 	);
 	// Benchmarks need mocked migrations to guarantee that they succeed.
 	#[cfg(feature = "runtime-benchmarks")]

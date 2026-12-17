@@ -23,6 +23,10 @@
 //! different direction) or cleared. A voter clears a point to withdraw its vote without casting a
 //! new one.
 //!
+//! [`Counts`] holds the up and down votes of each subject. The honour score of a subject is
+//! `up - down - 1`, so a subject without votes starts at -1 to offset self-votes. The score
+//! saturates at the bounds of [`Honour`]. [`inspect::Score`] reads it.
+//!
 //! Every use of a point, bestowing or clearing, freezes the point for
 //! [`Config::PointFreezeDuration`] seconds. The transactions are feeless, so the freeze is the
 //! spam protection: each person can submit at most one transaction per point in that duration.
@@ -71,7 +75,9 @@ pub mod pallet {
 	use sp_runtime::traits::{BadOrigin, Dispatchable};
 	use verifiable::GenerateVerifiable;
 
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
+
+	const LOG_TARGET: &str = "runtime::indiv-pallet-honour";
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -146,9 +152,12 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type Votes<T: Config> = StorageMap<_, Blake2_128Concat, SubjectAlias, ()>;
 
-	/// Absolute honour score of a subject. Initialized to -1 to offset self-votes.
+	/// Up and down votes on a subject. A missing entry means 0 and 0.
+	///
+	/// [`VoteCounts::score`] returns the honour score of the subject. The pallet removes an entry
+	/// when both counts return to 0.
 	#[pallet::storage]
-	pub type Tally<T: Config> = StorageMap<_, Blake2_128Concat, SubjectId, Honour>;
+	pub type Counts<T: Config> = StorageMap<_, Blake2_128Concat, SubjectId, VoteCounts>;
 
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -276,12 +285,12 @@ pub mod pallet {
 					new_direction: vote.direction,
 				});
 
-				let result = Self::tally(&old_subject, old_direction.opposite());
+				let change = Self::count(&old_subject, old_direction, CountChange::Remove)?;
 
 				Pallet::<T>::deposit_event(Event::<T>::HonourChanged {
 					subject: old_subject,
-					old_value: result.old_value,
-					new_value: result.new_value,
+					old_value: change.old_value,
+					new_value: change.new_value,
 				});
 			} else {
 				Pallet::<T>::deposit_event(Event::<T>::VoteCast {
@@ -306,12 +315,12 @@ pub mod pallet {
 				},
 			);
 
-			let result = Self::tally(&vote.subject, vote.direction);
+			let change = Self::count(&vote.subject, vote.direction, CountChange::Add)?;
 
 			Pallet::<T>::deposit_event(Event::<T>::HonourChanged {
 				subject: vote.subject,
-				old_value: result.old_value,
-				new_value: result.new_value,
+				old_value: change.old_value,
+				new_value: change.new_value,
 			});
 
 			Ok(())
@@ -332,29 +341,46 @@ pub mod pallet {
 
 			Pallet::<T>::deposit_event(Event::<T>::VoteCleared { subject, direction });
 
-			let result = Self::tally(&subject, direction.opposite());
+			let change = Self::count(&subject, direction, CountChange::Remove)?;
 
 			Pallet::<T>::deposit_event(Event::<T>::HonourChanged {
 				subject,
-				old_value: result.old_value,
-				new_value: result.new_value,
+				old_value: change.old_value,
+				new_value: change.new_value,
 			});
 
 			Ok(())
 		}
 
-		/// Amend the tally of a subject without knowing whether it exists.
-		fn tally(subject: &SubjectId, direction: Direction) -> TallyResult {
-			let old_value = Tally::<T>::get(subject).unwrap_or(SUBJECT_DEFAULT_SCORE);
-			let new_value = old_value.saturating_add(direction.score());
-
-			if new_value == SUBJECT_DEFAULT_SCORE {
-				Tally::<T>::remove(subject);
-			} else {
-				Tally::<T>::insert(subject, new_value);
-			}
-
-			TallyResult { old_value, new_value }
+		/// Add a vote to or remove a vote from the counts of a subject, and return the score of the
+		/// subject before and after.
+		///
+		/// A remove from a count of 0 means that [`Counts`] disagrees with [`Points`]. The count
+		/// stays at 0 and the pallet logs an error, so that the voter can still move or clear the
+		/// vote.
+		pub(crate) fn count(
+			subject: &SubjectId,
+			direction: Direction,
+			change: CountChange,
+		) -> Result<ScoreChange, Error<T>> {
+			Counts::<T>::try_mutate_exists(subject, |entry| {
+				let old_counts = entry.unwrap_or_default();
+				let mut counts = old_counts;
+				let count = counts.of_mut(direction);
+				match change {
+					CountChange::Add =>
+						*count = count.checked_add(1).ok_or(Error::<T>::Arithmetic)?,
+					CountChange::Remove => match count.checked_sub(1) {
+						Some(decremented) => *count = decremented,
+						None => log::error!(
+							target: LOG_TARGET,
+							"no {direction:?} vote to remove from the counts of subject {subject:?}",
+						),
+					},
+				}
+				*entry = (!counts.is_empty()).then_some(counts);
+				Ok(ScoreChange { old_value: old_counts.score(), new_value: counts.score() })
+			})
 		}
 
 		/// Check if `point` is frozen at `now`.
@@ -418,11 +444,12 @@ pub mod pallet {
 
 	impl<T: Config> inspect::Score for Pallet<T> {
 		fn read(subject: &SubjectId) -> Honour {
-			Tally::<T>::get(subject).unwrap_or(SUBJECT_DEFAULT_SCORE)
+			Counts::<T>::get(subject).unwrap_or_default().score()
 		}
 	}
 
-	struct TallyResult {
+	/// The score of a subject before and after a change of its counts.
+	pub(crate) struct ScoreChange {
 		old_value: Honour,
 		new_value: Honour,
 	}
