@@ -156,9 +156,8 @@ and the [members-notifier soak harness](../../internal/members-notifier-soak) ne
 > and the node binaries must match the polkadot-sdk release this repo pins
 > (`POLKADOT_RELEASE_VERSION`+`POLKADOT_RELEASE_PATCH` in [`.github/env`](../../.github/env),
 > currently **`polkadot-stable2611`**). The generic `zombienet setup polkadot` bundle is a *latest*
-> build and will fail the People PVF with a missing host import
-> (`ext_statement_store_remove_by_version_1`); install the `polkadot` relay bundle **and**
-> `polkadot-omni-node` from the pinned tag instead:
+> build and can fail the People PVF with a missing host import; install the `polkadot` relay
+> bundle **and** `polkadot-omni-node` from the pinned tag instead:
 > ```bash
 > TAG=polkadot-stable2611
 > cargo install polkadot           --git https://github.com/paritytech/polkadot-sdk --tag "$TAG" --locked
