@@ -32,7 +32,6 @@ indiv-support = { workspace = true }
 verifiable = { workspace = true }
 
 [dev-dependencies]
-pallet-balances = { workspace = true }
 verifiable = { workspace = true, features = ["mock"] }
 xcm = { workspace = true }
 
@@ -47,7 +46,6 @@ std = [
 	"indiv-pallet-members-subscriber/std",
 	"indiv-support/std",
 	"log/std",
-	"pallet-balances/std",
 	"scale-info/std",
 	"sp-core/std",
 	"sp-crypto-hashing/std",
@@ -62,7 +60,6 @@ runtime-benchmarks = [
 	"frame-system/runtime-benchmarks",
 	"indiv-pallet-members-subscriber/runtime-benchmarks",
 	"indiv-support/runtime-benchmarks",
-	"pallet-balances/runtime-benchmarks",
 	"sp-runtime/runtime-benchmarks",
 	"xcm/runtime-benchmarks",
 ]
@@ -70,6 +67,5 @@ try-runtime = [
 	"frame-support/try-runtime",
 	"frame-system/try-runtime",
 	"indiv-pallet-members-subscriber/try-runtime",
-	"pallet-balances/try-runtime",
 	"sp-runtime/try-runtime",
 ]

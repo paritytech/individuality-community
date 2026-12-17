@@ -22,10 +22,8 @@ sp-core = { workspace = true }
 sp-io = { workspace = true }
 sp-runtime = { workspace = true }
 indiv-support = { workspace = true, features = ["genesis"] }
-paseo-runtime-constants = { workspace = true }
 rand = { workspace = true }
 xcm = { workspace = true }
-xcm-executor = { workspace = true }
 
 [dev-dependencies]
 pallet-balances = { workspace = true }
@@ -48,14 +46,12 @@ std = [
 	"indiv-pallet-proof-of-ink/std",
 	"indiv-support/std",
 	"pallet-balances/std",
-	"paseo-runtime-constants/std",
 	"scale-info/std",
 	"sp-arithmetic/std",
 	"sp-core/std",
 	"sp-io/std",
 	"sp-runtime/std",
 	"verifiable/std",
-	"xcm-executor/std",
 	"xcm/std",
 ]
 runtime-benchmarks = [
@@ -68,9 +64,7 @@ runtime-benchmarks = [
 	"indiv-pallet-proof-of-ink/runtime-benchmarks",
 	"indiv-support/runtime-benchmarks",
 	"pallet-balances/runtime-benchmarks",
-	"paseo-runtime-constants/runtime-benchmarks",
 	"sp-runtime/runtime-benchmarks",
-	"xcm-executor/runtime-benchmarks",
 	"xcm/runtime-benchmarks",
 ]
 try-runtime = [
