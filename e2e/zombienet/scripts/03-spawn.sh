@@ -45,8 +45,8 @@ done
 bash "$HERE/scripts/helper/check-rpc-ports.sh" "$HERE/network.toml"
 
 # Preflight: this is the first thing zombienet does, and where a node that predates
-# the pinned polkadot-sdk release fails with a missing host import (e.g.
-# ext_statement_store_remove_by_version_1). Run it up front so the fix is obvious.
+# the pinned polkadot-sdk release fails with a missing host import. Run it up front
+# so the fix is obvious.
 if ! err=$(polkadot-omni-node export-genesis-wasm --chain specs/people-local.json 2>&1 >/dev/null); then
 	echo "$err" >&2
 	if echo "$err" | grep -q "function imports which are not present"; then

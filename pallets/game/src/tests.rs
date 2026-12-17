@@ -32,9 +32,9 @@ use indiv_pallet_people::PEOPLE_MEMBER_IDENTIFIER;
 use indiv_support::traits::{
 	AddOnlyPeopleTrait, AppendOnlyMembers, RingExponent, RingMode, RingPosition,
 };
-use sp_core::{crypto::VrfSecret, ed25519, sr25519, Pair};
+use sp_core::{crypto::VrfSecret, sr25519, Pair};
 use sp_runtime::{transaction_validity::InvalidTransaction, AccountId32};
-use sp_statement_store::{get_allowance, increase_allowance_by, Statement, StatementAllowance};
+use sp_statement_store::{get_allowance, increase_allowance_by, StatementAllowance};
 use std::{slice, time::Duration};
 use verifiable::{mock::Mock, GenerateVerifiable};
 
@@ -2187,19 +2187,20 @@ fn game_index_is_incremented_for_each_game() {
 	});
 }
 
-// statements for a statement account are cleared by offchain worker
+// The pallet revokes the statement allowance of a statement account
 // * when an alias switches to a new statement account.
 // * when an alias player gets archived.
 // * when an account-based player gets archived.
 #[test]
-fn statements_cleared() {
+fn statement_allowance_revoked() {
 	// when an alias switches to a new statement account.
 	new_test_ext().execute_with(|| {
 		advance_process();
 
+		let granted: StatementAllowance = PlayerStatementLimit::get();
 		let alias: [u8; 32] = [7; 32];
-		let old_stmt = ed25519::Pair::generate_with_phrase(None).0;
-		let new_stmt = ed25519::Pair::generate_with_phrase(None).0;
+		let old_stmt = id_to_account(201);
+		let new_stmt = id_to_account(202);
 
 		// Game 1: bind alias -> old_stmt and complete the game
 		let schedule = GameSchedule::<u32, u128> {
@@ -2212,50 +2213,33 @@ fn statements_cleared() {
 		assert_ok!(Game::sign_up_with_alias(
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
-			old_stmt.public().into(),
-			StatementSignature(old_stmt.public().into()),
+			old_stmt.clone(),
+			StatementSignature(old_stmt.clone()),
 			None,
 		));
-
-		// Add statements signed by old_stmt and some by others
-		let keep_stmt = {
-			let mut s = Statement::new();
-			s.sign_ed25519_private(&new_stmt);
-			s
-		};
-		let rm_stmt_1 = {
-			let mut s = Statement::new();
-			s.sign_ed25519_private(&old_stmt);
-			s
-		};
-		let rm_stmt_2 = {
-			let mut s = Statement::new();
-			s.sign_ed25519_private(&old_stmt);
-			s
-		};
-		mock_statement_store().add_stmt(keep_stmt.clone());
-		mock_statement_store().add_stmt(rm_stmt_1.clone());
-		mock_statement_store().add_stmt(rm_stmt_2.clone());
+		assert_eq!(get_allowance(&old_stmt), granted);
+		assert_eq!(get_allowance(&new_stmt), StatementAllowance::default());
 
 		// Drive Game 1 to completion
 		let registration_ends = GameTimes::<Test>::registration_end(&schedule);
-		crate::mock::MOCK_UNIX_TIME
+		MOCK_UNIX_TIME
 			.with(|t| *t.borrow_mut() = Duration::from_secs(registration_ends as u64 + 1));
 		advance_process(); // registration -> shuffle
 		let game_play_time = GameTimes::<Test>::game_play_time(&schedule);
-		crate::mock::MOCK_UNIX_TIME
-			.with(|t| *t.borrow_mut() = Duration::from_secs(game_play_time as u64 + 1));
+		MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs(game_play_time as u64 + 1));
 		advance_process(); // shuffle -> reporting
 		let report_ends = GameTimes::<Test>::reporting_end(&schedule);
-		crate::mock::MOCK_UNIX_TIME
-			.with(|t| *t.borrow_mut() = Duration::from_secs(report_ends as u64 + 1));
+		MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs(report_ends as u64 + 1));
 		advance_process(); // reporting -> player process
 		advance_process(); // step1 -> step2
 		advance_process(); // step2 -> step3
 		advance_process(); // step3 -> done
 		advance_process(); // done -> next game
 
-		// Game 2: rebind alias to new_stmt (emits StmtUsageRemoved(old_stmt))
+		// The alias keeps the allowance of old_stmt until it rebinds.
+		assert_eq!(get_allowance(&old_stmt), granted);
+
+		// Game 2: rebind alias to new_stmt
 		let schedule2 = GameSchedule::<u32, u128> {
 			game_play_time: 40,
 			rounds: 1,
@@ -2266,15 +2250,13 @@ fn statements_cleared() {
 		assert_ok!(Game::sign_up_with_alias(
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
-			new_stmt.public().into(),
-			StatementSignature(new_stmt.public().into()),
+			new_stmt.clone(),
+			StatementSignature(new_stmt.clone()),
 			None,
 		));
 
-		// Offchain worker should call remove_by(old_stmt)
-		AllPalletsWithSystem::offchain_worker(System::block_number());
-
-		assert_eq!(remaining_statements(), vec![keep_stmt]);
+		assert_eq!(get_allowance(&old_stmt), StatementAllowance::default());
+		assert_eq!(get_allowance(&new_stmt), granted);
 	});
 
 	// when an alias player gets archived.
@@ -2283,10 +2265,9 @@ fn statements_cleared() {
 		// Ensure we start on a live block
 		advance_process();
 
-		// Alias and its initially bound statement account
+		let granted: StatementAllowance = PlayerStatementLimit::get();
 		let alias: [u8; 32] = [11; 32];
-		let stmt_pair = ed25519::Pair::generate_with_phrase(None).0; // will be removed
-		let outsider_pair = ed25519::Pair::generate_with_phrase(None).0; // will be kept
+		let stmt_account = id_to_account(201);
 
 		// Create a short game (1 round, single-member groups to keep it simple)
 		let schedule = GameSchedule::<u32, u128> {
@@ -2297,36 +2278,15 @@ fn statements_cleared() {
 		};
 		assert_ok!(Game::new_game(&schedule));
 
-		// Bind alias -> stmt_pair (so any statements signed by stmt_pair belong to this alias)
+		// Bind alias -> stmt_account
 		assert_ok!(Game::sign_up_with_alias(
 			runtime_origin_for_alias(&alias),
 			DEFAULT_IDENTIFIER_KEY,
-			stmt_pair.public().into(),
-			StatementSignature(stmt_pair.public().into()),
+			stmt_account.clone(),
+			StatementSignature(stmt_account.clone()),
 			None,
 		));
-
-		// Add three statements into the mock store:
-		// - two signed by `stmt_pair` (must be removed)
-		// - one signed by an outsider (must remain)
-		let keep_stmt = {
-			let mut s = Statement::new();
-			s.sign_ed25519_private(&outsider_pair);
-			s
-		};
-		let rm_stmt_1 = {
-			let mut s = Statement::new();
-			s.sign_ed25519_private(&stmt_pair);
-			s
-		};
-		let rm_stmt_2 = {
-			let mut s = Statement::new();
-			s.sign_ed25519_private(&stmt_pair);
-			s
-		};
-		mock_statement_store().add_stmt(keep_stmt.clone());
-		mock_statement_store().add_stmt(rm_stmt_1.clone());
-		mock_statement_store().add_stmt(rm_stmt_2.clone());
+		assert_eq!(get_allowance(&stmt_account), granted);
 
 		// Fast-forward to after registration -> Reporting
 		let registration_ends = GameTimes::<Test>::registration_end(&schedule);
@@ -2335,19 +2295,17 @@ fn statements_cleared() {
 		advance_process(); // registration -> shuffle
 		advance_process(); // shuffle -> reporting
 
-		// Do NOT report for the alias (absent) -> they are externally recognised, so archiving
-		// triggers Move time past report_ends and run processing.
+		// Do NOT report for the alias (absent) -> they are externally recognised, so the player
+		// process archives them. Move time past report_ends and run processing.
 		let report_ends = GameTimes::<Test>::reporting_end(&schedule);
 		MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs(report_ends as u64 + 1));
 
 		advance_process(); // reporting -> player process
-		advance_process(); // player process (archives alias & emits StmtUsageRemoved)
+		assert_eq!(get_allowance(&stmt_account), granted);
+		advance_process(); // player process (archives alias)
 
-		// Run the offchain worker in the SAME block that just processed players.
-		AllPalletsWithSystem::offchain_worker(System::block_number());
-
-		// Only the outsider-signed statement must remain.
-		assert_eq!(remaining_statements(), vec![keep_stmt]);
+		assert!(ArchivedPlayers::<Test>::contains_key(AccountOrPerson::Person(alias)));
+		assert_eq!(get_allowance(&stmt_account), StatementAllowance::default());
 	});
 
 	// when an account-based player gets archived.
@@ -2356,11 +2314,7 @@ fn statements_cleared() {
 		// Ensure we start on a live block
 		advance_process();
 
-		// Pick an ed25519 key and use its PUBLIC as the AccountId32 so that
-		// the `StmtUsageRemoved { who }` matches the ed25519 signer bytes.
-		let acc_pair = ed25519::Pair::generate_with_phrase(None).0; // will be removed
-		let account: AccountId32 = acc_pair.public().into();
-		let outsider_pair = ed25519::Pair::generate_with_phrase(None).0; // will be kept
+		let granted: StatementAllowance = PlayerStatementLimit::get();
 
 		// Create a short game (1 round, single-member groups to keep it simple)
 		let schedule = GameSchedule::<u32, u128> {
@@ -2372,28 +2326,8 @@ fn statements_cleared() {
 		assert_ok!(Game::new_game(&schedule));
 
 		// Sign up as an account player.
-		assert_ok!(sign_up_with_lite_invite(account.clone()));
-
-		// Insert statements: two signed by the account's ed25519 key (to be removed),
-		// one by an outsider (to be kept).
-		let keep_stmt = {
-			let mut s = Statement::new();
-			s.sign_ed25519_private(&outsider_pair);
-			s
-		};
-		let rm_stmt_1 = {
-			let mut s = Statement::new();
-			s.sign_ed25519_private(&acc_pair);
-			s
-		};
-		let rm_stmt_2 = {
-			let mut s = Statement::new();
-			s.sign_ed25519_private(&acc_pair);
-			s
-		};
-		mock_statement_store().add_stmt(keep_stmt.clone());
-		mock_statement_store().add_stmt(rm_stmt_1.clone());
-		mock_statement_store().add_stmt(rm_stmt_2.clone());
+		assert_ok!(sign_up_with_lite_invite(ALICE));
+		assert_eq!(get_allowance(ALICE), granted);
 
 		// Fast-forward to Reporting
 		let registration_ends = GameTimes::<Test>::registration_end(&schedule);
@@ -2407,72 +2341,11 @@ fn statements_cleared() {
 		MOCK_UNIX_TIME.with(|t| *t.borrow_mut() = Duration::from_secs(report_ends as u64 + 1));
 
 		advance_process(); // reporting -> player process
-		advance_process(); // player process (archives account & emits StmtUsageRemoved)
+		assert_eq!(get_allowance(ALICE), granted);
+		advance_process(); // player process (archives account)
 
-		// Run the offchain worker in the SAME block that processed players.
-		AllPalletsWithSystem::offchain_worker(System::block_number());
-
-		// Only the outsider-signed statement must remain.
-		assert_eq!(remaining_statements(), vec![keep_stmt]);
-	});
-}
-
-/// Read the statements currently held in the mock store.
-fn remaining_statements() -> Vec<Statement> {
-	mock_statement_store().statements()
-}
-
-/// Build a statement signed by `pair`, so `remove_by(pair.public())` matches it.
-fn statement_signed_by(pair: &ed25519::Pair) -> Statement {
-	let mut s = Statement::new();
-	s.sign_ed25519_private(pair);
-	s
-}
-
-// The offchain worker walks the block's events and, for every `StmtUsageRemoved { who }`, removes
-// exactly the statements signed by `who` from the statement store, leaving all others untouched.
-#[test]
-fn offchain_worker_removes_statements_for_each_emitted_who() {
-	new_test_ext().execute_with(|| {
-		System::set_block_number(1);
-
-		let victim_a = ed25519::Pair::generate_with_phrase(None).0;
-		let victim_b = ed25519::Pair::generate_with_phrase(None).0;
-		let keeper = ed25519::Pair::generate_with_phrase(None).0;
-
-		let keep_stmt = statement_signed_by(&keeper);
-		mock_statement_store().add_stmt(statement_signed_by(&victim_a));
-		mock_statement_store().add_stmt(statement_signed_by(&victim_b));
-		mock_statement_store().add_stmt(keep_stmt.clone());
-
-		// One event per removed account; the worker must honour every one of them.
-		Game::deposit_event(Event::StmtUsageRemoved { who: victim_a.public().0 });
-		Game::deposit_event(Event::StmtUsageRemoved { who: victim_b.public().0 });
-
-		AllPalletsWithSystem::offchain_worker(System::block_number());
-
-		// Both victims' statements are gone; the unrelated keeper statement survives.
-		assert_eq!(remaining_statements(), vec![keep_stmt]);
-	});
-}
-
-// The offchain worker must not remove anything when the block carries no `StmtUsageRemoved` event,
-// even if other game events are present.
-#[test]
-fn offchain_worker_keeps_statements_without_removal_event() {
-	new_test_ext().execute_with(|| {
-		System::set_block_number(1);
-
-		let signer = ed25519::Pair::generate_with_phrase(None).0;
-		let stmt = statement_signed_by(&signer);
-		mock_statement_store().add_stmt(stmt.clone());
-
-		// An unrelated event is present, but no `StmtUsageRemoved`, so nothing is removed.
-		Game::deposit_event(Event::GameCancelled { game_index: 0, reason: CancelReason::Manager });
-
-		AllPalletsWithSystem::offchain_worker(System::block_number());
-
-		assert_eq!(remaining_statements(), vec![stmt]);
+		assert!(ArchivedPlayers::<Test>::contains_key(AccountOrPerson::Account(ALICE)));
+		assert_eq!(get_allowance(ALICE), StatementAllowance::default());
 	});
 }
 
