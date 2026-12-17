@@ -175,8 +175,9 @@
 //!
 //! # Statement store usage
 //!
-//! All players in the game are given some statement store usage allowance. The player's allowance
-//! is cleared and their statements removed when archived or offboarded.
+//! All players in the game are given some statement store usage allowance. The pallet revokes the
+//! allowance of a player that it archives or offboards. It also revokes the allowance of a
+//! statement account that an alias player replaces.
 //!
 //! Every live player holds [`PlayerStatementLimitsRecord::granted`]. The statement store sums the
 //! grants of all pallets per account, so a revocation uses the granted amount, not the current
@@ -320,7 +321,7 @@ use indiv_support::{
 	weight_budget::OcwWeightBudget,
 };
 use sp_runtime::traits::{IdentifyAccount, Verify, Zero};
-use sp_statement_store::{runtime_api::statement_store, StatementAllowance};
+use sp_statement_store::StatementAllowance;
 
 /// An upper bound on a number of operation
 pub const OP_UPPER_BOUND: u32 = 100_000;
@@ -374,7 +375,6 @@ pub mod pallet {
 		frame_system::Config<
 			RuntimeCall: IsSubType<Call<Self>> + IsSubType<indiv_pallet_score::Call<Self>>,
 			AccountId: From<sp_statement_store::AccountId> + Into<sp_statement_store::AccountId>,
-			RuntimeEvent: TryInto<Event<Self>>,
 		> + indiv_pallet_score::Config
 		+ CreateAuthorizedTransaction<Call<Self>>
 	{
@@ -1033,13 +1033,6 @@ pub mod pallet {
 		}
 
 		fn offchain_worker(block_number: BlockNumberFor<T>) {
-			// Remove the statements for a specific account id when the event is emitted.
-			for event in frame_system::Pallet::<T>::read_events_no_consensus() {
-				if let Ok(Event::<T>::StmtUsageRemoved { who }) = event.event.try_into() {
-					statement_store::remove_by(who);
-				}
-			}
-
 			Self::submit_next_step(block_number);
 		}
 	}
