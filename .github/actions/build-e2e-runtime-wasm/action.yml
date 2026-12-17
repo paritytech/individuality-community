@@ -14,10 +14,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install updates and protobuf-compiler
-      run: sudo apt update && sudo apt install --assume-yes cmake protobuf-compiler build-essential clang
-      shell: bash
-
     - name: Load common env file
       run: cat .github/env >> "$GITHUB_ENV"
       shell: bash
@@ -90,8 +86,11 @@ runs:
     # production (lto, codegen-units=1) is the profile srtool uses for releases.
     # --release put people over the relay's 3 MiB max_code_size, so the chain
     # refused the upgrade with parachain_system TooBig.
+    # cargo build compiles both runtimes into wasms and into libraries.
+    # cargo check skips the libraries but still runs the build scripts
+    # that produce the wasms.
     - name: Build E2E runtime WASM artifacts
-      run: cargo build --profile production -p next-people-paseo-runtime -p next-asset-hub-paseo-runtime --locked
+      run: cargo check --profile production -p next-people-paseo-runtime -p next-asset-hub-paseo-runtime --locked
       shell: bash
 
     - name: Stage E2E runtime WASM artifacts

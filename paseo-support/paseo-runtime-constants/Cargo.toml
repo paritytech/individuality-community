@@ -7,7 +7,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-hex-literal = { workspace = true }
 smallvec = { workspace = true }
 
 frame-support = { workspace = true }
@@ -17,7 +16,6 @@ sp-runtime = { workspace = true }
 sp-weights = { workspace = true }
 sp-core = { workspace = true }
 
-xcm = { workspace = true }
 xcm-builder = { workspace = true }
 
 [features]
@@ -30,7 +28,6 @@ std = [
 	"sp-runtime/std",
 	"sp-weights/std",
 	"xcm-builder/std",
-	"xcm/std",
 ]
 fast-runtime = []
 runtime-benchmarks = [
@@ -39,7 +36,6 @@ runtime-benchmarks = [
 	"polkadot-runtime-common/runtime-benchmarks",
 	"sp-runtime/runtime-benchmarks",
 	"xcm-builder/runtime-benchmarks",
-	"xcm/runtime-benchmarks",
 ]
 
 [lints]
