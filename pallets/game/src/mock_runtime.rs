@@ -67,12 +67,8 @@ use sp_runtime::{
 	transaction_validity::{InvalidTransaction, TransactionSource, TransactionValidityError},
 	AccountId32, BuildStorage, DispatchError, MultiSignature, Permill, TransactionOutcome, Weight,
 };
-use sp_statement_store::{runtime_api::StatementSource, Statement, StatementAllowance, Topic};
-use std::{
-	cell::RefCell,
-	sync::{Arc, Mutex},
-	time::Duration,
-};
+use sp_statement_store::StatementAllowance;
+use std::{cell::RefCell, time::Duration};
 use verifiable::{mock::Mock, Alias, GenerateVerifiable};
 use xcm::v5::Location;
 
@@ -1051,152 +1047,10 @@ impl frame_support::traits::UnixTime for Test {
 	}
 }
 
-/// The statements a test's externalities hold, standing in for the node's statement store.
-///
-/// One per test, not one per process: `cargo test` runs tests as threads of one process, and a
-/// store shared between them lets one test's statements show up in another's assertions.
-/// [`mock_statement_store`] hands out the current thread's, which [`new_test_ext`] replaces.
-pub struct MockStatementStore(Mutex<Vec<(sp_statement_store::Hash, Statement)>>);
-
-impl sp_statement_store::StatementStore for MockStatementStore {
-	fn posted(
-		&self,
-		_match_all_topics: &[Topic],
-		_dest: [u8; 32],
-	) -> sp_statement_store::Result<Vec<Vec<u8>>> {
-		unimplemented!();
-	}
-	fn submit(
-		&self,
-		_statement: Statement,
-		_source: StatementSource,
-	) -> sp_statement_store::SubmitResult {
-		unimplemented!();
-	}
-	fn remove(&self, hash: &sp_statement_store::Hash) -> sp_statement_store::Result<()> {
-		self.0.lock().unwrap().retain(|(h, _)| h != hash);
-		Ok(())
-	}
-	fn statement(
-		&self,
-		_hash: &sp_statement_store::Hash,
-	) -> sp_statement_store::Result<Option<Statement>> {
-		unimplemented!();
-	}
-	fn statements(&self) -> sp_statement_store::Result<Vec<(sp_statement_store::Hash, Statement)>> {
-		Ok(self.0.lock().unwrap().clone())
-	}
-	fn broadcasts(&self, _match_all_topics: &[Topic]) -> sp_statement_store::Result<Vec<Vec<u8>>> {
-		unimplemented!();
-	}
-	fn posted_clear(
-		&self,
-		_match_all_topics: &[Topic],
-		_dest: [u8; 32],
-	) -> sp_statement_store::Result<Vec<Vec<u8>>> {
-		unimplemented!();
-	}
-	fn posted_stmt(
-		&self,
-		_match_all_topics: &[Topic],
-		_dest: [u8; 32],
-	) -> sp_statement_store::Result<Vec<Vec<u8>>> {
-		unimplemented!();
-	}
-	fn broadcasts_stmt(
-		&self,
-		_match_all_topics: &[Topic],
-	) -> sp_statement_store::Result<Vec<Vec<u8>>> {
-		unimplemented!();
-	}
-	fn posted_clear_stmt(
-		&self,
-		_match_all_topics: &[Topic],
-		_dest: [u8; 32],
-	) -> sp_statement_store::Result<Vec<Vec<u8>>> {
-		unimplemented!();
-	}
-	fn remove_by(&self, who: [u8; 32]) -> sp_statement_store::Result<()> {
-		use sp_statement_store::Proof;
-		let mut guard = self.0.lock().unwrap();
-		guard.retain(|(_, stmt)| {
-			match stmt.proof() {
-				Some(Proof::Ed25519 { signer, .. }) => *signer != who,
-				Some(Proof::Sr25519 { signer, .. }) => *signer != who,
-				// For ECDSA or None, conservatively keep the statement.
-				_ => true,
-			}
-		});
-		Ok(())
-	}
-
-	fn take_recent_statements(
-		&self,
-	) -> sp_statement_store::Result<Vec<(u64, sp_statement_store::Hash, Statement)>> {
-		unimplemented!();
-	}
-
-	fn has_statement(&self, _: &sp_statement_store::Hash) -> bool {
-		unimplemented!();
-	}
-	fn admission_watermark(&self) -> sp_statement_store::Result<u64> {
-		unimplemented!();
-	}
-	fn admitted_statements(
-		&self,
-		_cursor: u64,
-		_watermark: u64,
-		_scan_limit: usize,
-		_filter: &mut dyn FnMut(
-			&sp_statement_store::Hash,
-			&[u8],
-			&Statement,
-		) -> sp_statement_store::FilterDecision,
-	) -> sp_statement_store::Result<sp_statement_store::AdmittedBatch> {
-		unimplemented!();
-	}
-	fn statements_by_hashes(
-		&self,
-		_hashes: &[sp_statement_store::Hash],
-		_filter: &mut dyn FnMut(
-			&sp_statement_store::Hash,
-			&[u8],
-			&Statement,
-		) -> sp_statement_store::FilterDecision,
-	) -> sp_statement_store::Result<(Vec<(sp_statement_store::Hash, Statement)>, usize)> {
-		unimplemented!();
-	}
-}
-
-impl MockStatementStore {
-	pub fn add_stmt(&self, stmt: Statement) {
-		self.0.lock().unwrap().push((stmt.hash(), stmt));
-	}
-	/// The statements held, in the order they were added.
-	pub fn statements(&self) -> Vec<Statement> {
-		self.0.lock().unwrap().iter().map(|(_, statement)| statement.clone()).collect()
-	}
-}
-
-thread_local! {
-	/// See [`MockStatementStore`].
-	static MOCK_STATEMENT_STORE: RefCell<Arc<MockStatementStore>> =
-		RefCell::new(Arc::new(MockStatementStore(Mutex::new(Default::default()))));
-}
-
-/// The statement store the current test's externalities are wired to.
-pub fn mock_statement_store() -> Arc<MockStatementStore> {
-	MOCK_STATEMENT_STORE.with_borrow(Arc::clone)
-}
-
 pub fn new_test_ext() -> sp_io::TestExternalities {
 	use codec::Encode;
 
 	reset_recorded_events();
-	// A thread runs one test after another under `cargo test`, so the store is replaced rather
-	// than cleared: a test starts with nothing another one left behind.
-	MOCK_STATEMENT_STORE
-		.with_borrow_mut(|store| *store = Arc::new(MockStatementStore(Mutex::new(Vec::new()))));
 
 	// Create a page of chunks and compute its hash
 	let chunks: Vec<<Mock as GenerateVerifiable>::StaticChunk> = [(); 1024].to_vec();
@@ -1214,9 +1068,6 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
 	.build_storage()
 	.unwrap();
 	let mut ext = sp_io::TestExternalities::from(c);
-	ext.register_extension(sp_statement_store::runtime_api::StatementStoreExt::new(
-		mock_statement_store(),
-	));
 	// The offchain worker submits the credit tree deliveries as authorized transactions, so it
 	// needs somewhere to submit them to.
 	let (offchain, _offchain_state) = TestOffchainExt::new();
