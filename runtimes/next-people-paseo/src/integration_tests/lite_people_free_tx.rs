@@ -400,7 +400,7 @@ fn lite_people_free_transaction_updates_usage() {
 
 		let outer_call = RuntimeCall::PeopleLite(
 			indiv_pallet_people_lite::Call::<Runtime>::dispatch_as_signer {
-				call: Box::new(nested_call),
+				call: Box::new(nested_call.into()),
 			},
 		);
 

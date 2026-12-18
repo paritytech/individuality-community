@@ -21,7 +21,7 @@ use frame_support::{
 	dispatch::GetDispatchInfo,
 	traits::{
 		fungibles::{Create, Inspect, Mutate},
-		Currency, Get,
+		Currency, Get, GetStorageVersion,
 	},
 };
 use next_asset_hub_paseo_runtime::{
@@ -412,6 +412,10 @@ fn a_feeless_push_into_a_contract_lands_next_to_what_it_holds() {
 	sp_io::TestExternalities::from(storage).execute_with(|| {
 		frame_system::Pallet::<Runtime>::set_block_number(1);
 		pallet_timestamp::Pallet::<Runtime>::set_timestamp(1_000);
+		// Put the in-code storage version of revive, as the genesis of a chain does. Otherwise the
+		// storage version stays at 0 and revive refuses calls below its in-code storage version.
+		pallet_revive::Pallet::<Runtime>::in_code_storage_version()
+			.put::<pallet_revive::Pallet<Runtime>>();
 		let owner = AccountId::from([9u8; 32]);
 		let contract = deploy_contract(&owner);
 		let collection = Scarcity::do_create_collection(owner.clone()).expect("collection");

@@ -55,6 +55,11 @@ fn asset_hub_paseo_genesis(
 				.iter()
 				.cloned()
 				.map(|k| (k, ASSET_HUB_POLKADOT_ED * 4096 * 4096))
+				.chain(core::iter::once((
+					PolkadotXcm::trap_account()
+						.expect("the trap location converts to an account; qed"),
+					ASSET_HUB_POLKADOT_ED,
+				)))
 				.collect(),
 			dev_accounts: None,
 		},
