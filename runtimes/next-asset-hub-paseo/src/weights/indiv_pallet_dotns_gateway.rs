@@ -19,7 +19,7 @@
 //! THIS FILE WAS AUTO-GENERATED USING THE SUBSTRATE BENCHMARK CLI VERSION 66.0.0
 //! DATE: 2026-12-18, STEPS: `50`, REPEAT: `20`, LOW RANGE: `[]`, HIGH RANGE: `[]`
 //! WORST CASE MAP SIZE: `1000000`
-//! HOSTNAME: `parity-weights-b0674d133256ece4`, CPU: `Intel(R) Xeon(R) CPU @ 2.60GHz`
+//! HOSTNAME: `parity-weights-e078a2db6c371ecd`, CPU: `Intel(R) Xeon(R) CPU @ 2.60GHz`
 //! WASM-EXECUTION: `Compiled`, CHAIN: `None`, DB CACHE: 1024
 
 // Executed Command:
@@ -67,7 +67,7 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 	/// Storage: `DotnsGateway::DispatcherAddress` (r:1 w:0)
 	/// Proof: `DotnsGateway::DispatcherAddress` (`max_values`: Some(1), `max_size`: Some(20), added: 515, mode: `MaxEncodedLen`)
 	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
-	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `Measured`)
 	/// Storage: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Proof: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Storage: `Revive::OriginalAccount` (r:1 w:0)
@@ -79,10 +79,10 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 	fn reserve_name() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `2323`
-		//  Estimated: `67035`
-		// Minimum execution time: 116_548_000 picoseconds.
-		Weight::from_parts(123_939_000, 0)
-			.saturating_add(Weight::from_parts(0, 67035))
+		//  Estimated: `5788`
+		// Minimum execution time: 115_026_000 picoseconds.
+		Weight::from_parts(123_445_000, 0)
+			.saturating_add(Weight::from_parts(0, 5788))
 			.saturating_add(T::DbWeight::get().reads(10))
 			.saturating_add(T::DbWeight::get().writes(3))
 	}
@@ -91,7 +91,7 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 	/// Storage: `DotnsGateway::Limits` (r:1 w:0)
 	/// Proof: `DotnsGateway::Limits` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
 	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
-	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `Measured`)
 	/// Storage: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Proof: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Storage: `Revive::OriginalAccount` (r:1 w:0)
@@ -107,10 +107,10 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 	fn register_name() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `2106`
-		//  Estimated: `67035`
-		// Minimum execution time: 47_869_000 picoseconds.
-		Weight::from_parts(51_850_000, 0)
-			.saturating_add(Weight::from_parts(0, 67035))
+		//  Estimated: `5571`
+		// Minimum execution time: 46_133_000 picoseconds.
+		Weight::from_parts(50_018_000, 0)
+			.saturating_add(Weight::from_parts(0, 5571))
 			.saturating_add(T::DbWeight::get().reads(7))
 			.saturating_add(T::DbWeight::get().writes(3))
 	}
@@ -132,8 +132,8 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 		// Proof Size summary in bytes:
 		//  Measured:  `1605`
 		//  Estimated: `4470`
-		// Minimum execution time: 28_898_692_000 picoseconds.
-		Weight::from_parts(29_193_080_000, 0)
+		// Minimum execution time: 28_848_226_000 picoseconds.
+		Weight::from_parts(29_208_943_000, 0)
 			.saturating_add(Weight::from_parts(0, 4470))
 			.saturating_add(T::DbWeight::get().reads(7))
 	}
@@ -143,8 +143,8 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 		// Proof Size summary in bytes:
 		//  Measured:  `324`
 		//  Estimated: `3517`
-		// Minimum execution time: 16_359_000 picoseconds.
-		Weight::from_parts(17_569_000, 0)
+		// Minimum execution time: 16_021_000 picoseconds.
+		Weight::from_parts(17_119_000, 0)
 			.saturating_add(Weight::from_parts(0, 3517))
 			.saturating_add(T::DbWeight::get().reads(1))
 			.saturating_add(T::DbWeight::get().writes(1))
@@ -155,8 +155,8 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 8_470_000 picoseconds.
-		Weight::from_parts(9_201_000, 0)
+		// Minimum execution time: 8_266_000 picoseconds.
+		Weight::from_parts(8_940_000, 0)
 			.saturating_add(Weight::from_parts(0, 0))
 			.saturating_add(T::DbWeight::get().writes(1))
 	}
@@ -166,8 +166,8 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 7_500_000 picoseconds.
-		Weight::from_parts(8_195_000, 0)
+		// Minimum execution time: 7_290_000 picoseconds.
+		Weight::from_parts(7_956_000, 0)
 			.saturating_add(Weight::from_parts(0, 0))
 			.saturating_add(T::DbWeight::get().writes(1))
 	}
@@ -178,7 +178,7 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 	/// Storage: `Revive::OriginalAccount` (r:2 w:1)
 	/// Proof: `Revive::OriginalAccount` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
-	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `Measured`)
 	/// Storage: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Proof: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Storage: `Revive::AccountInfoOf` (r:1 w:0)
@@ -186,10 +186,10 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 	fn call_as_maintainer() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `4418`
-		//  Estimated: `67035`
-		// Minimum execution time: 64_894_000 picoseconds.
-		Weight::from_parts(70_064_000, 0)
-			.saturating_add(Weight::from_parts(0, 67035))
+		//  Estimated: `7883`
+		// Minimum execution time: 62_826_000 picoseconds.
+		Weight::from_parts(67_031_000, 0)
+			.saturating_add(Weight::from_parts(0, 7883))
 			.saturating_add(T::DbWeight::get().reads(7))
 			.saturating_add(T::DbWeight::get().writes(2))
 	}
@@ -199,8 +199,8 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 7_081_000 picoseconds.
-		Weight::from_parts(7_757_000, 0)
+		// Minimum execution time: 6_971_000 picoseconds.
+		Weight::from_parts(7_695_000, 0)
 			.saturating_add(Weight::from_parts(0, 0))
 			.saturating_add(T::DbWeight::get().writes(1))
 	}
@@ -210,8 +210,8 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 9_165_000 picoseconds.
-		Weight::from_parts(10_021_000, 0)
+		// Minimum execution time: 8_995_000 picoseconds.
+		Weight::from_parts(9_768_000, 0)
 			.saturating_add(Weight::from_parts(0, 0))
 			.saturating_add(T::DbWeight::get().writes(1))
 	}
@@ -221,8 +221,8 @@ impl<T: frame_system::Config> indiv_pallet_dotns_gateway::WeightInfo for WeightI
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 8_994_000 picoseconds.
-		Weight::from_parts(9_785_000, 0)
+		// Minimum execution time: 8_733_000 picoseconds.
+		Weight::from_parts(9_580_000, 0)
 			.saturating_add(Weight::from_parts(0, 0))
 			.saturating_add(T::DbWeight::get().writes(1))
 	}

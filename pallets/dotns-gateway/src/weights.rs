@@ -19,7 +19,7 @@
 //! THIS FILE WAS AUTO-GENERATED USING THE SUBSTRATE BENCHMARK CLI VERSION 66.0.0
 //! DATE: 2026-12-18, STEPS: `50`, REPEAT: `20`, LOW RANGE: `[]`, HIGH RANGE: `[]`
 //! WORST CASE MAP SIZE: `1000000`
-//! HOSTNAME: `parity-weights-322c33afb7fc3b15`, CPU: `Intel(R) Xeon(R) CPU @ 2.60GHz`
+//! HOSTNAME: `parity-weights-e078a2db6c371ecd`, CPU: `Intel(R) Xeon(R) CPU @ 2.60GHz`
 //! WASM-EXECUTION: `Compiled`, CHAIN: `None`, DB CACHE: `1024`
 
 // Executed Command:
@@ -82,7 +82,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Storage: `DotnsGateway::DispatcherAddress` (r:1 w:0)
 	/// Proof: `DotnsGateway::DispatcherAddress` (`max_values`: Some(1), `max_size`: Some(20), added: 515, mode: `MaxEncodedLen`)
 	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
-	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `Measured`)
 	/// Storage: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Proof: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Storage: `Revive::OriginalAccount` (r:1 w:0)
@@ -94,9 +94,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	fn reserve_name() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `2323`
-		//  Estimated: `67035`
-		// Minimum execution time: 121_802_000 picoseconds.
-		Weight::from_parts(166_245_000, 67035)
+		//  Estimated: `5788`
+		// Minimum execution time: 118_530_000 picoseconds.
+		Weight::from_parts(137_938_000, 5788)
 			.saturating_add(T::DbWeight::get().reads(10_u64))
 			.saturating_add(T::DbWeight::get().writes(3_u64))
 	}
@@ -105,7 +105,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Storage: `DotnsGateway::Limits` (r:1 w:0)
 	/// Proof: `DotnsGateway::Limits` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
 	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
-	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `Measured`)
 	/// Storage: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Proof: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Storage: `Revive::OriginalAccount` (r:1 w:0)
@@ -121,9 +121,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	fn register_name() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `2106`
-		//  Estimated: `67035`
-		// Minimum execution time: 48_503_000 picoseconds.
-		Weight::from_parts(55_415_000, 67035)
+		//  Estimated: `5571`
+		// Minimum execution time: 48_394_000 picoseconds.
+		Weight::from_parts(56_880_000, 5571)
 			.saturating_add(T::DbWeight::get().reads(7_u64))
 			.saturating_add(T::DbWeight::get().writes(3_u64))
 	}
@@ -145,8 +145,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `1605`
 		//  Estimated: `4470`
-		// Minimum execution time: 28_988_962_000 picoseconds.
-		Weight::from_parts(29_292_693_000, 4470)
+		// Minimum execution time: 29_017_653_000 picoseconds.
+		Weight::from_parts(29_319_083_000, 4470)
 			.saturating_add(T::DbWeight::get().reads(7_u64))
 	}
 	/// Storage: `DotnsGateway::AttestationAllowance` (r:1 w:1)
@@ -155,8 +155,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `324`
 		//  Estimated: `3517`
-		// Minimum execution time: 16_166_000 picoseconds.
-		Weight::from_parts(17_363_000, 3517)
+		// Minimum execution time: 15_832_000 picoseconds.
+		Weight::from_parts(17_070_000, 3517)
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
@@ -166,8 +166,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 8_413_000 picoseconds.
-		Weight::from_parts(9_246_000, 0)
+		// Minimum execution time: 8_195_000 picoseconds.
+		Weight::from_parts(8_904_000, 0)
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
 	/// Storage: `DotnsGateway::DispatcherAddress` (r:0 w:1)
@@ -176,8 +176,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 7_417_000 picoseconds.
-		Weight::from_parts(8_254_000, 0)
+		// Minimum execution time: 7_443_000 picoseconds.
+		Weight::from_parts(8_101_000, 0)
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
 	/// Storage: `DotnsGateway::AllowedMaintainerCalls` (r:1 w:0)
@@ -187,7 +187,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Storage: `Revive::OriginalAccount` (r:2 w:1)
 	/// Proof: `Revive::OriginalAccount` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
-	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `Measured`)
 	/// Storage: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Proof: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Storage: `Revive::AccountInfoOf` (r:1 w:0)
@@ -195,9 +195,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	fn call_as_maintainer() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `4418`
-		//  Estimated: `67035`
-		// Minimum execution time: 63_580_000 picoseconds.
-		Weight::from_parts(68_051_000, 67035)
+		//  Estimated: `7883`
+		// Minimum execution time: 62_526_000 picoseconds.
+		Weight::from_parts(66_508_000, 7883)
 			.saturating_add(T::DbWeight::get().reads(7_u64))
 			.saturating_add(T::DbWeight::get().writes(2_u64))
 	}
@@ -207,8 +207,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 7_110_000 picoseconds.
-		Weight::from_parts(7_811_000, 0)
+		// Minimum execution time: 6_849_000 picoseconds.
+		Weight::from_parts(7_566_000, 0)
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
 	/// Storage: `DotnsGateway::AllowedMaintainerCalls` (r:0 w:1)
@@ -217,8 +217,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 9_269_000 picoseconds.
-		Weight::from_parts(10_159_000, 0)
+		// Minimum execution time: 9_117_000 picoseconds.
+		Weight::from_parts(9_915_000, 0)
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
 	/// Storage: `DotnsGateway::AllowedMaintainerCalls` (r:0 w:1)
@@ -227,8 +227,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 9_137_000 picoseconds.
-		Weight::from_parts(9_964_000, 0)
+		// Minimum execution time: 9_005_000 picoseconds.
+		Weight::from_parts(9_749_000, 0)
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
 }
@@ -248,7 +248,7 @@ impl WeightInfo for () {
 	/// Storage: `DotnsGateway::DispatcherAddress` (r:1 w:0)
 	/// Proof: `DotnsGateway::DispatcherAddress` (`max_values`: Some(1), `max_size`: Some(20), added: 515, mode: `MaxEncodedLen`)
 	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
-	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `Measured`)
 	/// Storage: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Proof: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Storage: `Revive::OriginalAccount` (r:1 w:0)
@@ -260,9 +260,9 @@ impl WeightInfo for () {
 	fn reserve_name() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `2323`
-		//  Estimated: `67035`
-		// Minimum execution time: 121_802_000 picoseconds.
-		Weight::from_parts(166_245_000, 67035)
+		//  Estimated: `5788`
+		// Minimum execution time: 118_530_000 picoseconds.
+		Weight::from_parts(137_938_000, 5788)
 			.saturating_add(RocksDbWeight::get().reads(10_u64))
 			.saturating_add(RocksDbWeight::get().writes(3_u64))
 	}
@@ -271,7 +271,7 @@ impl WeightInfo for () {
 	/// Storage: `DotnsGateway::Limits` (r:1 w:0)
 	/// Proof: `DotnsGateway::Limits` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
 	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
-	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `Measured`)
 	/// Storage: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Proof: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Storage: `Revive::OriginalAccount` (r:1 w:0)
@@ -287,9 +287,9 @@ impl WeightInfo for () {
 	fn register_name() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `2106`
-		//  Estimated: `67035`
-		// Minimum execution time: 48_503_000 picoseconds.
-		Weight::from_parts(55_415_000, 67035)
+		//  Estimated: `5571`
+		// Minimum execution time: 48_394_000 picoseconds.
+		Weight::from_parts(56_880_000, 5571)
 			.saturating_add(RocksDbWeight::get().reads(7_u64))
 			.saturating_add(RocksDbWeight::get().writes(3_u64))
 	}
@@ -311,8 +311,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `1605`
 		//  Estimated: `4470`
-		// Minimum execution time: 28_988_962_000 picoseconds.
-		Weight::from_parts(29_292_693_000, 4470)
+		// Minimum execution time: 29_017_653_000 picoseconds.
+		Weight::from_parts(29_319_083_000, 4470)
 			.saturating_add(RocksDbWeight::get().reads(7_u64))
 	}
 	/// Storage: `DotnsGateway::AttestationAllowance` (r:1 w:1)
@@ -321,8 +321,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `324`
 		//  Estimated: `3517`
-		// Minimum execution time: 16_166_000 picoseconds.
-		Weight::from_parts(17_363_000, 3517)
+		// Minimum execution time: 15_832_000 picoseconds.
+		Weight::from_parts(17_070_000, 3517)
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
@@ -332,8 +332,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 8_413_000 picoseconds.
-		Weight::from_parts(9_246_000, 0)
+		// Minimum execution time: 8_195_000 picoseconds.
+		Weight::from_parts(8_904_000, 0)
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
 	/// Storage: `DotnsGateway::DispatcherAddress` (r:0 w:1)
@@ -342,8 +342,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 7_417_000 picoseconds.
-		Weight::from_parts(8_254_000, 0)
+		// Minimum execution time: 7_443_000 picoseconds.
+		Weight::from_parts(8_101_000, 0)
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
 	/// Storage: `DotnsGateway::AllowedMaintainerCalls` (r:1 w:0)
@@ -353,7 +353,7 @@ impl WeightInfo for () {
 	/// Storage: `Revive::OriginalAccount` (r:2 w:1)
 	/// Proof: `Revive::OriginalAccount` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
-	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `Measured`)
 	/// Storage: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Proof: UNKNOWN KEY `0x735f040a5d490f1107ad9c56f5ca00d24e7b9012096b41c4eb3aaf947f6ea429` (r:1 w:0)
 	/// Storage: `Revive::AccountInfoOf` (r:1 w:0)
@@ -361,9 +361,9 @@ impl WeightInfo for () {
 	fn call_as_maintainer() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `4418`
-		//  Estimated: `67035`
-		// Minimum execution time: 63_580_000 picoseconds.
-		Weight::from_parts(68_051_000, 67035)
+		//  Estimated: `7883`
+		// Minimum execution time: 62_526_000 picoseconds.
+		Weight::from_parts(66_508_000, 7883)
 			.saturating_add(RocksDbWeight::get().reads(7_u64))
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 	}
@@ -373,8 +373,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 7_110_000 picoseconds.
-		Weight::from_parts(7_811_000, 0)
+		// Minimum execution time: 6_849_000 picoseconds.
+		Weight::from_parts(7_566_000, 0)
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
 	/// Storage: `DotnsGateway::AllowedMaintainerCalls` (r:0 w:1)
@@ -383,8 +383,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 9_269_000 picoseconds.
-		Weight::from_parts(10_159_000, 0)
+		// Minimum execution time: 9_117_000 picoseconds.
+		Weight::from_parts(9_915_000, 0)
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
 	/// Storage: `DotnsGateway::AllowedMaintainerCalls` (r:0 w:1)
@@ -393,8 +393,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 9_137_000 picoseconds.
-		Weight::from_parts(9_964_000, 0)
+		// Minimum execution time: 9_005_000 picoseconds.
+		Weight::from_parts(9_749_000, 0)
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
 }
