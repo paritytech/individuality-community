@@ -3085,6 +3085,19 @@ impl<T: frame_system::Config> pallet_revive::WeightInfo for WeightInfo<T> {
 			.saturating_add(Weight::from_parts(0, 6164))
 			.saturating_add(T::DbWeight::get().reads(2))
 	}
+	// NOTE: This weight is not generated. `.github/workflows/runtimes-matrix.json` excludes the
+	// benchmark, so the previous weight is kept. Add it back after regenerating this file.
+	/// Storage: `Balances::Holds` (r:1 w:0)
+	/// Proof: `Balances::Holds` (`max_values`: None, `max_size`: Some(571), added: 3046, mode: `MaxEncodedLen`)
+	fn native_to_pgas_swap_step() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `93`
+		//  Estimated: `4036`
+		// Minimum execution time: 5_217_000 picoseconds.
+		Weight::from_parts(5_759_000, 0)
+			.saturating_add(Weight::from_parts(0, 4036))
+			.saturating_add(T::DbWeight::get().reads(1))
+	}
 	/// Storage: `Revive::DeletionQueue` (r:2 w:1)
 	/// Proof: `Revive::DeletionQueue` (`max_values`: None, `max_size`: Some(174), added: 2649, mode: `MaxEncodedLen`)
 	fn v4_deletion_queue_step() -> Weight {
