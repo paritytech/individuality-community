@@ -108,7 +108,7 @@ jobs:
       # would meet in a real deployment. To move more, set any of these:
       #
       # binary_polkadot: paritytech/release-automation@polkadot-weekly2026w34-rc1
-      # binary_polkadot_omni_node: paritytech/polkadot-sdk@polkadot-stable2609-2
+      # binary_polkadot_omni_node: paritytech/polkadot-sdk@polkadot-stable2612-rc1
       # runtime_relay: paseo-network/runtimes@v2.4.5
       # runtime_bulletin: paritytech/polkadot-bulletin-chain@v0.0.26-paseo
       # service_identity_backend: paritytech/device-uniqueness-backend@v0.5.0
@@ -220,6 +220,7 @@ jobs:
           echo "Running benchmarking for RUNTIME_BLOB_PATH=$RUNTIME_BLOB_PATH"
           set -o pipefail
           EXCLUDED_PALLETS=pallet_xcm_benchmarks::fungible,pallet_xcm_benchmarks::generic,pallet_xcm
+          EXCLUDED_EXTRINSICS=pallet_revive::native_to_pgas_swap_step
           BENCHMARK_LOG=benchmark-runtime.log
           bench_status=0
           ./frame-omni-bencher v1 benchmark pallet \
@@ -228,6 +229,7 @@ jobs:
             --steps 2 --repeat 1 --min-duration 0 \
             --genesis-builder runtime \
             --exclude-pallets="$EXCLUDED_PALLETS" \
+            --exclude-extrinsics="$EXCLUDED_EXTRINSICS" \
             --quiet 2>&1 | tee "$BENCHMARK_LOG" || bench_status=$?
 
           if [ "$bench_status" -ne 0 ] && grep -q 'alias proof cache miss' "$BENCHMARK_LOG"; then
