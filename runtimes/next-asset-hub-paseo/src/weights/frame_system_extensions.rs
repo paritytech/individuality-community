@@ -129,4 +129,16 @@ impl<T: frame_system::Config> frame_system::ExtensionsWeightInfo for WeightInfo<
 		Weight::from_parts(2_778_000, 0)
 			.saturating_add(Weight::from_parts(0, 0))
 	}
+	/// The range of component `l` is `[0, 100000]`.
+	fn decode_extrinsic(l: u32, ) -> Weight {
+		// TODO: regenerate with the cmd bot before merging.
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 980_000 picoseconds.
+		Weight::from_parts(1_047_000, 0)
+			.saturating_add(Weight::from_parts(0, 0))
+			// Standard Error: 356
+			.saturating_add(Weight::from_parts(233_365, 0).saturating_mul(l.into()))
+	}
 }

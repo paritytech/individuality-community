@@ -1573,7 +1573,7 @@ mod pgas_fees {
 	use codec::{Decode, Encode};
 	use frame_support::{
 		assert_ok,
-		dispatch::GetDispatchInfo,
+		dispatch::{DispatchClass, GetDispatchInfo},
 		traits::{
 			fungible::Inspect as FungibleInspect,
 			fungibles::{Inspect as FungiblesInspect, Mutate as FungiblesMutate},
@@ -1746,16 +1746,24 @@ mod pgas_fees {
 				let untipped_cost =
 					before - <Balances as FungibleInspect<AccountId>>::balance(&bob);
 
-				// A larger tip encodes to more bytes, so the length fee grows with it.
+				// A larger tip encodes to more bytes. The length fee and the base fee grow with the
+				// encoded length. The base fee covers the weight of decoding the extrinsic.
 				let tipped = construct_extrinsic_with_tip(Sr25519Keyring::Bob, call, tip);
-				let length_fee_delta = TransactionPayment::length_to_fee(
-					(tipped.encode().len() - untipped_len) as u32,
-				);
+				let tipped_len = tipped.encode().len();
+				let length_fee_delta =
+					TransactionPayment::length_to_fee((tipped_len - untipped_len) as u32);
+				let base_fee = |len| {
+					TransactionPayment::weight_to_fee(System::base_extrinsic_weight(
+						DispatchClass::Normal,
+						len,
+					))
+				};
+				let base_fee_delta = base_fee(tipped_len) - base_fee(untipped_len);
 				let before = <Balances as FungibleInspect<AccountId>>::balance(&bob);
 				assert_ok!(Executive::apply_extrinsic(tipped).unwrap());
 				assert_eq!(
 					before - <Balances as FungibleInspect<AccountId>>::balance(&bob),
-					untipped_cost + tip + length_fee_delta,
+					untipped_cost + length_fee_delta + base_fee_delta + tip,
 					"the tip the V1 signature covers is charged on top of the fee"
 				);
 			});
