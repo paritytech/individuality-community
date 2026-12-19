@@ -59,7 +59,11 @@ mod benchmarks {
 	use indiv_support::traits::PEOPLE_IDENTIFIER;
 	use sp_core::H160;
 
-	#[benchmark]
+	#[benchmark(pov_mode = MaxEncodedLen {
+		// Revive checks on every call that the cursor exists. This check does not cost the maximal
+		// encoded length of the cursor. The weight uses the PoV size that the benchmark measures.
+		MultiBlockMigrations::Cursor: Measured
+	})]
 	fn reserve_name() -> Result<(), BenchmarkError> {
 		T::BenchmarkHelper::set_time(1);
 		let caller: T::AccountId = whitelisted_caller();
@@ -113,7 +117,11 @@ mod benchmarks {
 		Ok(())
 	}
 
-	#[benchmark]
+	#[benchmark(pov_mode = MaxEncodedLen {
+		// Revive checks on every call that the cursor exists. This check does not cost the maximal
+		// encoded length of the cursor. The weight uses the PoV size that the benchmark measures.
+		MultiBlockMigrations::Cursor: Measured
+	})]
 	fn register_name() -> Result<(), BenchmarkError> {
 		let caller: T::AccountId = whitelisted_caller();
 		// 32-byte personhood label (lowercase letters only).
@@ -248,7 +256,11 @@ mod benchmarks {
 		Ok(())
 	}
 
-	#[benchmark]
+	#[benchmark(pov_mode = MaxEncodedLen {
+		// Revive checks on every call that the cursor exists. This check does not cost the maximal
+		// encoded length of the cursor. The weight uses the PoV size that the benchmark measures.
+		MultiBlockMigrations::Cursor: Measured
+	})]
 	fn call_as_maintainer() -> Result<(), BenchmarkError> {
 		let origin = T::MaintenanceOrigin::try_successful_origin()
 			.map_err(|_| BenchmarkError::Weightless)?;
