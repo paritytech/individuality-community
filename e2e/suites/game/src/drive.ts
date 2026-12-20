@@ -112,8 +112,8 @@ const IDENTIFIER_KEY = Binary.toHex(new Uint8Array(65).fill(0x42));
 const blake2_256 = (input: Uint8Array) => blake2b(input, { dkLen: 32 });
 
 /**
- * The alias of the lite person that invites `account` in `signUp`. Each account has its own lite
- * person, whose alias is the bytes of the account.
+ * The alias of the lite person that invites `account` in `signUp`. A lite person invites one
+ * account, ever, so each account has its own lite person, whose alias is the bytes of the account.
  */
 const liteAlias = (account: SS58String) => Binary.toHex(AccountId().enc(account));
 
@@ -122,9 +122,12 @@ const liteAlias = (account: SS58String) => Binary.toHex(AccountId().enc(account)
  *
  * The preimage is `"product/peopl." ++ network_suffix ++ "/"` and the expanded suffix of index 0:
  * the index as a little-endian `u32`, then the first 28 bytes of `blake2_256("product-account-index")`.
+ *
+ * The network suffix is chain storage, so this reads it from the chain instead of using the
+ * `Score.score_context` constant, which the metadata computes from the state it came from.
  */
 async function scoreContext(api: PeopleApi): Promise<string> {
-  const networkSuffix: Uint8Array = await api.query.NetworkSuffix.NetworkSuffix.getValue();
+  const networkSuffix: Uint8Array = await api.query.NetworkSuffix.NetworkSuffix.getValue({ at: "best" });
   const suffix = new Uint8Array(32);
   suffix.set(blake2_256(Binary.fromText("product-account-index")).slice(0, 28), 4);
   const preimage = [
@@ -195,13 +198,14 @@ export async function scheduleGames(
  * which root dispatches with a lite alias origin in the score context.
  */
 export async function signUp(api: PeopleApi, submit: Submit, sudo: Sudo, account: SS58String): Promise<void> {
-  if ((await api.query.Game.Players.getValue(Enum("Account", account))) !== undefined) {
+  if ((await api.query.Game.Players.getValue(Enum("Account", account), { at: "best" })) !== undefined) {
     await submit(
       api.tx.Game.sign_up_with_account({ identifier_key: IDENTIFIER_KEY, airdrops: undefined }),
       "Game.sign_up_with_account",
     );
     return;
   }
+  // The game checks only the context of a lite alias, so `revision` and `ring` are placeholders.
   const origin = Enum("LiteAlias", {
     revision: 0,
     ring: 0,

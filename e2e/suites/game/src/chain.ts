@@ -14,21 +14,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { AccountId, createClient, type PolkadotSigner, type SS58String } from "polkadot-api";
-import { getPolkadotSigner } from "polkadot-api/signer";
+import { AccountId, createClient, type SS58String } from "polkadot-api";
+import { getTxCreator, type SignerTxCreator } from "polkadot-api/tx-creator";
 import { getWsProvider } from "polkadot-api/ws";
 
 import { sr25519CreateDerive } from "@polkadot-labs/hdkd";
 import { DEV_PHRASE, entropyToMiniSecret, mnemonicToEntropy } from "@polkadot-labs/hdkd-helpers";
-import { ASSET_HUB_RPC, customSignedExtensions, PEOPLE_RPC } from "../../../packages/shared/src/client.ts";
+import { ASSET_HUB_RPC, PEOPLE_RPC } from "../../../packages/shared/src/client.ts";
 
-/** Opens the People chain connection. The untyped API needs no PAPI descriptors. */
+/** Opens the People chain connection. The unsafe API does not need PAPI descriptors. */
 export function connect() {
   const client = createClient(getWsProvider(PEOPLE_RPC));
   return { client, api: client.getUnsafeApi() as unknown as PeopleApi };
 }
 
-/** Opens the Asset Hub connection. The untyped API needs no PAPI descriptors. */
+/** Opens the Asset Hub connection. The unsafe API does not need PAPI descriptors. */
 export function connectAssetHub() {
   const client = createClient(getWsProvider(ASSET_HUB_RPC));
   return { client, api: client.getUnsafeApi() as unknown as AssetHubApi };
@@ -40,7 +40,7 @@ export type AssetHubApi = PeopleApi;
 export type PeopleClient = ReturnType<typeof connect>["client"];
 
 /**
- * A value the unsafe API resolves by name at runtime. It carries no generated type.
+ * A value the unsafe API resolves by name at run time. It does not carry a generated type.
  *
  * Descriptors would type these values. They would also cost a `just descriptors` run before every
  * verification. They would break compilation whenever the metadata moves. The chain rejects a wrong
@@ -49,7 +49,7 @@ export type PeopleClient = ReturnType<typeof connect>["client"];
 // biome-ignore lint/suspicious/noExplicitAny: the unsafe API is untyped by construction
 export type Untyped = any;
 
-/** A chain API. PAPI's unsafe interface reaches it without descriptors. */
+/** A chain API. PAPI's unsafe API reaches it without descriptors. */
 export interface PeopleApi {
   query: Untyped;
   tx: Untyped;
@@ -63,7 +63,8 @@ export interface PeopleApi {
  * Decodes call data with the chain's metadata. Throws `Invalid call data` when the bytes do not start
  * with a call.
  *
- * PAPI 2.1.7 also declares a `decodeCallData` static API, which its runtime does not provide.
+ * PAPI 3.3.1 declares `decodeCallData` on the object that `getStaticApis` resolves to, but that
+ * object has `txFromCallData` at run time instead.
  */
 export type TxFromCallData = (callData: Uint8Array) => { decodedCall: DecodedCall };
 
@@ -73,12 +74,6 @@ export interface DecodedCall {
   value: { type: string; value: Untyped };
 }
 
-/** The sign options of a People chain transaction. */
-const PEOPLE_SIGN_OPTIONS = { customSignedExtensions };
-
-/** The sign options of an Asset Hub transaction. Asset Hub has no `VerifyMultiSignature`. */
-export const ASSET_HUB_SIGN_OPTIONS = {};
-
 /** Submits a call wrapped in `Sudo.sudo`. Reports the inner call's result. */
 export type Sudo = (call: Untyped, label: string) => Promise<Untyped>;
 
@@ -86,14 +81,14 @@ export type Sudo = (call: Untyped, label: string) => Promise<Untyped>;
 export type Submit = (tx: Untyped, label: string) => Promise<Untyped>;
 
 /** Derives a signer from the well-known dev phrase. `//Alice` is sudo on the local network. */
-export function devSigner(uri = "//Alice"): PolkadotSigner {
+export function devSigner(uri = "//Alice"): SignerTxCreator {
   const miniSecret = entropyToMiniSecret(mnemonicToEntropy(DEV_PHRASE));
   const keypair = sr25519CreateDerive(miniSecret)(uri);
-  return getPolkadotSigner(keypair.publicKey, "Sr25519", keypair.sign);
+  return getTxCreator(keypair.publicKey, "Sr25519", keypair.sign);
 }
 
 /** The SS58 address of `signer`. */
-export function addressOf(signer: PolkadotSigner): SS58String {
+export function addressOf(signer: SignerTxCreator): SS58String {
   return AccountId().dec(signer.publicKey);
 }
 
@@ -103,13 +98,10 @@ export function toJson(value: unknown): string {
 }
 
 /**
- * Reads the payloads of `event` in a transaction result.
- *
- * The unsafe API returns matches as `{ original, payload }`. The typed API returns the payload alone.
- * This accepts either.
+ * Reads the payloads of `event` in a transaction result. `filter` returns `{ original, payload }`.
  */
 export function eventsOf(result: Untyped, event: Untyped): Untyped[] {
-  return event.filter(result.events).map((match: Untyped) => match?.payload ?? match);
+  return event.filter(result.events).map((match: Untyped) => match.payload);
 }
 
 /**
@@ -117,15 +109,10 @@ export function eventsOf(result: Untyped, event: Untyped): Untyped[] {
  *
  * Both resolve at finalization. Both throw a labeled error on failure. `sudo` also reports a
  * failure of the wrapped call. The outer transaction reports that failure as success.
- * `signOptions` defaults to the People chain's. Asset Hub needs `ASSET_HUB_SIGN_OPTIONS`.
  */
-export function submitters(
-  api: PeopleApi,
-  signer: PolkadotSigner,
-  signOptions: object = PEOPLE_SIGN_OPTIONS,
-) {
+export function submitters(api: PeopleApi, signer: SignerTxCreator) {
   const submit: Submit = async (tx, label) => {
-    const result = await tx.signAndSubmit(signer, signOptions);
+    const result = await tx.createAndSubmit(signer);
     if (!result.ok) {
       throw new Error(`${label} failed: ${toJson(result.dispatchError)}`);
     }
@@ -134,7 +121,7 @@ export function submitters(
   };
 
   const sudo: Sudo = async (call, label) => {
-    const result = await api.tx.Sudo.sudo({ call }).signAndSubmit(signer, signOptions);
+    const result = await api.tx.Sudo.sudo({ call }).createAndSubmit(signer);
     if (!result.ok) {
       throw new Error(`${label}: outer sudo transaction failed: ${toJson(result.dispatchError)}`);
     }

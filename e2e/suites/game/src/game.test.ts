@@ -16,7 +16,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
-import type { PolkadotSigner } from "polkadot-api";
+import type { SignerTxCreator } from "polkadot-api/tx-creator";
 
 import { addressOf, chainNow, connect, devSigner, type Submit, type Sudo, submitters } from "./chain.ts";
 import {
@@ -110,7 +110,7 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("game offchain worker drives the game stat
   let sudo: Sudo;
   let submit: Submit;
   /** The sudo account, which is also the player. */
-  let alice: PolkadotSigner;
+  let alice: SignerTxCreator;
   /** `Game::MinStepPhaseDuration`, read from the chain so the suite follows the runtime's own rules. */
   let minStepPhaseDuration: number;
 
@@ -119,19 +119,12 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("game offchain worker drives the game stat
     alice = devSigner("//Alice");
     ({ sudo, submit } = submitters(chain.api, alice));
 
-    // Raising the log level over RPC avoids editing the tracked zombienet network.toml
-    try {
-      await chain.client._request("system_addLogFilter", ["runtime::indiv-pallet-game=debug"]);
-    } catch (error) {
-      console.warn(`  could not raise the node log level: ${String(error)}`);
-    }
-
     monitor = startMonitor(chain.client, chain.api);
 
     minStepPhaseDuration = await readMinStepPhaseDuration(chain.api);
     console.log(`  MinStepPhaseDuration: ${minStepPhaseDuration}s`);
 
-    const existing = await chain.api.query.Game.Game.getValue();
+    const existing = await chain.api.query.Game.Game.getValue({ at: "best" });
     expect(existing, "a game is already running; wait for it to finish or cancel it").toBe(undefined);
 
     await setPhases(chain.api, sudo, minStepPhaseDuration);
@@ -139,11 +132,6 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("game offchain worker drives the game stat
 
   afterAll(async () => {
     monitor?.stop();
-    try {
-      await chain?.client._request("system_resetLogFilter", []);
-    } catch {
-      // The filter was never raised.
-    }
     console.log(`--- timeline ---\n${monitor?.timeline() ?? ""}`);
     console.log(`--- game step landing ---\n${monitor?.stepReport() ?? ""}`);
     chain?.client.destroy();
