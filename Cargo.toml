@@ -196,7 +196,6 @@ pallet-revive = { version = "0.23.0", default-features = false }
 pallet-revive-fixtures = { version = "0.18.0" }
 pallet-scheduler = { version = "52.0.0", default-features = false }
 pallet-session = { version = "51.0.0", default-features = false }
-pallet-staking = { version = "51.0.0", default-features = false }
 pallet-staking-async = { version = "0.18.0", default-features = false }
 pallet-staking-async-rc-client = { version = "0.14.0", default-features = false }
 pallet-staking-runtime-api = { version = "35.0.0", default-features = false }

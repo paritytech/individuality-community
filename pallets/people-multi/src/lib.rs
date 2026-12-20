@@ -189,9 +189,7 @@ pub mod pallet {
 
 	/// The current individuals we recognise, but not necessarily yet included in a ring.
 	///
-	/// Look-up from the crypto (public) key to the immutable ID of the individual (`PersonalId`). A
-	/// person can have two different entries in this map if they queued a key migration which
-	/// hasn't been enacted yet.
+	/// Look-up from the crypto (public) key to the immutable ID of the individual (`PersonalId`).
 	#[pallet::storage]
 	pub type Keys<T> = CountedStorageMap<_, Blake2_128Concat, MemberOf<T>, PersonalId>;
 
