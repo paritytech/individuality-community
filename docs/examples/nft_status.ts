@@ -12,12 +12,12 @@
  * The People chain serves a block's proofs only while its root is recorded. A
  * block removed before this script first saw it is listed with its leaves unknown.
  */
-import { AccountId, Enum, FixedSizeBinary } from "polkadot-api";
+import { AccountId, Enum } from "polkadot-api";
 import { connectAssetHub, connectPeople, devSigner } from "./lib/client";
 import { type Claimant, type CreditProof, creditRows, formatRows } from "./lib/nft-status";
 
 const CLAIMANT: Claimant = process.env.ALIAS
-  ? Enum("Person", FixedSizeBinary.fromHex(process.env.ALIAS))
+  ? Enum("Person", process.env.ALIAS)
   : Enum("Account", process.env.CLAIMANT ?? AccountId(42).dec(devSigner("//Bob").publicKey));
 const POLL_MS = 6000;
 
@@ -27,7 +27,7 @@ async function main() {
   const proofs = new Map<number, CreditProof[]>();
 
   try {
-    console.log(`Credits of ${CLAIMANT.type} ${CLAIMANT.type === "Person" ? CLAIMANT.value.asHex() : CLAIMANT.value}:`);
+    console.log(`Credits of ${CLAIMANT.type} ${CLAIMANT.value}:`);
     let lastPrinted = "";
     for (;;) {
       const text = formatRows(await creditRows(people.api, assetHub.api, CLAIMANT, proofs));

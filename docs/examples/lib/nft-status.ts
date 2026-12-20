@@ -7,8 +7,8 @@
  *   - People: `NftCreditsApi.nft_claim_credit_blocks` and `nft_claim_credit_proofs`
  *   - Asset Hub: `NftClaimsApi.credit_statuses`
  */
-import type { FixedSizeBinary } from "polkadot-api";
-import type { connectAssetHub, connectPeople } from "./client";
+import type { SizedHex } from "polkadot-api";
+import { chainNow, type connectAssetHub, type connectPeople } from "./client";
 
 type PeopleApi = ReturnType<typeof connectPeople>["api"];
 type AssetHubApi = ReturnType<typeof connectAssetHub>["api"];
@@ -41,9 +41,9 @@ export type Stage =
 
 /** One inclusion proof from `nft_claim_credit_proofs`, which is what `claim` takes. */
 export interface CreditProof {
-  credit: FixedSizeBinary<32>;
+  credit: SizedHex<32>;
   leaf_index: number;
-  proof: FixedSizeBinary<32>[];
+  proof: SizedHex<32>[];
 }
 
 /** The stage of one credit, or of a whole block while its leaves are not known. */
@@ -56,7 +56,7 @@ export interface CreditRow {
    */
   proof?: CreditProof;
   stage: Stage;
-  /** The claim deadline in seconds since the UNIX epoch, once the tree is committed. */
+  /** The claim deadline in seconds since the Unix epoch, once the tree is committed. */
   expiresAt?: bigint;
 }
 
@@ -116,7 +116,7 @@ export async function creditRows(
     }
   }
 
-  const now = BigInt(Math.floor(Date.now() / 1000));
+  const now = BigInt(await chainNow(people));
   for (let start = 0; start < pending.length; start += MAX_STATUS_QUERIES) {
     const batch = pending.slice(start, start + MAX_STATUS_QUERIES);
     const statuses = await assetHub.apis.NftClaimsApi.credit_statuses(

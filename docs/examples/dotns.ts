@@ -10,15 +10,13 @@
  * After this, attesters can reserve lite-person labels (`reserve_name`) and
  * then proven persons can register full-person labels (`register_name`).
  */
-import { AccountId, FixedSizeBinary } from "polkadot-api";
+import { AccountId } from "polkadot-api";
 import { connectAssetHub, devSigner } from "./lib/client";
 import { sudoSubmitter } from "./lib/submit";
 
 // The deployed RootGatewayDispatcher contract (H160). The placeholder lets the
 // example run on a fresh local chain with no contracts deployed.
-const DISPATCHER = FixedSizeBinary.fromHex(
-  process.env.DOTNS_DISPATCHER ?? "0x" + "2a".repeat(20),
-);
+const DISPATCHER = process.env.DOTNS_DISPATCHER ?? "0x" + "2a".repeat(20);
 
 // How many reservations the attester may make.
 const ALLOWANCE = 10;
@@ -32,13 +30,15 @@ async function main() {
 
   try {
     // Dispatcher already set — only topping up the allowance below.
-    const existing = await api.query.DotnsGateway.DispatcherAddress.getValue();
+    const existing = await api.query.DotnsGateway.DispatcherAddress.getValue({
+      at: "best",
+    });
     if (existing) {
-      console.log(`Dispatcher already set: ${existing.asHex()}`);
+      console.log(`Dispatcher already set: ${existing}`);
     } else {
       // Governance points the gateway at the dispatcher contract.
       const setTx = api.tx.DotnsGateway.set_dispatcher_address({ address: DISPATCHER });
-      console.log(`Setting dispatcher address to ${DISPATCHER.asHex()} ...`);
+      console.log(`Setting dispatcher address to ${DISPATCHER} ...`);
       const r = await sudo(setTx.decodedCall, "set_dispatcher_address");
       console.log(`Dispatcher set in block ${r.block.hash}`);
     }
