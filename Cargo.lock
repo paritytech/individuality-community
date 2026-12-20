@@ -6167,7 +6167,6 @@ dependencies = [
  "pallet-revive-fixtures",
  "pallet-scheduler",
  "pallet-session",
- "pallet-staking",
  "pallet-staking-async",
  "pallet-staking-async-rc-client",
  "pallet-staking-runtime-api",
