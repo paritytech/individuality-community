@@ -170,14 +170,21 @@ The current example uses a `rococo-local` relay chain alias in `people-network.t
 
 ## Option 3: People + Asset Hub
 
-To also run a companion Asset Hub that subscribes to the People chain's ring-root updates (needed for the cross-chain examples and the members-notifier soak harness), the repository ships a maintained dual-chain config at `docs/examples/assethub-network.toml`, spawned via `pnpm run node:assethub`:
+To also run the Asset Hub, which the AH-aware examples need, the repository ships a maintained dual-chain config at `docs/examples/assethub-network.toml`, spawned via `pnpm run node:assethub`:
 
 ```bash
 cd docs/examples
-pnpm run setup          # generate descriptors + install deps
+pnpm run setup          # install deps + generate descriptors
 pnpm run node:assethub  # build both runtimes, generate both chain specs, spawn relay + People + AH
 ```
 
-After it is up, open the People↔Asset Hub HRMP channels at runtime and subscribe Asset Hub to ring-root updates with `pnpm run hrmp` / `pnpm run chunks` / `pnpm run subscribe:assethub` (or `pnpm run bootstrap:assethub`). Full instructions — including the additional `solc`/`resolc` and pinned-node-binary prerequisites the Asset Hub runtime needs — are in [`docs/examples/README.md`](examples/README.md#people--asset-hub-dual-chain).
+After it is up, run `pnpm run bootstrap:assethub`. It runs four steps in order:
+
+* `pnpm run hrmp` opens the People↔Asset Hub HRMP channels at run time.
+* `pnpm run chunks` uploads the ring-verifier chunk pages.
+* `pnpm run subscribe` subscribes Asset Hub to ring-root updates for the people and people-lite collections.
+* `ONBOARDING_SIZE=1 pnpm run onboarding` creates the people collection if missing and sets its onboarding size to 1.
+
+Full instructions are in [`docs/examples/README.md`](examples/README.md#people--asset-hub-dual-chain), including the node binaries that must match the pinned polkadot-sdk release. The Asset Hub runtime also needs `solc` and `resolc` to build (see [Build dependencies: solc & resolc](#build-dependencies-solc--resolc)).
 
 See [this](https://docs.polkadot.com/parachains/testing/run-a-parachain-network/) and [this](https://paritytech.github.io/polkadot-sdk/master/polkadot_sdk_docs/guides/your_first_node/index.html) guide in the Polkadot documentation for more details.

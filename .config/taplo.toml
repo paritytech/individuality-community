@@ -28,7 +28,12 @@ reorder_arrays = false
 
 # don't re-order order-dependent node args
 [[rule]]
-include = ["e2e/zombienet/network-snap.toml", "e2e/zombienet/network.toml"]
+include = [
+	"docs/examples/assethub-network.toml",
+	"docs/examples/people-network.toml",
+	"e2e/zombienet/network-snap.toml",
+	"e2e/zombienet/network.toml",
+]
 
 [rule.formatting]
 reorder_arrays = false

@@ -1,22 +1,22 @@
 # Examples
 
-Runnable TypeScript examples for performing calls against a People chain and Asset Hub (when applies), using
+Runnable TypeScript examples for performing calls against the People chain and, where needed, the Asset Hub, using
 [pnpm](https://pnpm.io), [tsx](https://tsx.is) and [PAPI](https://papi.how) (polkadot-api).
 
 Each example is a small script that performs one task end to end. The calls are
 typed from the chain's own metadata.
 
 > [!NOTE]
-> As of the moment of writing _(28th October 2026)_ the [polkadot.js apps UI](https://polkadot.js.org/apps/) can submit ordinary signed transactions, but it cannot build v5 general transactions. It therefore cannot submit `#[pallet::authorize]` calls (e.g. `People.create_people_collection`) or use the custom origin extensions in pipeline v1 (`AsPerson`, `VerifyMultiSignature`, …). Use PAPI for these. [`lib/general-signer.ts`](lib/general-signer.ts) builds a v5 general transaction on pipeline v0.
+> As of the moment of writing _(18th December 2026)_ the [polkadot.js apps UI](https://polkadot.js.org/apps/) can submit ordinary signed transactions, but it cannot build v5 general transactions. It therefore cannot submit `#[pallet::authorize]` calls (e.g. `People.create_people_collection`) or use the custom origin extensions in pipeline v1 (`AsPerson`, `VerifyMultiSignature`, …). Use PAPI for these. [`lib/general-tx-creator.ts`](lib/general-tx-creator.ts) builds a v5 general transaction on pipeline v0.
 
 | Script | Side | What it does |
 |---|---|---|
 | `game_scheduling.ts` | operations | Schedule a game (`Game.schedule_games`). |
 | `airdrop.ts` | operations | Enable an asset and schedule an airdrop event (`Airdrop.enable_asset` / `schedule_event`). |
-| `subscriptions.ts` | operations | Subscribe a parachain to ring-root updates (`MembersNotifier.subscribe`). |
+| `subscriptions.ts` | operations | Subscribe Asset Hub to ring-root updates for the people and people-lite collections (`MembersNotifier.subscribe`). Needs the dual-chain network. |
 | `dotns.ts` | operations | Set the dotNS dispatcher and grant attestation allowance (`DotnsGateway.*`). Runs against the Asset Hub. |
 | `coinage.ts` | usage | Build coin calls — split / transfer / load / unload (`Coinage.*`, encode-only). |
-| `game_participation.ts` | usage | Sign up for a game and build a report (`Game.sign_up_with_account` / `report`). |
+| `game_participation.ts` | usage | Sign up for a game and build a report (`Game.sign_up_with_account` / `sign_up_with_account_lite_invite` / `report`). |
 | `nft_minting.ts` | usage | Play a game for NFT claim credits, follow them to the Asset Hub and claim them (`Game.*`, `NftClaims.claim`). Needs the dual-chain network. |
 | `nft_status.ts` | usage | Print the stage of every NFT claim credit of a claimant as it changes (`NftCreditsApi` / `NftClaimsApi`). Needs the dual-chain network. |
 
@@ -24,16 +24,17 @@ typed from the chain's own metadata.
 
 1. **Install pnpm** — see <https://pnpm.io/installation>.
 
-2. **Bootstrap** — installs dependencies and generates the typed descriptors
+2. **Install dependencies** — installs the packages and generates the typed descriptors
    from the committed chain metadata (offline, no node needed):
    ```bash
    cd docs/examples
    pnpm run setup
    ```
 
-The generated `@polkadot-api/descriptors` package is git-ignored; the `.papi/`
-config and `metadata/*.scale` are committed, so `pnpm run setup` reproduces
-the types offline.
+The `.papi/` config, `metadata/*.scale` and the `package.json` of the generated
+`@polkadot-api/descriptors` package are committed, so `pnpm install` finds the
+package and `pnpm run setup` reproduces the types offline. The rest of that
+package, which `pnpm run setup` generates, is git-ignored.
 
 The `generated/` directory is for local generated artifacts: keep the relay
 bundle under `generated/relaychain-bin/`, and expect `pnpm run spec:people` to
@@ -56,6 +57,12 @@ pnpm run typecheck
 `papi add` also writes `wsUrl`, `genesis` and `codeHash` into
 `.papi/polkadot-api.json`. Remove them before you commit, so that each entry
 keeps only `metadata` and the config does not refer to a local endpoint.
+
+`papi add <key> --wasm <runtime.compact.compressed.wasm>` reads the metadata
+from a built runtime instead of a running chain, and writes only `metadata`.
+
+A refresh also changes `.papi/descriptors/package.json`, so commit it with the
+metadata.
 
 ## Running an example
 
@@ -141,15 +148,17 @@ membership proof material. It still connects to the People chain to read
 
 `game_participation.ts` only signs up if there is an active game in
 `Registration`; it always keeps `report` encode-only because a real report must
-match the player's shuffled group and reporting phase.
+match the player's shuffled group and reporting phase. An active player signs up
+with `sign_up_with_account`. A new or archived account needs a lite person to
+invite it with `sign_up_with_account_lite_invite`. On a local network, sudo
+dispatches that invite as a lite alias (see `lib/sign-up.ts`).
 
 ## People + Asset Hub (dual-chain)
 
 `people-network.toml` / `pnpm run node:people` above spawns the **People chain only** — the
-lightest path, enough for the People examples. The AH-aware examples (`subscriptions`, `dotns`)
-and the [members-notifier soak harness](../../internal/members-notifier-soak) need a companion
-**Asset Hub** that subscribes to People's ring-root updates. That is `assethub-network.toml` /
-`pnpm run node:assethub`.
+lightest path, enough for the People examples. The AH-aware examples (`subscriptions`, `dotns`,
+`nft_minting`, `nft_status`) need the **Asset Hub** too, which `assethub-network.toml` /
+`pnpm run node:assethub` adds.
 
 > **Heavier prerequisites.** The Asset Hub runtime (`next-asset-hub-paseo`) pulls in
 > `pallet-revive`, which needs `solc` + `resolc` at build time (see [`docs/launch.md`](../launch.md)),
@@ -175,14 +184,14 @@ pnpm run node:assethub
 Default ports: relay alice `:10000`, People `:10010`, Asset Hub `:10020`.
 
 Then, from another terminal, bring up the cross-chain link and subscribe AH to ring-root
-updates. The HRMP channels are opened **at runtime** (not at genesis — see
-[`open-hrmp.ts`](open-hrmp.ts) for why), and the required order is **hrmp → chunks → subscribe**:
+updates. The HRMP channels are opened **at run time** (not at genesis; see
+[`open-hrmp.ts`](open-hrmp.ts) for why):
 
 ```bash
-pnpm run hrmp          # force-open People<->AH HRMP channels, wait until both sides see them
-pnpm run chunks        # upload R2e9 ring-verifier chunk pages (enables ring building)
-pnpm run subscribe:assethub   # AH subscribes to the full-people ring-root updates
-ONBOARDING_SIZE=1 pnpm run onboarding   # create the people collection + shrink the cohort for churn
+pnpm run hrmp                          # force-open People<->AH HRMP channels, wait until both sides see them
+pnpm run chunks                        # upload R2e9 and R2e10 ring-verifier chunk pages (enables ring building)
+pnpm run subscribe                     # AH subscribes to ring-root updates for the people and people-lite collections
+ONBOARDING_SIZE=1 pnpm run onboarding  # create the people collection if missing and set its onboarding size to 1
 # or all four in order:
 pnpm run bootstrap:assethub
 ```
@@ -190,16 +199,12 @@ pnpm run bootstrap:assethub
 | Script | What it does |
 |---|---|
 | `hrmp` | Force-open the People↔Asset Hub HRMP channels on the relay and block until both parachains see them (`Hrmp.force_open_hrmp_channel`). |
-| `chunks` | Upload the R2e9 ring-verifier chunk pages to `ChunksManager.add_chunks` so the chain can build ring roots. Reads `chunks/r2e9/` (override with `CHUNKS_DIR`). |
-| `subscribe` | Generic subscribe helper (`MembersNotifier.subscribe`). Defaults to people-lite → para 1000. |
-| `subscribe:assethub` | Convenience wrapper for the dual-chain path: full-people (`R2e9`) → Asset Hub para 1500. |
+| `chunks` | Upload the R2e9 and R2e10 ring-verifier chunk pages to `ChunksManager.add_chunks` so the chain can build ring roots. Reads the chunk pages from `scripts/initial-setup/07-add-zk-chunks.sh`. |
+| `subscribe` | Subscribe Asset Hub (para 1500) to ring-root updates for the people and people-lite collections (`MembersNotifier.subscribe`). |
 | `onboarding` | Create the people collection if missing; only changes onboarding size when `ONBOARDING_SIZE` is set explicitly. |
-| `bootstrap:assethub` | Convenience wrapper for the dual-chain path: `hrmp → chunks → subscribe:assethub → ONBOARDING_SIZE=1 onboarding`. |
+| `bootstrap:assethub` | Convenience wrapper for the dual-chain path: `hrmp → chunks → subscribe → ONBOARDING_SIZE=1 onboarding`. |
 
-The `chunks` step needs the chunk pages on disk first — generate them with the soak harness's
-tool: `internal/members-notifier-soak/scripts/gen-chunks.sh` writes them to `chunks/r2e9/` here.
-
-`open-hrmp.ts` talks to the relay with PAPI's untyped API, so the relay is **not** part of the
+`open-hrmp.ts` talks to the relay with PAPI's unsafe API, so the relay is **not** part of the
 committed metadata and `pnpm run setup` stays offline. To refresh the People and Asset Hub
 metadata from this network, see [Chain metadata](#chain-metadata).
 
@@ -207,6 +212,7 @@ metadata from this network, see [Chain metadata](#chain-metadata).
 
 - **Signing.** The examples sign with the well-known dev key `//Alice` (see
   `lib/client.ts`). Replace it with the real manager-origin / sudo key for
-  operations calls. Never commit a real mnemonic — pass it via the environment.
-- **pnpm + tsx is the documented path**, but the scripts are plain TypeScript;
-  any TypeScript runner (Bun, `ts-node`, native Node ≥ 23.6) runs them too.
+  operations calls. Never commit a real mnemonic.
+- **State reads.** The checks that decide whether an example submits anything
+  read the best block, so they see a change before it is finalized.
+- **pnpm + tsx is the documented path**, but Bun runs the scripts too.
