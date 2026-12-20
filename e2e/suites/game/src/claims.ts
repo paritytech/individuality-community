@@ -14,10 +14,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { AccountId, Enum, type PolkadotSigner, type SS58String } from "polkadot-api";
+import { AccountId, Enum, type SS58String } from "polkadot-api";
+import type { SignerTxCreator } from "polkadot-api/tx-creator";
 
 import {
-  ASSET_HUB_SIGN_OPTIONS,
   type AssetHubApi,
   addressOf,
   devSigner,
@@ -153,8 +153,12 @@ export function claimTx(api: AssetHubApi, proof: CreditProof, collection: number
  * The transaction is included and pays its fee, so the failure is a dispatch error, not a pool
  * rejection.
  */
-export async function expectClaimError(tx: Untyped, signer: PolkadotSigner, expected: string): Promise<void> {
-  const result = await tx.signAndSubmit(signer, ASSET_HUB_SIGN_OPTIONS);
+export async function expectClaimError(
+  tx: Untyped,
+  signer: SignerTxCreator,
+  expected: string,
+): Promise<void> {
+  const result = await tx.createAndSubmit(signer);
   if (result.ok) {
     throw new Error(`the claim succeeded, expected NftClaims.${expected}`);
   }

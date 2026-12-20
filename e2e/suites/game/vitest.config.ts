@@ -24,6 +24,10 @@ export default defineConfig({
     // The scenario drives real games on a live chain. One worker, no parallelism.
     fileParallelism: false,
     hookTimeout: 120_000,
+    // Under an AI agent, vitest defaults to a reporter that hides the output of passing tests, so
+    // this selects the `default` reporter. On CI it also selects `github-actions`, which vitest adds
+    // by itself only when the config does not select a reporter.
+    reporters: process.env.GITHUB_ACTIONS === "true" ? ["default", "github-actions"] : ["default"],
   },
   server: {
     fs: { allow: [new URL("../..", import.meta.url).pathname] },
