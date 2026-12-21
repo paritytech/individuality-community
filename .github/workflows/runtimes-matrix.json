@@ -13,7 +13,7 @@
     "path": "runtimes/next-asset-hub-paseo",
     "header": ".github/scripts/cmd/file_header.txt",
     "bench_features": "runtime-benchmarks",
-    "bench_flags": ""
+    "bench_flags": "--exclude-extrinsics=pallet_revive::native_to_pgas_swap_step"
   },
   {
     "name": "pallet-weights",
