@@ -951,6 +951,16 @@ impl sp_runtime::traits::TryConvert<AccountId, sp_core::sr25519::Public>
 pub struct AirdropBenchmarkHelper;
 
 #[cfg(feature = "runtime-benchmarks")]
+impl AirdropBenchmarkHelper {
+	/// The seed of the key pair that `account_keypair_for(seed)` returns.
+	fn account_entropy(seed: u32) -> [u8; 32] {
+		let mut entropy = [0u8; 32];
+		entropy[..4].copy_from_slice(&seed.to_le_bytes());
+		entropy
+	}
+}
+
+#[cfg(feature = "runtime-benchmarks")]
 impl indiv_pallet_airdrop::benchmarking::BenchmarkHelper<Runtime> for AirdropBenchmarkHelper {
 	fn set_unix_time(now: core::time::Duration) {
 		pallet_timestamp::Now::<Runtime>::put(now.as_millis() as u64);
@@ -1049,9 +1059,7 @@ impl indiv_pallet_airdrop::benchmarking::BenchmarkHelper<Runtime> for AirdropBen
 	fn account_keypair_for(seed: u32) -> (AccountId, sp_core::sr25519::Pair) {
 		use sp_core::Pair as _;
 		use sp_runtime::traits::IdentifyAccount;
-		let mut entropy = [0u8; 32];
-		entropy[..4].copy_from_slice(&seed.to_le_bytes());
-		let pair = sp_core::sr25519::Pair::from_seed(&entropy);
+		let pair = sp_core::sr25519::Pair::from_seed(&Self::account_entropy(seed));
 		let account_id: AccountId = MultiSigner::Sr25519(pair.public()).into_account();
 		(account_id, pair)
 	}
@@ -1206,6 +1214,19 @@ impl
 
 	fn sign_account(seed: u64, msg: &[u8]) -> Signature {
 		Self::sign(seed, msg)
+	}
+
+	/// Signs with sr25519 through the host keystore. A hex seed derives the key pair of
+	/// `sr25519::Pair::from_seed`, so the keystore signs for the account of
+	/// `AirdropBenchmarkHelper::account_keypair_for(seed)`.
+	fn sign_airdrop_account(seed: u32, msg: &[u8]) -> Signature {
+		use sp_io::crypto::{sr25519_generate, sr25519_sign};
+		let entropy = AirdropBenchmarkHelper::account_entropy(seed);
+		let suri = alloc::format!("0x{}", sp_core::hexdisplay::HexDisplay::from(&entropy));
+		let public = sr25519_generate(0.into(), Some(suri.into_bytes()));
+		let signature = sr25519_sign(0.into(), &public, msg)
+			.expect("the benchmark keystore signs with a key it generated; qed");
+		Signature::Sr25519(signature)
 	}
 
 	fn set_valid_time() {

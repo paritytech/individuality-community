@@ -5873,7 +5873,7 @@ mod airdrop {
 	#[test]
 	fn claim_succeeds_after_attended_account_vrf_signup() {
 		// Account-based player who was NOT recognized at game start: they entered the
-		// airdrop draw using the Account VRF variant of `sign_up_with_account_lite_invite`. They
+		// airdrop draw using the Account VRF variant of `sign_up_with_account_lite_invite_v2`. They
 		// later attended (so `last_attended_game == Some(game_index)`) and registered for
 		// personhood (recognition flipped to `Recognized`); from this point they're eligible to
 		// claim.
@@ -5932,7 +5932,7 @@ mod airdrop {
 	#[test]
 	fn claim_succeeds_after_attended_alias_vrf_signup() {
 		// Account-based player who WAS already recognized at game start: they entered the
-		// airdrop draw using the Alias VRF variant of `sign_up_with_account_lite_invite`. They
+		// airdrop draw using the Alias VRF variant of `sign_up_with_account_lite_invite_v2`. They
 		// attended (so `last_attended_game == Some(game_index)`) and their recognition stayed
 		// `Recognized`.
 		new_test_ext().execute_with(|| {
@@ -6708,6 +6708,25 @@ mod airdrop {
 			<MockWeightInfo as WeightInfo>::sign_up_with_account_lite_invite(0),
 		);
 
+		assert_eq!(
+			charged(Call::sign_up_with_account_lite_invite_v2 {
+				account: ALICE,
+				sig: StatementSignature(ALICE),
+				identifier_key: DEFAULT_IDENTIFIER_KEY,
+				airdrops: Some(account_proofs(1)),
+			}),
+			<MockWeightInfo as WeightInfo>::sign_up_with_account_lite_invite_v2(1),
+		);
+		assert_eq!(
+			charged(Call::sign_up_with_account_lite_invite_v2 {
+				account: ALICE,
+				sig: StatementSignature(ALICE),
+				identifier_key: DEFAULT_IDENTIFIER_KEY,
+				airdrops: None,
+			}),
+			<MockWeightInfo as WeightInfo>::sign_up_with_account_lite_invite_v2(0),
+		);
+
 		let stmt_account = id_to_account(0xA11A5);
 		assert_eq!(
 			charged(Call::sign_up_with_alias {
@@ -6943,7 +6962,7 @@ fn integrity_test_rejects_a_player_process_below_the_floor() {
 
 /// A lite person invites themselves, i.e. the account they bound to their alias in the score
 /// context, to play the game.
-mod sign_up_with_account_lite_invite {
+mod sign_up_with_account_lite_invite_v2 {
 	use super::*;
 	use frame_support::dispatch::{DispatchResultWithPostInfo, Pays};
 	use sp_runtime::DispatchError;
@@ -6964,17 +6983,26 @@ mod sign_up_with_account_lite_invite {
 	}
 
 	/// Start a game and return its index. Its registration phase is open, as
-	/// `sign_up_with_account_lite_invite` requires.
+	/// `sign_up_with_account_lite_invite_v2` requires.
 	fn start_game(game_play_time: u32) -> u32 {
 		assert_ok!(Game::new_game(&game_schedule(game_play_time)));
 		crate::Game::<Test>::get().expect("a game is ongoing").index
 	}
 
-	/// A lite invite of `account` by the lite person of `LITE_ALIAS`.
+	/// A lite invite of `account` by the lite person of `LITE_ALIAS`, which `account` signs.
 	fn lite_invite(account: AccountId32) -> DispatchResultWithPostInfo {
-		Game::sign_up_with_account_lite_invite(
+		lite_invite_signed_by(account.clone(), account)
+	}
+
+	/// A lite invite of `account` by the lite person of `LITE_ALIAS`, which `signer` signs.
+	fn lite_invite_signed_by(
+		account: AccountId32,
+		signer: AccountId32,
+	) -> DispatchResultWithPostInfo {
+		Game::sign_up_with_account_lite_invite_v2(
 			runtime_origin_for_lite_alias(&LITE_ALIAS),
 			account,
+			StatementSignature(signer),
 			DEFAULT_IDENTIFIER_KEY,
 			None,
 		)
@@ -7239,9 +7267,10 @@ mod sign_up_with_account_lite_invite {
 		new_test_ext().execute_with(|| {
 			start_game(10);
 			let invite = |origin| {
-				Game::sign_up_with_account_lite_invite(
+				Game::sign_up_with_account_lite_invite_v2(
 					origin,
 					PRODUCT_KEY,
+					StatementSignature(PRODUCT_KEY),
 					DEFAULT_IDENTIFIER_KEY,
 					None,
 				)
@@ -7265,6 +7294,91 @@ mod sign_up_with_account_lite_invite {
 
 			assert!(LiteInvites::<Test>::iter().next().is_none());
 			assert!(Players::<Test>::iter().next().is_none());
+		});
+	}
+
+	/// A lite person cannot sign up an account that does not sign the invite.
+	#[test]
+	fn account_that_does_not_sign_is_not_signed_up() {
+		new_test_ext().execute_with(|| {
+			start_game(10);
+
+			// BOB signs in place of the invited account.
+			assert_noop!(
+				lite_invite_signed_by(PRODUCT_KEY, BOB),
+				Error::<Test>::InvalidLiteInviteSignature
+			);
+		});
+	}
+
+	/// A lite person cannot sign up an archived account that does not sign the invite. The account
+	/// stays archived, so the game counts no absence for it.
+	#[test]
+	fn archived_account_that_does_not_sign_stays_archived() {
+		new_test_ext().execute_with(|| {
+			let player = AccountOrPerson::Account(PRODUCT_KEY);
+
+			// The account plays a game but does not report, so it gets archived.
+			run_game_scenario_with_phase(
+				game_schedule(10),
+				|| {
+					assert_ok!(lite_invite(PRODUCT_KEY));
+				},
+				|| {},
+			);
+			assert!(ArchivedPlayers::<Test>::contains_key(&player));
+
+			// Another lite person names the archived account and signs with an account of their
+			// own.
+			start_game(30);
+			assert_noop!(
+				Game::sign_up_with_account_lite_invite_v2(
+					runtime_origin_for_lite_alias(&[8u8; 32]),
+					PRODUCT_KEY,
+					StatementSignature(BOB),
+					DEFAULT_IDENTIFIER_KEY,
+					None,
+				),
+				Error::<Test>::InvalidLiteInviteSignature
+			);
+			assert!(ArchivedPlayers::<Test>::contains_key(&player));
+		});
+	}
+
+	/// The deprecated call signs an account up without its signature. It records the invited
+	/// account as the call that replaces it does.
+	#[test]
+	#[allow(deprecated)]
+	fn deprecated_call_requires_no_signature() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			start_game(10);
+
+			let post_info = Game::sign_up_with_account_lite_invite(
+				runtime_origin_for_lite_alias(&LITE_ALIAS),
+				PRODUCT_KEY,
+				DEFAULT_IDENTIFIER_KEY,
+				None,
+			)
+			.expect("the lite alias can lite invite");
+
+			assert_eq!(post_info.pays_fee, Pays::No);
+			assert_eq!(LiteInvites::<Test>::get(LITE_ALIAS), Some(PRODUCT_KEY));
+			System::assert_has_event(Event::<Test>::LiteInvited { player: PRODUCT_KEY }.into());
+			let player_info = Players::<Test>::get(AccountOrPerson::Account(PRODUCT_KEY))
+				.expect("the account is a player");
+			assert!(player_info.is_registered());
+			assert!(matches!(player_info.credibility, PlayerCredibility::Invited));
+
+			assert_noop!(
+				Game::sign_up_with_account_lite_invite(
+					runtime_origin_for_lite_alias(&LITE_ALIAS),
+					BOB,
+					DEFAULT_IDENTIFIER_KEY,
+					None,
+				),
+				Error::<Test>::AnotherAccountInvited
+			);
 		});
 	}
 }

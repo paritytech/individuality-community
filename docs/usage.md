@@ -14,10 +14,11 @@ pallet docs (see [Reference](#reference)).
 
 Pallet: `pallets/game`.
 
-- `sign_up_with_account_lite_invite` - sign up for the next game as an account-based player for the
-  first time or after being archived, using a lite person alias.
+- `sign_up_with_account_lite_invite_v2` - sign up for the next game as an account-based player for
+  the first time or after being archived, using a lite person alias. The account signs the invite.
+- `sign_up_with_account_lite_invite` - deprecated. The same without the signature of the account.
 - `sign_up_with_account` - sign up for the next game as an active account-based player. A new or
-  archived account must use `sign_up_with_account_lite_invite`.
+  archived account must use `sign_up_with_account_lite_invite_v2`.
 - `sign_up_with_alias` - sign up for the next game using full personhood provided from another DIM.
 - `unregister` — leave the next game while it still accepts sign-ups.
 - `report` — report your result during the reporting phase.

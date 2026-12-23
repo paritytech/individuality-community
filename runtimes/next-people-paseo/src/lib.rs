@@ -1013,7 +1013,11 @@ impl ContainsPair<RestrictedEntity, RuntimeCall> for OperationAllowedOneTimeExce
 			},
 			RestrictedEntity::PersonalAlias(_) | RestrictedEntity::PersonalIdentity(_) => false,
 			RestrictedEntity::LiteAlias(_) => {
-				matches!(call, RuntimeCall::Game(sign_up_with_account_lite_invite { .. }))
+				matches!(
+					call,
+					RuntimeCall::Game(sign_up_with_account_lite_invite_v2 { .. }) |
+						RuntimeCall::Game(sign_up_with_account_lite_invite { .. })
+				)
 			},
 			RestrictedEntity::LitePerson(_) => false,
 			RestrictedEntity::StmtStoreHolder(_) => matches!(

@@ -75,6 +75,7 @@ pub trait WeightInfo {
 	fn sign_up_with_account_recognized(n: u32, ) -> Weight;
 	fn sign_up_with_alias(n: u32, ) -> Weight;
 	fn sign_up_with_account_lite_invite(n: u32, ) -> Weight;
+	fn sign_up_with_account_lite_invite_v2(n: u32, ) -> Weight;
 	fn report(e: u32, n: u32, ) -> Weight;
 	fn offboard_account() -> Weight;
 	fn offboard_person() -> Weight;
@@ -630,6 +631,54 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().writes(8_u64))
 			.saturating_add(T::DbWeight::get().writes((2_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 273).saturating_mul(n.into()))
+	}
+	/// Storage: `NetworkSuffix::NetworkSuffix` (r:1 w:0)
+	/// Proof: `NetworkSuffix::NetworkSuffix` (`max_values`: Some(1), `max_size`: Some(17), added: 512, mode: `MaxEncodedLen`)
+	/// Storage: `Game::LiteInvites` (r:1 w:1)
+	/// Proof: `Game::LiteInvites` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
+	/// Storage: `Game::Game` (r:1 w:1)
+	/// Proof: `Game::Game` (`max_values`: Some(1), `max_size`: Some(78), added: 573, mode: `MaxEncodedLen`)
+	/// Storage: `Timestamp::Now` (r:1 w:0)
+	/// Proof: `Timestamp::Now` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)
+	/// Storage: `Game::StmtAccountToAlias` (r:1 w:0)
+	/// Proof: `Game::StmtAccountToAlias` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
+	/// Storage: `Game::Players` (r:1 w:1)
+	/// Proof: `Game::Players` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `Game::ArchivedPlayers` (r:1 w:0)
+	/// Proof: `Game::ArchivedPlayers` (`max_values`: None, `max_size`: Some(58), added: 2533, mode: `MaxEncodedLen`)
+	/// Storage: `Score::Participants` (r:1 w:1)
+	/// Proof: `Score::Participants` (`max_values`: None, `max_size`: Some(90), added: 2565, mode: `MaxEncodedLen`)
+	/// Storage: `System::Account` (r:1 w:1)
+	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
+	/// Storage: `Airdrop::Events` (r:1 w:1)
+	/// Proof: `Airdrop::Events` (`max_values`: None, `max_size`: Some(833), added: 3308, mode: `MaxEncodedLen`)
+	/// Storage: `Airdrop::Registrations` (r:1 w:1)
+	/// Proof: `Airdrop::Registrations` (`max_values`: None, `max_size`: Some(105), added: 2580, mode: `MaxEncodedLen`)
+	/// Storage: `Game::PlayerStatementLimits` (r:1 w:1)
+	/// Proof: `Game::PlayerStatementLimits` (`max_values`: Some(1), `max_size`: Some(17), added: 512, mode: `MaxEncodedLen`)
+	/// Storage: `Parameters::Parameters` (r:1 w:0)
+	/// Proof: `Parameters::Parameters` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
+	/// Storage: UNKNOWN KEY `0x3a73746174656d656e745f616c6c6f77616e63653adef12e42f3e487e9b14095` (r:1 w:1)
+	/// Proof: UNKNOWN KEY `0x3a73746174656d656e745f616c6c6f77616e63653adef12e42f3e487e9b14095` (r:1 w:1)
+	/// Storage: `Game::CommunicationIdentifiers` (r:0 w:1)
+	/// Proof: `Game::CommunicationIdentifiers` (`max_values`: None, `max_size`: Some(113), added: 2588, mode: `MaxEncodedLen`)
+	/// The range of component `n` is `[0, 1]`.
+	fn sign_up_with_account_lite_invite_v2(n: u32, ) -> Weight {
+		// Estimate until the benchmark runs: `sign_up_with_account_lite_invite` plus one signature
+		// verification.
+		// Proof Size summary in bytes:
+		//  Measured:  `650 + n * (273 ±0)`
+		//  Estimated: `4298 + n * (273 ±0)`
+		// Minimum execution time: 65_479_000 picoseconds.
+		Weight::from_parts(69_529_631, 4298)
+			// Standard Error: 201_972
+			.saturating_add(Weight::from_parts(668_302_718, 0).saturating_mul(n.into()))
+			.saturating_add(T::DbWeight::get().reads(12_u64))
+			.saturating_add(T::DbWeight::get().reads((2_u64).saturating_mul(n.into())))
+			.saturating_add(T::DbWeight::get().writes(8_u64))
+			.saturating_add(T::DbWeight::get().writes((2_u64).saturating_mul(n.into())))
+			.saturating_add(Weight::from_parts(0, 273).saturating_mul(n.into()))
+			.saturating_add(Weight::from_parts(60_000_000, 0))
 	}
 	/// Storage: `NetworkSuffix::NetworkSuffix` (r:1 w:0)
 	/// Proof: `NetworkSuffix::NetworkSuffix` (`max_values`: Some(1), `max_size`: Some(17), added: 512, mode: `MaxEncodedLen`)
@@ -1557,6 +1606,54 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().writes(8_u64))
 			.saturating_add(RocksDbWeight::get().writes((2_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 273).saturating_mul(n.into()))
+	}
+	/// Storage: `NetworkSuffix::NetworkSuffix` (r:1 w:0)
+	/// Proof: `NetworkSuffix::NetworkSuffix` (`max_values`: Some(1), `max_size`: Some(17), added: 512, mode: `MaxEncodedLen`)
+	/// Storage: `Game::LiteInvites` (r:1 w:1)
+	/// Proof: `Game::LiteInvites` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
+	/// Storage: `Game::Game` (r:1 w:1)
+	/// Proof: `Game::Game` (`max_values`: Some(1), `max_size`: Some(78), added: 573, mode: `MaxEncodedLen`)
+	/// Storage: `Timestamp::Now` (r:1 w:0)
+	/// Proof: `Timestamp::Now` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)
+	/// Storage: `Game::StmtAccountToAlias` (r:1 w:0)
+	/// Proof: `Game::StmtAccountToAlias` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
+	/// Storage: `Game::Players` (r:1 w:1)
+	/// Proof: `Game::Players` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `Game::ArchivedPlayers` (r:1 w:0)
+	/// Proof: `Game::ArchivedPlayers` (`max_values`: None, `max_size`: Some(58), added: 2533, mode: `MaxEncodedLen`)
+	/// Storage: `Score::Participants` (r:1 w:1)
+	/// Proof: `Score::Participants` (`max_values`: None, `max_size`: Some(90), added: 2565, mode: `MaxEncodedLen`)
+	/// Storage: `System::Account` (r:1 w:1)
+	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
+	/// Storage: `Airdrop::Events` (r:1 w:1)
+	/// Proof: `Airdrop::Events` (`max_values`: None, `max_size`: Some(833), added: 3308, mode: `MaxEncodedLen`)
+	/// Storage: `Airdrop::Registrations` (r:1 w:1)
+	/// Proof: `Airdrop::Registrations` (`max_values`: None, `max_size`: Some(105), added: 2580, mode: `MaxEncodedLen`)
+	/// Storage: `Game::PlayerStatementLimits` (r:1 w:1)
+	/// Proof: `Game::PlayerStatementLimits` (`max_values`: Some(1), `max_size`: Some(17), added: 512, mode: `MaxEncodedLen`)
+	/// Storage: `Parameters::Parameters` (r:1 w:0)
+	/// Proof: `Parameters::Parameters` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
+	/// Storage: UNKNOWN KEY `0x3a73746174656d656e745f616c6c6f77616e63653adef12e42f3e487e9b14095` (r:1 w:1)
+	/// Proof: UNKNOWN KEY `0x3a73746174656d656e745f616c6c6f77616e63653adef12e42f3e487e9b14095` (r:1 w:1)
+	/// Storage: `Game::CommunicationIdentifiers` (r:0 w:1)
+	/// Proof: `Game::CommunicationIdentifiers` (`max_values`: None, `max_size`: Some(113), added: 2588, mode: `MaxEncodedLen`)
+	/// The range of component `n` is `[0, 1]`.
+	fn sign_up_with_account_lite_invite_v2(n: u32, ) -> Weight {
+		// Estimate until the benchmark runs: `sign_up_with_account_lite_invite` plus one signature
+		// verification.
+		// Proof Size summary in bytes:
+		//  Measured:  `650 + n * (273 ±0)`
+		//  Estimated: `4298 + n * (273 ±0)`
+		// Minimum execution time: 65_479_000 picoseconds.
+		Weight::from_parts(69_529_631, 4298)
+			// Standard Error: 201_972
+			.saturating_add(Weight::from_parts(668_302_718, 0).saturating_mul(n.into()))
+			.saturating_add(RocksDbWeight::get().reads(12_u64))
+			.saturating_add(RocksDbWeight::get().reads((2_u64).saturating_mul(n.into())))
+			.saturating_add(RocksDbWeight::get().writes(8_u64))
+			.saturating_add(RocksDbWeight::get().writes((2_u64).saturating_mul(n.into())))
+			.saturating_add(Weight::from_parts(0, 273).saturating_mul(n.into()))
+			.saturating_add(Weight::from_parts(60_000_000, 0))
 	}
 	/// Storage: `NetworkSuffix::NetworkSuffix` (r:1 w:0)
 	/// Proof: `NetworkSuffix::NetworkSuffix` (`max_values`: Some(1), `max_size`: Some(17), added: 512, mode: `MaxEncodedLen`)
