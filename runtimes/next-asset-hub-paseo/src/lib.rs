@@ -2241,9 +2241,9 @@ impl
 }
 
 parameter_types! {
-	/// Metered ceiling for one collection minter contract call. A claim into a
-	/// contract-registered collection reserves this plus revive's dispatch base, refunded to what
-	/// the call really consumed. Any other claim reserves nothing.
+	/// Metered ceiling for one collection minter contract call. Every claim reserves this plus
+	/// revive's dispatch base, whatever the registration of its collection. The claim is refunded
+	/// down to what its selection consumed, which is nothing unless a minter contract ran.
 	///
 	/// The ceiling is the only bound on a minter call. It covers loading the minter's code and
 	/// any code the minter delegates to, at about one byte of proof per byte of code. A minter
@@ -2294,21 +2294,7 @@ impl NftClaimsCollectionSelector {
 }
 
 impl indiv_pallet_nft_claims::CollectionSelector<AccountId> for NftClaimsCollectionSelector {
-	fn max_weight(collection: indiv_pallet_scarcity::CollectionId) -> Weight {
-		// Only a contract-registered collection reserves the minter ceiling. The claim's weight
-		// function makes this read, where it is not charged.
-		match indiv_pallet_nft_claims::CollectionMinters::<Runtime>::get(collection) {
-			Some(minter)
-				if matches!(
-					minter.selection,
-					indiv_pallet_nft_claims::ItemSelection::Contract(_)
-				) =>
-				Self::contract_max_weight(),
-			_ => Weight::zero(),
-		}
-	}
-
-	fn contract_max_weight() -> Weight {
+	fn max_weight() -> Weight {
 		NftClaimsSelectorWeightLimit::get().saturating_add(revive_call_overhead())
 	}
 
@@ -4401,42 +4387,49 @@ mod tests {
 		assert_eq!(&data[36..], &credit);
 	}
 
-	/// The selector reservation follows the collection's registration, and the contract ceiling
-	/// carries revive's dispatch base on top of the metered limit.
+	/// A claim declares the same weight whatever the registration of its collection, the
+	/// contract ceiling included. The ceiling carries revive's dispatch base on top of the
+	/// metered limit.
 	#[test]
-	fn minter_selection_reservation_follows_the_registration() {
+	fn minter_selection_reservation_ignores_the_registration() {
+		use frame_support::dispatch::GetDispatchInfo;
 		use indiv_pallet_nft_claims::{
-			CollectionMinter, CollectionMinters, CollectionSelector, ItemSelection,
+			ClaimantKind, CollectionMinter, CollectionMinters, CollectionSelector, ItemSelection,
 		};
 
 		sp_io::TestExternalities::default().execute_with(|| {
 			let collection = 7u32;
-			assert_eq!(NftClaimsCollectionSelector::max_weight(collection), Weight::zero());
+			let ceiling = NftClaimsCollectionSelector::max_weight();
+			let claim_weight = || {
+				RuntimeCall::NftClaims(indiv_pallet_nft_claims::Call::claim {
+					claimant: ClaimantKind::Account,
+					block: 1,
+					credit: [0u8; 32],
+					leaf_index: 0,
+					proof: Default::default(),
+					collection,
+					mint_to: AccountId::new([2u8; 32]),
+				})
+				.get_dispatch_info()
+				.call_weight
+			};
 
-			CollectionMinters::<Runtime>::insert(
-				collection,
-				CollectionMinter {
-					owner: AccountId::new([1u8; 32]),
-					selection: ItemSelection::Random,
-				},
-			);
-			assert_eq!(NftClaimsCollectionSelector::max_weight(collection), Weight::zero());
+			// The collection has no registration.
+			let unregistered = claim_weight();
+			assert!(unregistered.all_gte(ceiling));
 
-			CollectionMinters::<Runtime>::insert(
-				collection,
-				CollectionMinter {
-					owner: AccountId::new([1u8; 32]),
-					selection: ItemSelection::Contract(sp_core::H160::zero()),
-				},
-			);
-			assert_eq!(
-				NftClaimsCollectionSelector::max_weight(collection),
-				NftClaimsCollectionSelector::contract_max_weight()
-			);
+			for selection in [ItemSelection::Random, ItemSelection::Contract(sp_core::H160::zero())]
+			{
+				CollectionMinters::<Runtime>::insert(
+					collection,
+					CollectionMinter { owner: AccountId::new([1u8; 32]), selection },
+				);
+				assert_eq!(claim_weight(), unregistered);
+			}
+
 			// Above the metered limit in both dimensions, so a ceiling that drops the dispatch
 			// base fails here.
-			assert!(NftClaimsSelectorWeightLimit::get()
-				.all_lt(NftClaimsCollectionSelector::contract_max_weight()));
+			assert!(NftClaimsSelectorWeightLimit::get().all_lt(ceiling));
 		});
 	}
 
