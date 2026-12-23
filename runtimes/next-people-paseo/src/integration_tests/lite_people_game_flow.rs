@@ -16,11 +16,36 @@
 
 //! A lite person plays the game for free with an account of their choosing: they bind an account to
 //! their alias in the score context, so that it can act as that alias, and it signs itself up with
-//! `sign_up_with_account_lite_invite`, without holding any funds.
+//! `sign_up_with_account_lite_invite_v2`, without holding any funds.
 
 use super::*;
+#[cfg(feature = "runtime-benchmarks")]
+use crate::people::{AirdropBenchmarkHelper, GamePalletBenchmarkHelper};
 use frame_support::assert_ok;
+#[cfg(feature = "runtime-benchmarks")]
+use indiv_pallet_airdrop::benchmarking::BenchmarkHelper as _;
+#[cfg(feature = "runtime-benchmarks")]
+use indiv_pallet_game::BenchmarkHelper as _;
 use indiv_support::traits::ContextualAlias;
+#[cfg(feature = "runtime-benchmarks")]
+use sp_runtime::traits::Verify;
+
+/// Schedules a game and advances to its registration phase, which the lite invite requires.
+fn open_game_registration() -> indiv_pallet_game::GameScheduleOf<Runtime> {
+	setup_people(5001);
+	reduce_game_phase_durations();
+	let now = (pallet_timestamp::Now::<Runtime>::get() / 1000) as u32;
+	let schedule = indiv_pallet_game::GameSchedule {
+		game_play_time: now + IN_BETWEEN_GAMES,
+		rounds: 1,
+		max_group_size: 2,
+		airdrops: Default::default(),
+		tenure_claim_window: 0,
+	};
+	assert_ok!(Game::schedule_games(RuntimeOrigin::root(), vec![schedule.clone()]));
+	advance_until_time(GameTimes::<Runtime>::registration_start(&schedule));
+	schedule
+}
 
 /// The whole flow: an attested lite person binds a product key to their alias in the score
 /// context, that key signs itself up for a game and plays it, and neither account ever holds or
@@ -65,26 +90,16 @@ fn lite_person_plays_the_game_for_free_with_a_product_key() {
 		// ─────────────────────────────────────
 		// A game is scheduled and its registration phase is open, which the lite invite requires.
 		// ─────────────────────────────────────
-		setup_people(5001);
-		reduce_game_phase_durations();
-		let now = (pallet_timestamp::Now::<Runtime>::get() / 1000) as u32;
-		let schedule = indiv_pallet_game::GameSchedule {
-			game_play_time: now + IN_BETWEEN_GAMES,
-			rounds: 1,
-			max_group_size: 2,
-			airdrops: Default::default(),
-			tenure_claim_window: 0,
-		};
-		assert_ok!(Game::schedule_games(RuntimeOrigin::root(), vec![schedule.clone()]));
-		advance_until_time(GameTimes::<Runtime>::registration_start(&schedule));
+		let schedule = open_game_registration();
 
 		// ─────────────────────────────────────
-		// The product key, acting as the lite alias, names itself as the playing account. The
-		// transaction is free: the lite alias origin holds an allowance in
+		// The product key, acting as the lite alias, names itself as the playing account and signs
+		// the invite. The transaction is free: the lite alias origin holds an allowance in
 		// pallet-origin-restriction.
 		// ─────────────────────────────────────
-		let lite_invite = indiv_pallet_game::Call::<Runtime>::sign_up_with_account_lite_invite {
+		let lite_invite = indiv_pallet_game::Call::<Runtime>::sign_up_with_account_lite_invite_v2 {
 			account: product_key.clone(),
+			sig: sign_lite_invite(&product_pair, &score_alias),
 			identifier_key: [0u8; 65],
 			airdrops: None,
 		};
@@ -123,5 +138,70 @@ fn lite_person_plays_the_game_for_free_with_a_product_key() {
 		);
 		assert_eq!(Balances::free_balance(product_key), 0);
 		assert_eq!(Balances::free_balance(lite_account), 0);
+	});
+}
+
+/// The invited account signs the alias of the lite person. A lite invite with the signature of
+/// another account or for another alias signs nobody up.
+#[test]
+fn lite_invite_needs_the_signature_of_the_invited_account() {
+	new_test_ext().execute_with(|| {
+		let product_pair = sr25519::Pair::from_seed(&[78u8; 32]);
+		let product_key = pair_to_account_id(&product_pair);
+		let product_player = AccountOrPerson::Account(product_key.clone());
+		let other_pair = sr25519::Pair::from_seed(&[79u8; 32]);
+		bind_player_to_lite_person(&sr25519::Pair::from_seed(&[77u8; 32]), &product_pair);
+		let alias = indiv_pallet_people_lite::AccountToAlias::<Runtime>::get(&product_key)
+			.expect("the product key is bound to the lite alias")
+			.ca
+			.alias;
+
+		open_game_registration();
+
+		// The product key, acting as the lite alias, names itself with the signature `sig`.
+		let lite_invite = |sig: MultiSignature| {
+			let call = indiv_pallet_game::Call::<Runtime>::sign_up_with_account_lite_invite_v2 {
+				account: product_key.clone(),
+				sig,
+				identifier_key: [0u8; 65],
+				airdrops: None,
+			};
+			Executive::apply_extrinsic(build_as_lite_alias_with_account_ext(
+				&product_pair,
+				call.into(),
+			))
+			.expect("the lite invite transaction is valid")
+		};
+		let invalid_signature =
+			Err(indiv_pallet_game::Error::<Runtime>::InvalidLiteInviteSignature.into());
+
+		// Another account signs the invite.
+		assert_eq!(lite_invite(sign_lite_invite(&other_pair, &alias)), invalid_signature);
+		// The account signs the invite of another lite person.
+		assert_eq!(lite_invite(sign_lite_invite(&product_pair, &[1u8; 32])), invalid_signature);
+		assert!(!indiv_pallet_game::Players::<Runtime>::contains_key(&product_player));
+		assert!(!indiv_pallet_game::LiteInvites::<Runtime>::contains_key(alias));
+
+		assert_eq!(lite_invite(sign_lite_invite(&product_pair, &alias)), Ok(()));
+		assert!(indiv_pallet_game::Players::<Runtime>::contains_key(&product_player));
+	});
+}
+
+/// The benchmark of `sign_up_with_account_lite_invite_v2` signs the invite with the helper of the
+/// runtime. The helper signs for the account that the airdrop helper returns for the same seed.
+#[cfg(feature = "runtime-benchmarks")]
+#[test]
+fn benchmark_helper_signs_as_the_airdrop_account() {
+	let mut ext = new_test_ext();
+	ext.register_extension(sp_keystore::KeystoreExt::new(
+		sp_keystore::testing::MemoryKeystore::new(),
+	));
+	ext.execute_with(|| {
+		let (account, _) = AirdropBenchmarkHelper::account_keypair_for(0);
+
+		let signature = GamePalletBenchmarkHelper::sign_airdrop_account(0, b"message");
+
+		assert!(signature.verify(&b"message"[..], &account));
+		assert!(!signature.verify(&b"another message"[..], &account));
 	});
 }

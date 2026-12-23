@@ -1101,8 +1101,14 @@ fn bind_player_to_lite_person(lite_pair: &sr25519::Pair, player: &sr25519::Pair)
 /// [`bind_player_to_lite_person`].
 #[track_caller]
 fn exec_lite_invite(player: &sr25519::Pair, identifier_key: [u8; 65]) {
-	let lite_invite = indiv_pallet_game::Call::<Runtime>::sign_up_with_account_lite_invite {
-		account: pair_to_account_id(player),
+	let account = pair_to_account_id(player);
+	let alias = indiv_pallet_people_lite::AccountToAlias::<Runtime>::get(&account)
+		.expect("the player is bound to a lite alias")
+		.ca
+		.alias;
+	let lite_invite = indiv_pallet_game::Call::<Runtime>::sign_up_with_account_lite_invite_v2 {
+		account,
+		sig: sign_lite_invite(player, &alias),
 		identifier_key,
 		airdrops: None,
 	};
@@ -1110,6 +1116,15 @@ fn exec_lite_invite(player: &sr25519::Pair, identifier_key: [u8; 65]) {
 	Executive::apply_extrinsic(uxt)
 		.expect("the lite invite transaction is valid")
 		.expect("the lite invite dispatch succeeds");
+}
+
+/// The proof of ownership of `signer` by the lite person with `alias`.
+fn sign_lite_invite(signer: &sr25519::Pair, alias: &Alias) -> MultiSignature {
+	let msg = (indiv_pallet_game::Pallet::<Runtime>::lite_invite_msg_base(), alias)
+		.using_encoded(sp_io::hashing::blake2_256);
+	MultiSignature::from(
+		signer.sign(&indiv_pallet_game::Pallet::<Runtime>::account_signing_payload(&msg)),
+	)
 }
 
 /// Build a transaction dispatching `call` from the lite alias of `lite_secret` in `context`, with a
