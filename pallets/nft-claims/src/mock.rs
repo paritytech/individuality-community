@@ -17,8 +17,7 @@
 //! Mock runtime for the nft-claims pallet tests.
 
 use crate::{
-	self as pallet_nft_claims, ClaimantKind, CollectionMinter, CollectionSelector, Event,
-	ItemSelection, Selection, SelectionError,
+	self as pallet_nft_claims, ClaimantKind, CollectionSelector, Event, Selection, SelectionError,
 };
 use codec::{Decode, Encode};
 use frame_support::{
@@ -394,15 +393,7 @@ pub struct ReentrantClaim {
 /// selector dispatches it before returning, as a reentrant minter contract would.
 pub struct MockSelector;
 impl CollectionSelector<u64> for MockSelector {
-	fn max_weight(collection: CollectionId) -> Weight {
-		match crate::CollectionMinters::<Test>::get(collection) {
-			Some(CollectionMinter { selection: ItemSelection::Contract(_), .. }) =>
-				SELECTOR_MAX_WEIGHT,
-			_ => Weight::zero(),
-		}
-	}
-
-	fn contract_max_weight() -> Weight {
+	fn max_weight() -> Weight {
 		SELECTOR_MAX_WEIGHT
 	}
 

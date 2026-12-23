@@ -164,11 +164,7 @@ parameter_types! {
 /// claims are outside this crate's surface, so `select` is never asked.
 pub struct MockSelector;
 impl CollectionSelector<AccountId32> for MockSelector {
-	fn max_weight(_collection: CollectionId) -> Weight {
-		Weight::from_parts(1_000_000, 5_000)
-	}
-
-	fn contract_max_weight() -> Weight {
+	fn max_weight() -> Weight {
 		Weight::from_parts(1_000_000, 5_000)
 	}
 

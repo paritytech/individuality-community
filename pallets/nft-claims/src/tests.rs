@@ -446,7 +446,6 @@ mod claim {
 	#[test]
 	fn the_declared_weight_follows_the_claimant_kind() {
 		new_test_ext().execute_with(|| {
-			register_collection(ItemSelection::Contract(CONTRACT));
 			let weight_of = |claimant| {
 				crate::Call::<Test>::claim {
 					claimant,
@@ -461,8 +460,8 @@ mod claim {
 				.call_weight
 			};
 
-			// Both kinds are charged the draining branch, plus the contract collection's
-			// selector ceiling and the mint hooks.
+			// Both kinds are charged the draining branch, plus the selector ceiling and the mint
+			// hooks.
 			assert_eq!(
 				weight_of(ClaimantKind::Account),
 				<Test as Config>::WeightInfo::claim_last_account(4)
@@ -479,10 +478,9 @@ mod claim {
 		});
 	}
 
-	/// Only a contract-registered collection reserves the selector ceiling. A random or
-	/// unregistered one runs no contract, so its claims must not pay for one.
+	/// Every claim reserves the selector ceiling, whatever the registration of its collection.
 	#[test]
-	fn the_declared_weight_follows_the_collection_registration() {
+	fn the_declared_weight_ignores_the_collection_registration() {
 		new_test_ext().execute_with(|| {
 			register_named_collection(COLLECTION, 2, ItemSelection::Random);
 			register_named_collection(COLLECTION + 1, 2, ItemSelection::Contract(CONTRACT));
@@ -499,14 +497,64 @@ mod claim {
 				.get_dispatch_info()
 				.call_weight
 			};
-			let unreserved = <Test as Config>::WeightInfo::claim_last_account(4)
+			let reserved = <Test as Config>::WeightInfo::claim_last_account(4)
+				.saturating_add(SELECTOR_MAX_WEIGHT)
 				.saturating_add(MINT_HOOK_WEIGHT);
 
-			assert_eq!(weight_of(COLLECTION), unreserved);
-			assert_eq!(weight_of(COLLECTION + 1), unreserved.saturating_add(SELECTOR_MAX_WEIGHT));
-			// An unregistered collection reserves nothing: its claim fails before a selector
-			// runs.
-			assert_eq!(weight_of(COLLECTION + 2), unreserved);
+			assert_eq!(weight_of(COLLECTION), reserved);
+			assert_eq!(weight_of(COLLECTION + 1), reserved);
+			// A collection with no registration.
+			assert_eq!(weight_of(COLLECTION + 2), reserved);
+		});
+	}
+
+	/// A claim is weighed before its transaction runs, and an earlier call of that transaction
+	/// can register a minter contract in between. The contract then runs on the weight the
+	/// claim declared, even when it consumes its whole ceiling.
+	#[test]
+	fn a_minter_contract_registered_after_the_claim_is_weighed_runs_on_declared_weight() {
+		new_test_ext().execute_with(|| {
+			let awards = awards();
+			// The collection has a random selection when the claim is weighed.
+			store_tree(&awards);
+			let proof = proof_of(&awards, 0);
+			let nodes = proof.len() as u32;
+			let charged = crate::Call::<Test>::claim {
+				claimant: ClaimantKind::Account,
+				block: BLOCK,
+				credit: [1u8; 32],
+				leaf_index: 0,
+				proof: proof.clone(),
+				collection: COLLECTION,
+				mint_to: PURSE,
+			}
+			.get_dispatch_info()
+			.call_weight;
+
+			register_collection(ItemSelection::Contract(CONTRACT));
+			// The selector reports more than its ceiling, so the claim charges the whole ceiling.
+			SelectorOverreports::set(&true);
+			let post = NftClaims::claim(
+				RuntimeOrigin::signed(ALICE),
+				ClaimantKind::Account,
+				BLOCK,
+				[1u8; 32],
+				0,
+				proof,
+				COLLECTION,
+				PURSE,
+			)
+			.expect("the claim goes through");
+
+			assert_eq!(SelectorCalls::get().len(), 1, "the claim runs the minter contract");
+			let actual = post.actual_weight.expect("a claim reports its weight");
+			assert_eq!(
+				actual,
+				<MockWeightInfo as crate::WeightInfo>::claim_account(nodes)
+					.saturating_add(SELECTOR_MAX_WEIGHT)
+					.saturating_add(MINT_HOOK_WEIGHT)
+			);
+			assert!(actual.all_lte(charged), "the claim consumes no more than it declared");
 		});
 	}
 
@@ -767,15 +815,19 @@ mod claim {
 			)
 			.expect("the claim goes through");
 
-			// A random registration reserves no selector weight, so a draining claim reports what
-			// it was charged: the draining branch and the mint hooks.
+			// A random selection runs no contract, so a draining claim is refunded the whole
+			// selector reservation. It pays the draining branch and the mint hooks.
 			let actual = post.actual_weight.expect("a claim reports its weight");
 			assert_eq!(
 				actual,
 				<MockWeightInfo as crate::WeightInfo>::claim_last_account(nodes)
 					.saturating_add(MINT_HOOK_WEIGHT)
 			);
-			assert_eq!(actual, charged, "a random claim has no reservation to refund");
+			assert_eq!(
+				charged,
+				actual.saturating_add(SELECTOR_MAX_WEIGHT),
+				"the refund of a draining random claim is the selector reservation"
+			);
 		});
 	}
 
@@ -1797,9 +1849,10 @@ mod claim {
 			let person_last = <Test as Config>::WeightInfo::claim_last_person(proof.len() as u32)
 				.saturating_add(MINT_HOOK_WEIGHT);
 
-			// The random branch reserves no selector weight, so its refund covers only the
-			// draining branch it did not take.
-			assert_eq!(charged_for(ClaimantKind::Account), account_last);
+			// The random branch runs no selector, so its refund covers the whole selector
+			// reservation and the draining branch it did not take.
+			let charged = charged_for(ClaimantKind::Account);
+			assert_eq!(charged, account_last.saturating_add(SELECTOR_MAX_WEIGHT));
 			let post = NftClaims::claim(
 				RuntimeOrigin::signed(ALICE),
 				ClaimantKind::Account,
@@ -1812,6 +1865,7 @@ mod claim {
 			)
 			.expect("random-branch claim succeeds");
 			assert_eq!(post.actual_weight, Some(account_minted));
+			assert!(account_minted.all_lt(charged));
 
 			// The contract branch reserves the ceiling and pays what the selector consumed, which
 			// is below it.
@@ -1845,7 +1899,8 @@ mod claim {
 		new_test_ext().execute_with(|| {
 			let awards = awards();
 			store_tree(&awards);
-			// The contract registration puts a refundable reservation on every charge below.
+			// Every charge below carries the refundable selector reservation. The contract
+			// registration makes the claims that reach the selection run the selector.
 			register_collection(ItemSelection::Contract(CONTRACT));
 
 			let proof = proof_of(&awards, 0);
