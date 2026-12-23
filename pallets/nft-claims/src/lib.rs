@@ -363,10 +363,6 @@ pub mod pallet {
 
 		/// Executes a registered [`ItemSelection::Contract`] minter as the current collection
 		/// owner.
-		///
-		/// Every claim reserves [`CollectionSelector::max_weight`], whatever the registration of
-		/// its collection, and refunds it down to what the selection consumed, on success and on
-		/// failure. The runtime also limits the storage deposit the owner pays for one call.
 		type CollectionSelector: CollectionSelector<Self::AccountId>;
 
 		/// Maximum number of sibling hashes an inclusion proof may carry.
