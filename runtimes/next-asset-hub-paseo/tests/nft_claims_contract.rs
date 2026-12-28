@@ -21,6 +21,7 @@
 use codec::Encode;
 use frame_support::{
 	assert_ok,
+	dispatch::GetDispatchInfo,
 	traits::{
 		fungible, fungibles,
 		fungibles::Inspect,
@@ -37,11 +38,15 @@ use indiv_support::{
 };
 use next_asset_hub_paseo_runtime::{
 	Assets, Balances, NftClaims, NftClaimsCollectionSelector, NftClaimsSelectorDepositLimit,
-	PgasAssetId, Runtime, RuntimeOrigin, Scarcity, System,
+	NftClaimsSelectorWeightLimit, PgasAssetId, Runtime, RuntimeCall, RuntimeOrigin, Scarcity,
+	System,
 };
 use pallet_revive::{Code, ExecConfig, StorageDeposit, TransactionLimits};
 use sp_core::H160;
-use sp_runtime::{traits::BlakeTwo256, BuildStorage};
+use sp_runtime::{
+	traits::{BlakeTwo256, Dispatchable},
+	BuildStorage,
+};
 
 /// The People-chain block the test tree is stored under.
 const BLOCK: u32 = 10;
@@ -395,6 +400,68 @@ fn a_gas_burning_contract_is_stopped_by_the_selector_ceiling() {
 			account(3)
 		)
 		.is_err());
+	});
+}
+
+/// A batch that registers a minter contract and then claims into its collection declares the
+/// weight that contract runs on. The batch is weighed before it runs, when the collection has no
+/// minter contract.
+///
+/// `consume_all_gas` burns the whole weight limit of the selector's call, which is the most a
+/// minter can consume.
+#[test]
+fn a_minter_registered_earlier_in_the_batch_runs_on_declared_weight() {
+	let code = fixture("consume_all_gas");
+	new_test_ext().execute_with(|| {
+		// One account owns the collection and holds the credit, so it signs both calls.
+		let owner = account(1);
+		let purse = account(3);
+		create_collection(&owner);
+		let contract = instantiate(&owner, code, 1u128 << 30);
+		let credit: NftClaimCredit = [7u8; 32];
+		let proof = store_tree(&AccountOrPerson::Account(owner.clone()), credit);
+
+		let batch = RuntimeCall::Utility(pallet_utility::Call::force_batch {
+			calls: vec![
+				RuntimeCall::NftClaims(indiv_pallet_nft_claims::Call::set_collection_minter {
+					collection: COLLECTION,
+					selection: Some(ItemSelection::Contract(contract)),
+				}),
+				RuntimeCall::NftClaims(indiv_pallet_nft_claims::Call::claim {
+					claimant: ClaimantKind::Account,
+					block: BLOCK,
+					credit,
+					leaf_index: 0,
+					proof,
+					collection: COLLECTION,
+					mint_to: purse.clone(),
+				}),
+			],
+		});
+		let declared = batch.get_dispatch_info().call_weight;
+
+		let post = batch
+			.dispatch(RuntimeOrigin::signed(owner))
+			.expect("`force_batch` continues after a failed call");
+
+		// The registration is in effect, and the claim ran the minter contract and failed.
+		assert_eq!(
+			CollectionMinters::<Runtime>::get(COLLECTION).map(|minter| minter.selection),
+			Some(ItemSelection::Contract(contract))
+		);
+		assert!(indiv_pallet_scarcity::NftsByOwner::<Runtime>::get(&purse).is_none());
+
+		// The batch accounts for the weight the minter contract burned.
+		let consumed = post.actual_weight.expect("`force_batch` reports the weight it consumed");
+		assert!(
+			consumed.ref_time() >= NftClaimsSelectorWeightLimit::get().ref_time(),
+			"the batch reports {consumed:?}, less than the limit its minter contract burned"
+		);
+		// The block and the fee are charged no more than the declared weight.
+		assert!(
+			consumed.all_lte(declared),
+			"the batch consumed {consumed:?} and declared {declared:?}"
+		);
 	});
 }
 

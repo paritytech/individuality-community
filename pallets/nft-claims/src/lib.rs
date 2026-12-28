@@ -218,24 +218,14 @@ pub struct SelectionError {
 /// spend, so a minter must not treat it as unpredictable. The runtime limits execution and
 /// storage deposits.
 pub trait CollectionSelector<AccountId> {
-	/// Worst-case weight one claim into `collection` reserves for its item selection.
-	///
-	/// Reads the registration: zero unless a minter contract is registered, then
-	/// [`Self::contract_max_weight`]. The claim's weight function makes the read, where it is
-	/// not charged.
-	fn max_weight(collection: CollectionId) -> Weight;
-
-	/// Worst-case weight of one minter contract call.
-	///
-	/// State-free, so the pallet's `integrity_test` can hold that worst case to the block
-	/// budget.
-	fn contract_max_weight() -> Weight;
+	/// Worst-case weight of one minter contract call, which every claim reserves.
+	fn max_weight() -> Weight;
 
 	/// Confirm `contract` can be registered as a minter: code is deployed at the address.
 	///
 	/// Run once at registration, so typos and contracts that are not deployed yet fail there with
 	/// a clear error. The code can change after registration, so [`Self::select`] still validates
-	/// every call's outcome under [`Self::contract_max_weight`].
+	/// every call's outcome under [`Self::max_weight`].
 	fn validate(contract: H160) -> Result<(), DispatchError>;
 
 	/// Ask `contract` as `owner` which of `collection`'s items the claim of `credit` mints.
@@ -373,10 +363,6 @@ pub mod pallet {
 
 		/// Executes a registered [`ItemSelection::Contract`] minter as the current collection
 		/// owner.
-		///
-		/// A claim reserves the collection's `max_weight`, zero unless a contract is registered,
-		/// and refunds it down to what the selection consumed, on success and on failure. The
-		/// runtime also limits the storage deposit the owner pays for one call.
 		type CollectionSelector: CollectionSelector<Self::AccountId>;
 
 		/// Maximum number of sibling hashes an inclusion proof may carry.
@@ -730,19 +716,21 @@ pub mod pallet {
 		/// The claim that spends the tree's last credit also removes the tree and queues its
 		/// deletion for the game chain, and the call is charged for that. The claims that came
 		/// before decide which claim that is, not the call's arguments, so a claim that leaves
-		/// credits behind is refunded down to a plain claim of the kind the call names. A
-		/// contract-registered collection also reserves [`CollectionSelector::max_weight`],
-		/// refunded down to what the selection consumed, including on the error path.
+		/// credits behind is refunded down to a plain claim of the kind the call names. Every
+		/// claim also reserves [`CollectionSelector::max_weight`], refunded down to what the
+		/// selection consumed, including on the error path.
 		#[pallet::call_index(1)]
 		// Resolving a person claimant reads the signer's alias binding, which an account
-		// claimant does not, so the kind the call names picks the weight. Only a
-		// contract-registered collection reserves the selector ceiling.
+		// claimant does not, so the kind the call names picks the weight.
+		//
+		// The weight cannot distinguish a collection with a minter contract from one without,
+		// because the registration can change before the dispatch.
 		#[pallet::weight(
 			match claimant {
 				ClaimantKind::Account => T::WeightInfo::claim_last_account(proof.len() as u32),
 				ClaimantKind::Person => T::WeightInfo::claim_last_person(proof.len() as u32),
 			}
-			.saturating_add(T::CollectionSelector::max_weight(*collection))
+			.saturating_add(T::CollectionSelector::max_weight())
 			.saturating_add(T::Nfts::mint_hook_weight(CLAIM_METADATA_PAIRS))
 		)]
 		pub fn claim(
@@ -805,9 +793,8 @@ pub mod pallet {
 				.map_err(|()| Error::<T>::LeafIndexOutOfBounds.with_weight(base))?;
 
 			// Every exit below clamps to this, so a selector that reports more than its ceiling
-			// cannot charge past what was reserved. Read before the selection runs, since a
-			// reentrant minter could change the registration underneath it.
-			let reservation = T::CollectionSelector::max_weight(collection);
+			// cannot charge past what the claim reserved.
+			let reservation = T::CollectionSelector::max_weight();
 			let selection = Self::select_item(collection, credit).map_err(|error| {
 				let error = error.into_claim_error::<T>();
 				error
@@ -998,14 +985,13 @@ pub mod pallet {
 				T::WeightInfo::receive_credit_trees(T::MaxTreesPerMessage::get()),
 			);
 
-			// A claim into a contract-registered collection reserves the contract ceiling on top
-			// of its own worst case, so a ceiling over the budget makes every such claim
-			// unsubmittable.
+			// Every claim reserves the contract ceiling on top of its own worst case, so a
+			// ceiling over the budget makes every claim unsubmittable.
 			budget.assert_fits(
 				"claim",
 				T::WeightInfo::claim_last_account(T::MaxProofNodes::get())
 					.max(T::WeightInfo::claim_last_person(T::MaxProofNodes::get()))
-					.saturating_add(T::CollectionSelector::contract_max_weight())
+					.saturating_add(T::CollectionSelector::max_weight())
 					.saturating_add(T::Nfts::mint_hook_weight(CLAIM_METADATA_PAIRS)),
 			);
 
