@@ -509,6 +509,11 @@ impl WeightInfo for MockWeightInfo {
 			.saturating_add(Weight::from_parts(10, 10).saturating_mul(n as u64))
 	}
 
+	fn sign_up_with_account_lite_invite_v2(n: u32) -> Weight {
+		Weight::from_parts(45, 45)
+			.saturating_add(Weight::from_parts(10, 10).saturating_mul(n as u64))
+	}
+
 	fn report(e: u32, n: u32) -> Weight {
 		// `n` (early enactments) is the refundable axis; `e` (co-player entries) is known
 		// exactly pre-dispatch and never refunded. Encode them on separate dimensions so
@@ -911,6 +916,10 @@ impl indiv_pallet_game::benchmarking::BenchmarkHelper<StatementSignature, Accoun
 		StatementSignature(Self::create_account(seed))
 	}
 
+	fn sign_airdrop_account(seed: u32, _msg: &[u8]) -> StatementSignature {
+		StatementSignature(id_to_account(seed as u64))
+	}
+
 	fn set_valid_time() {
 		MOCK_UNIX_TIME.with(|mock| *mock.borrow_mut() = Default::default());
 	}
@@ -978,7 +987,7 @@ parameter_types! {
 
 /// The contexts in which lite people may bind an account, see
 /// [`indiv_pallet_people_lite::Config::AccountContexts`]. The score context is needed for a lite
-/// person to invite an account to play with `sign_up_with_account_lite_invite`.
+/// person to invite an account to play with `sign_up_with_account_lite_invite_v2`.
 pub struct LiteAccountContexts;
 impl frame_support::traits::Contains<Context> for LiteAccountContexts {
 	fn contains(context: &Context) -> bool {
@@ -1434,14 +1443,16 @@ pub fn sign_up_with_lite_invite(
 /// Signs the new or archived `account` up for the current game with a lite invite, and enters it
 /// into the airdrop draw with `airdrops`.
 ///
-/// Each account has its own lite person, whose alias is the bytes of the account.
+/// Each account has its own lite person, whose alias is the bytes of the account. The account
+/// signs the invite.
 pub fn sign_up_with_lite_invite_for_airdrops(
 	account: AccountId32,
 	airdrops: Option<AirdropVrfs<AirdropProofOf<Test>>>,
 ) -> frame_support::dispatch::DispatchResultWithPostInfo {
-	Game::sign_up_with_account_lite_invite(
+	Game::sign_up_with_account_lite_invite_v2(
 		runtime_origin_for_lite_alias(account.as_ref()),
-		account,
+		account.clone(),
+		StatementSignature(account),
 		DEFAULT_IDENTIFIER_KEY,
 		airdrops,
 	)

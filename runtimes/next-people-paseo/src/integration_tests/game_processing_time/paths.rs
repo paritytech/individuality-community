@@ -170,7 +170,10 @@ impl Paths {
 				&build_people_lite_auth_ext(
 					&player,
 					indiv_pallet_people_lite::PeopleLiteAuthData::AsLiteAliasWithAccount,
-					sign_up_with_account_lite_invite(vrf_airdrops(&player, GAME_AIRDROPS)),
+					sign_up_with_account_lite_invite_v2(
+						&player,
+						vrf_airdrops(&player, GAME_AIRDROPS),
+					),
 				),
 			),
 			lite_alias_account_with_vrf_airdrops: TxPath::new(
@@ -179,7 +182,10 @@ impl Paths {
 				&build_people_lite_auth_ext(
 					&player,
 					indiv_pallet_people_lite::PeopleLiteAuthData::AsLiteAliasWithAccount,
-					sign_up_with_account_lite_invite(vrf_airdrops(&player, MAX_GAME_AIRDROPS)),
+					sign_up_with_account_lite_invite_v2(
+						&player,
+						vrf_airdrops(&player, MAX_GAME_AIRDROPS),
+					),
 				),
 			),
 		};
@@ -224,7 +230,10 @@ impl Paths {
 							[0; 32],
 						)
 					},
-					sign_up_with_account_lite_invite(vrf_airdrops(&player, GAME_AIRDROPS)),
+					sign_up_with_account_lite_invite_v2(
+						&player,
+						vrf_airdrops(&player, GAME_AIRDROPS),
+					),
 				),
 			),
 		};
@@ -374,9 +383,13 @@ fn sign_up_with_alias(player: &sr25519::Pair, airdrops: Option<Airdrops>) -> Run
 
 /// A lite invite signs up a new player, whose airdrop entry is a VRF. `AsLiteAliasWithProof`
 /// only dispatches `set_alias_account`, so a lite alias signs up through its account.
-fn sign_up_with_account_lite_invite(airdrops: Option<Airdrops>) -> RuntimeCall {
-	RuntimeCall::Game(indiv_pallet_game::Call::sign_up_with_account_lite_invite {
+fn sign_up_with_account_lite_invite_v2(
+	player: &sr25519::Pair,
+	airdrops: Option<Airdrops>,
+) -> RuntimeCall {
+	RuntimeCall::Game(indiv_pallet_game::Call::sign_up_with_account_lite_invite_v2 {
 		account: Sr25519Keyring::Alice.to_account_id(),
+		sig: MultiSignature::from(player.sign(&[])),
 		identifier_key: [0; 65],
 		airdrops,
 	})

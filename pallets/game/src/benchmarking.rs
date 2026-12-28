@@ -35,6 +35,9 @@ pub trait BenchmarkHelper<AccountSignature, AccountId, AirdropAssetId> {
 	fn create_account(seed: u64) -> AccountId;
 	/// Creates a signature for a given message using an account.
 	fn sign_account(seed: u64, msg: &[u8]) -> AccountSignature;
+	/// Creates a signature for a given message using the account that `account_keypair_for(seed)`
+	/// returns in the benchmark helper of indiv-pallet-airdrop.
+	fn sign_airdrop_account(seed: u32, msg: &[u8]) -> AccountSignature;
 	/// Moves in time away from the genesis block.
 	/// Depends on `UnixTime` implementation.
 	/// Needed due to the fact that pallet_timestamp::now() fails at genesis block.
@@ -1448,6 +1451,62 @@ pub mod benches {
 
 		#[extrinsic_call]
 		_(origin as T::RuntimeOrigin, account.clone(), DEFAULT_IDENTIFIER_KEY, Some(vrfs));
+
+		let who = AccountOrPerson::Account(account.clone());
+		let player = Players::<T>::get(&who).expect("the invited account is a player");
+		assert!(player.is_registered());
+		assert!(matches!(player.credibility, PlayerCredibility::Invited));
+		assert_eq!(LiteInvites::<T>::get(alias), Some(account));
+		assert!(indiv_pallet_score::Participants::<T>::contains_key(&who));
+
+		Ok(())
+	}
+
+	// `n` is the number of scheduled airdrop events the sign-up registers into
+	#[benchmark]
+	fn sign_up_with_account_lite_invite_v2(
+		n: Linear<0, { MAX_GAME_AIRDROPS as u32 }>,
+	) -> Result<(), BenchmarkError> {
+		<T as Config>::BenchmarkHelper::set_valid_time();
+		bench_setup_airdrop_funds::<T>();
+
+		// A game exists and it's in registration state
+		let schedule = GameScheduleOf::<T> {
+			game_play_time: bench_next_play_time::<T>(),
+			rounds: T::MaxRounds::get() as u8,
+			max_group_size: T::MaxGroupSize::get(),
+			airdrops: bench_airdrops::<T>(n),
+			tenure_claim_window: 0,
+		};
+		Pallet::<T>::new_game(&schedule)?;
+		let game_index = Game::<T>::get().expect("game exists").index;
+
+		let score_context = indiv_pallet_score::Pallet::<T>::score_context();
+		let origin = T::EnsureLiteAlias::try_successful_origin(&score_context)
+			.map_err(|_| BenchmarkError::Weightless)?;
+		let alias = T::EnsureLiteAlias::try_origin(origin.clone(), &score_context)
+			.map_err(|_| BenchmarkError::Weightless)?;
+
+		let (account, vrfs) = bench_account_vrfs::<T>(game_index, n);
+		LiteInvites::<T>::insert(alias, &account);
+
+		// The account that enters the airdrop draw signs the invite. `bench_account_vrfs` returns
+		// the airdrop account of seed 0.
+		let msg =
+			(Pallet::<T>::lite_invite_msg_base(), &alias).using_encoded(sp_io::hashing::blake2_256);
+		let signature = <T as Config>::BenchmarkHelper::sign_airdrop_account(
+			0,
+			&Pallet::<T>::account_signing_payload(&msg),
+		);
+
+		#[extrinsic_call]
+		_(
+			origin as T::RuntimeOrigin,
+			account.clone(),
+			signature,
+			DEFAULT_IDENTIFIER_KEY,
+			Some(vrfs),
+		);
 
 		let who = AccountOrPerson::Account(account.clone());
 		let player = Players::<T>::get(&who).expect("the invited account is a player");

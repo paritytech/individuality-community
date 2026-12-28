@@ -26,7 +26,7 @@
 //!    scheduled then the `start_game` step starts the new game in the registration phase. The new
 //!    game is stored in [`Game`].
 //!
-//! 3. **Registration**: Players call [`Pallet::sign_up_with_account_lite_invite`],
+//! 3. **Registration**: Players call [`Pallet::sign_up_with_account_lite_invite_v2`],
 //!    [`Pallet::sign_up_with_account`] or [`Pallet::sign_up_with_alias`] to be part of the game. A
 //!    player who fails to register before the deadline is considered absent. A registered player
 //!    calls [`Pallet::unregister`] to leave the game before the deadline, see
@@ -149,7 +149,8 @@
 //!
 //! 1. The lite person binds the account they want to play with to their alias in
 //!    [`indiv_pallet_score::Pallet::score_context`], in indiv-pallet-people-lite.
-//! 2. That account signs up with [`Pallet::sign_up_with_account_lite_invite`].
+//! 2. That account signs up with [`Pallet::sign_up_with_account_lite_invite_v2`], with the proof
+//!    that the alias owns it.
 //! 3. The account signs up for later games with [`Pallet::sign_up_with_account`] until it is
 //!    archived.
 //!
@@ -244,8 +245,10 @@
 //!
 //! - `sign_up_with_account`: sign up an active account-based player for the game.
 //! - `sign_up_with_alias`: sign up for the game using an alias.
-//! - `sign_up_with_account_lite_invite`: sign up a new or archived account for the game with a lite
-//!   invite.
+//! - `sign_up_with_account_lite_invite_v2`: sign up a new or archived account for the game with a
+//!   lite invite that the account signs.
+//! - `sign_up_with_account_lite_invite`: deprecated. Sign up a new or archived account for the game
+//!   with a lite invite that the account does not sign.
 //! - `report`: Each participant’s self-contained reporting of whether their peers are persons.
 //! - `claim_tenure_credits`: claim one credit per tenure threshold reached, before the game begins.
 //! - `unregister`: leave the current game while it accepts sign-ups.
@@ -411,7 +414,7 @@ pub mod pallet {
 
 		/// Origin certifying a lite person by an alias in a context, and yielding that alias.
 		///
-		/// [`Pallet::sign_up_with_account_lite_invite`] uses it with the context
+		/// [`Pallet::sign_up_with_account_lite_invite_v2`] uses it with the context
 		/// [`indiv_pallet_score::Pallet::score_context`]. The alias identifies the lite person
 		/// without linking to their account.
 		type EnsureLiteAlias: EnsureOriginWithArg<Self::RuntimeOrigin, Context, Success = Alias>;
@@ -517,6 +520,14 @@ pub mod pallet {
 		/// `blake2_256` (blake2 with 256 bit output).
 		pub fn proof_of_ownership_msg_base() -> [u8; 32] {
 			*b"pop:game:stmt_account_for_alias:"
+		}
+
+		/// The base message of the proof of ownership of an account by a lite alias.
+		///
+		/// The full message is this base concatenated to the lite alias and then hashed with
+		/// `blake2_256` (blake2 with 256 bit output).
+		pub fn lite_invite_msg_base() -> [u8; 32] {
+			*b"pop:game:account_for_lite_alias:"
 		}
 
 		/// Maximum number of full early-attendance enactments a single `report` call can
@@ -908,6 +919,9 @@ pub mod pallet {
 		/// `sign_up_with_account`: the account is new or archived.
 		#[codec(index = 41)]
 		NotActivePlayer,
+		/// The signature of the invited account for the lite invite is invalid.
+		#[codec(index = 42)]
+		InvalidLiteInviteSignature,
 	}
 
 	/// A reason for a hold on funds that this pallet placed.
@@ -1017,7 +1031,8 @@ pub mod pallet {
 			let sign_up_worst_case = <T as Config>::WeightInfo::sign_up_with_alias(max_airdrops)
 				.max(<T as Config>::WeightInfo::sign_up_with_account_not_recognized(max_airdrops))
 				.max(<T as Config>::WeightInfo::sign_up_with_account_recognized(max_airdrops))
-				.max(<T as Config>::WeightInfo::sign_up_with_account_lite_invite(max_airdrops));
+				.max(<T as Config>::WeightInfo::sign_up_with_account_lite_invite(max_airdrops))
+				.max(<T as Config>::WeightInfo::sign_up_with_account_lite_invite_v2(max_airdrops));
 			OcwWeightBudget::from_normal_max::<T>().assert_fits("sign_up", sign_up_worst_case);
 
 			// If the worst case of a tenure claim is above the per-extrinsic limit, no block can
@@ -1041,7 +1056,7 @@ pub mod pallet {
 	impl<T: Config> Pallet<T> {
 		/// Sign up an active account-based player for the game.
 		///
-		/// A new or archived account signs up with [`Pallet::sign_up_with_account_lite_invite`].
+		/// A new or archived account signs up with [`Pallet::sign_up_with_account_lite_invite_v2`].
 		///
 		/// `airdrops` enters the player into the airdrop draw of the game, see [`AirdropVrfs`].
 		///
@@ -1119,10 +1134,65 @@ pub mod pallet {
 		/// only one they can play with, even after it stopped playing.
 		///
 		/// `airdrops` enters the player into the airdrop draw of the game, see [`AirdropVrfs`].
+		///
+		/// `sig` is the proof of ownership of `account` by the lite alias. The message is the
+		/// `blake2_256` hash of the constant `lite_invite_msg_base` concatenated to the lite
+		/// alias. `account` signs [`Pallet::account_signing_payload`] of the hash.
+		#[pallet::call_index(31)]
+		#[pallet::weight(<T as Config>::WeightInfo::sign_up_with_account_lite_invite_v2(
+			airdrops.as_ref().map_or(0, AirdropVrfs::count) as u32
+		))]
+		pub fn sign_up_with_account_lite_invite_v2(
+			origin: OriginFor<T>,
+			account: T::AccountId,
+			sig: T::AccountSignature,
+			identifier_key: CommunicationIdentifier,
+			airdrops: Option<AirdropVrfs<AirdropProofOf<T>>>,
+		) -> DispatchResultWithPostInfo {
+			let alias = T::EnsureLiteAlias::ensure_origin(
+				origin,
+				&indiv_pallet_score::Pallet::<T>::score_context(),
+			)?;
+
+			// We require the proof of ownership to prevent a lite person from signing up an account
+			// they don't own.
+			let msg =
+				(Self::lite_invite_msg_base(), &alias).using_encoded(sp_io::hashing::blake2_256);
+			ensure!(
+				sig.verify(&Self::account_signing_payload(&msg)[..], &account),
+				Error::<T>::InvalidLiteInviteSignature,
+			);
+
+			if let Some(invited) = LiteInvites::<T>::get(alias) {
+				ensure!(invited == account, Error::<T>::AnotherAccountInvited);
+			}
+
+			Self::sign_up_inner(SignUpArgs::Account {
+				who: account.clone(),
+				identifier_key,
+				sign_up: AccountSignUp::LiteInvite,
+				airdrops,
+			})?;
+
+			LiteInvites::<T>::insert(alias, &account);
+
+			Self::deposit_event(Event::<T>::LiteInvited { player: account });
+
+			Ok(Pays::No.into())
+		}
+
+		/// Sign up a new or archived account for the game with a lite invite that the account does
+		/// not sign.
+		///
+		/// It is [`Pallet::sign_up_with_account_lite_invite_v2`] without the signature of
+		/// `account`.
 		#[pallet::call_index(21)]
 		#[pallet::weight(<T as Config>::WeightInfo::sign_up_with_account_lite_invite(
 			airdrops.as_ref().map_or(0, AirdropVrfs::count) as u32
 		))]
+		#[deprecated(
+			note = "use `sign_up_with_account_lite_invite_v2`, which requires the signature of the invited account"
+		)]
 		pub fn sign_up_with_account_lite_invite(
 			origin: OriginFor<T>,
 			account: T::AccountId,
