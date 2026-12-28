@@ -60,8 +60,8 @@ mod benchmarks {
 	use sp_core::H160;
 
 	#[benchmark(pov_mode = MaxEncodedLen {
-		// Revive checks on every call that the cursor exists. This check does not cost the maximal
-		// encoded length of the cursor. The weight uses the PoV size that the benchmark measures.
+		// Revive checks on every call that the cursor exists. The default charges the whole cursor,
+		// but the check never loads a large cursor, so the weight uses the measured PoV size.
 		MultiBlockMigrations::Cursor: Measured
 	})]
 	fn reserve_name() -> Result<(), BenchmarkError> {
@@ -118,8 +118,8 @@ mod benchmarks {
 	}
 
 	#[benchmark(pov_mode = MaxEncodedLen {
-		// Revive checks on every call that the cursor exists. This check does not cost the maximal
-		// encoded length of the cursor. The weight uses the PoV size that the benchmark measures.
+		// Revive checks on every call that the cursor exists. The default charges the whole cursor,
+		// but the check never loads a large cursor, so the weight uses the measured PoV size.
 		MultiBlockMigrations::Cursor: Measured
 	})]
 	fn register_name() -> Result<(), BenchmarkError> {
@@ -257,8 +257,8 @@ mod benchmarks {
 	}
 
 	#[benchmark(pov_mode = MaxEncodedLen {
-		// Revive checks on every call that the cursor exists. This check does not cost the maximal
-		// encoded length of the cursor. The weight uses the PoV size that the benchmark measures.
+		// Revive checks on every call that the cursor exists. The default charges the whole cursor,
+		// but the check never loads a large cursor, so the weight uses the measured PoV size.
 		MultiBlockMigrations::Cursor: Measured
 	})]
 	fn call_as_maintainer() -> Result<(), BenchmarkError> {
