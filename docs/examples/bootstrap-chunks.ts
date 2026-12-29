@@ -17,7 +17,7 @@
  */
 import { readFileSync } from "node:fs";
 import { Binary, Enum } from "polkadot-api";
-import { connectPeople } from "./lib/client";
+import { connectPeople, waitForFinality } from "./lib/client";
 import { submitter } from "./lib/submit";
 import { createGeneralTxCreator } from "./lib/general-tx-creator";
 
@@ -40,13 +40,12 @@ async function main() {
   const authorized = submitter(createGeneralTxCreator());
 
   try {
+    await waitForFinality(client);
     for (const exponent of RING_EXPONENTS) {
       const pages = readPages(exponent);
       console.log(`Uploading ${pages.length} ${exponent} chunk page(s) ...`);
       for (const [page, bytes] of pages.entries()) {
-        const existing = await api.query.ChunksManager.Chunks.getValue(Enum(exponent), page, {
-          at: "best",
-        });
+        const existing = await api.query.ChunksManager.Chunks.getValue(Enum(exponent), page);
         if (existing !== undefined) {
           console.log(`  ${exponent} page ${page}: already present, skipping.`);
           continue;

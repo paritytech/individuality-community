@@ -30,7 +30,7 @@ type PeopleApi = ReturnType<typeof connectPeople>["api"];
  * the state it came from.
  */
 async function scoreContext(api: PeopleApi): Promise<string> {
-  const networkSuffix = await api.query.NetworkSuffix.NetworkSuffix.getValue({ at: "best" });
+  const networkSuffix = await api.query.NetworkSuffix.NetworkSuffix.getValue();
   const suffix = new Uint8Array(32);
   suffix.set(Blake2256(Binary.fromText("product-account-index")).slice(0, 28), 4);
   const preimage = [
@@ -53,9 +53,7 @@ export async function signUp(
   account: SS58String,
   identifierKey: string,
 ): Promise<{ block: { hash: string } }> {
-  const player = await api.query.Game.Players.getValue(Enum("Account", account), {
-    at: "best",
-  });
+  const player = await api.query.Game.Players.getValue(Enum("Account", account));
   if (player !== undefined) {
     return await submit(
       api.tx.Game.sign_up_with_account({ identifier_key: identifierKey, airdrops: undefined }),

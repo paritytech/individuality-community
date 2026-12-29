@@ -16,7 +16,7 @@
  * data) and must be sent during the reporting phase.
  */
 import { AccountId, Binary, Enum } from "polkadot-api";
-import { connectPeople, devSigner } from "./lib/client";
+import { connectPeople, devSigner, waitForFinality } from "./lib/client";
 import { signUp } from "./lib/sign-up";
 import { submitter, sudoSubmitter } from "./lib/submit";
 
@@ -34,7 +34,8 @@ async function main() {
   const sudo = sudoSubmitter(api, signer);
 
   try {
-    const game = await api.query.Game.Game.getValue({ at: "best" });
+    await waitForFinality(client);
+    const game = await api.query.Game.Game.getValue();
     if (!game) {
       console.log("No game in progress — schedule one first with `pnpm run game_scheduling`.");
       return;
@@ -42,7 +43,7 @@ async function main() {
     console.log(`Game #${game.index} is in "${game.state.type}".`);
 
     // --- sign up -----------------------------------------------------------
-    const player = await api.query.Game.Players.getValue(Enum("Account", me), { at: "best" });
+    const player = await api.query.Game.Players.getValue(Enum("Account", me));
     if (player?.registration.type === "Registered") {
       console.log("Already signed up for the current game, skipping.");
     } else if (game.state.type !== "Registration") {

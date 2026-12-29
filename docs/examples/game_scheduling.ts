@@ -9,7 +9,7 @@
  * Every field is typed from the chain metadata, so a wrong field name or type
  * is a compile error rather than a runtime decode failure.
  */
-import { chainNow, connectPeople, devSigner } from "./lib/client";
+import { chainNow, connectPeople, devSigner, waitForFinality } from "./lib/client";
 import { sudoSubmitter } from "./lib/submit";
 
 // Game parameters.
@@ -22,10 +22,11 @@ async function main() {
   const sudo = sudoSubmitter(api, signer);
 
   try {
+    await waitForFinality(client);
     // `schedule_games` rejects a game that overlaps the ongoing game or the last scheduled one.
     const [game, schedules] = await Promise.all([
-      api.query.Game.Game.getValue({ at: "best" }),
-      api.query.Game.GameSchedules.getValue({ at: "best" }),
+      api.query.Game.Game.getValue(),
+      api.query.Game.GameSchedules.getValue(),
     ]);
     if (game || schedules.length > 0) {
       console.log("A game is in progress or scheduled; nothing to do.");

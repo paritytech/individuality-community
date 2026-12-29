@@ -213,6 +213,4 @@ metadata from this network, see [Chain metadata](#chain-metadata).
 - **Signing.** The examples sign with the well-known dev key `//Alice` (see
   `lib/client.ts`). Replace it with the real manager-origin / sudo key for
   operations calls. Never commit a real mnemonic.
-- **State reads.** The checks that decide whether an example submits anything
-  read the best block, so they see a change before it is finalized.
 - **pnpm + tsx is the documented path**, but Bun runs the scripts too.

@@ -32,6 +32,7 @@ import {
   connectPeople,
   devSigner,
   seesEgressTo,
+  waitForFinality,
 } from "./lib/client";
 import { ASSET_HUB_PARA_ID, PEOPLE_PARA_ID } from "./lib/constants";
 import { type CreditProof, creditRows, formatRows } from "./lib/nft-status";
@@ -109,9 +110,10 @@ async function main() {
 
   try {
     // The script checks its preconditions before any change.
+    await Promise.all([waitForFinality(people.client), waitForFinality(assetHub.client)]);
     const [game, schedules] = await Promise.all([
-      people.api.query.Game.Game.getValue({ at: "best" }),
-      people.api.query.Game.GameSchedules.getValue({ at: "best" }),
+      people.api.query.Game.Game.getValue(),
+      people.api.query.Game.GameSchedules.getValue(),
     ]);
     if (game || schedules.length > 0) {
       throw new Error("A game is in progress or scheduled; run this on a chain with neither.");
@@ -130,7 +132,7 @@ async function main() {
     let collection = process.env.COLLECTION === undefined ? undefined : Number(process.env.COLLECTION);
     if (
       collection !== undefined &&
-      !(await assetHub.api.query.NftClaims.CollectionMinters.getValue(collection, { at: "best" }))
+      !(await assetHub.api.query.NftClaims.CollectionMinters.getValue(collection))
     ) {
       throw new Error(`Collection ${collection} is not registered for claims.`);
     }
@@ -156,16 +158,14 @@ async function main() {
     // Records the blocks under which each player already has credits, so the tracking leaves
     // them out.
     for (const player of players) {
-      const blocks = await people.api.apis.NftCreditsApi.nft_claim_credit_blocks(Enum("Account", player.address), {
-        at: "best",
-      });
+      const blocks = await people.api.apis.NftCreditsApi.nft_claim_credit_blocks(Enum("Account", player.address));
       player.earlier = new Set(blocks.map(([block]) => block));
     }
 
     const now = await chainNow(people.api);
     // `set_game_phases` overrides the default phase durations.
     const phases =
-      (await people.api.query.Game.StoredPhaseDurations.getValue({ at: "best" })) ??
+      (await people.api.query.Game.StoredPhaseDurations.getValue()) ??
       (await people.api.constants.Game.DefaultPhaseDurations());
     const playTime =
       now + phases.registration + phases.shuffle + phases.post_shuffle_margin + START_MARGIN_SECS;

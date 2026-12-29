@@ -11,7 +11,7 @@
  * then proven persons can register full-person labels (`register_name`).
  */
 import { AccountId } from "polkadot-api";
-import { connectAssetHub, devSigner } from "./lib/client";
+import { connectAssetHub, devSigner, waitForFinality } from "./lib/client";
 import { sudoSubmitter } from "./lib/submit";
 
 // The deployed RootGatewayDispatcher contract (H160). The placeholder lets the
@@ -29,10 +29,9 @@ async function main() {
   const sudo = sudoSubmitter(api, signer);
 
   try {
+    await waitForFinality(client);
     // Dispatcher already set — only topping up the allowance below.
-    const existing = await api.query.DotnsGateway.DispatcherAddress.getValue({
-      at: "best",
-    });
+    const existing = await api.query.DotnsGateway.DispatcherAddress.getValue();
     if (existing) {
       console.log(`Dispatcher already set: ${existing}`);
     } else {

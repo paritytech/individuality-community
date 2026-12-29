@@ -4,7 +4,7 @@
  * `people` and `assethub` come from the PAPI descriptors that `pnpm run setup`
  * generates from the committed metadata (see the README).
  */
-import { createClient } from "polkadot-api";
+import { createClient, type PolkadotClient } from "polkadot-api";
 import { getWsProvider } from "polkadot-api/ws";
 import { getTxCreator } from "polkadot-api/tx-creator";
 import { assethub, people } from "@polkadot-api/descriptors";
@@ -61,11 +61,21 @@ export function devSigner(uri = "//Alice") {
 }
 
 /**
- * The People chain's time in seconds since the Unix epoch, read at the best block. Times that the
- * chain checks use this clock, which can differ from the machine's clock on a local network.
+ * Reads the chain's own time in seconds. Every game and airdrop timestamp is measured against it.
+ *
+ * The read is at the best block, not the finalized one. Finality lags authoring by about 12
+ * seconds. A timestamp computed from a stale clock loses that lag from a schedule's margin.
  */
 export async function chainNow(api: ReturnType<typeof connectPeople>["api"]): Promise<number> {
   return Number((await api.query.Timestamp.Now.getValue({ at: "best" })) / 1000n);
+}
+
+/** Waits until finality reaches the current best block. */
+export async function waitForFinality(client: PolkadotClient): Promise<void> {
+  const best = (await client.getBestBlocks())[0]?.number ?? 0;
+  while ((await client.getFinalizedBlock()).number < best) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
 }
 
 /**
@@ -73,7 +83,7 @@ export async function chainNow(api: ReturnType<typeof connectPeople>["api"]): Pr
  * messaging state, which happens once the channel is open.
  */
 export async function seesEgressTo(api: any, recipient: number): Promise<boolean> {
-  const rms = await api.query.ParachainSystem.RelevantMessagingState.getValue({ at: "best" });
+  const rms = await api.query.ParachainSystem.RelevantMessagingState.getValue();
   const channels: Array<[number, unknown]> = rms?.egress_channels ?? [];
   return channels.some(([id]) => id === recipient);
 }

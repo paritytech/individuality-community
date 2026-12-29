@@ -13,7 +13,7 @@
  * A small cohort lets the offchain worker build a new ring root after only a
  * few new members join the onboarding queue.
  */
-import { connectPeople, devSigner } from "./lib/client";
+import { connectPeople, devSigner, waitForFinality } from "./lib/client";
 import { submitter, sudoSubmitter } from "./lib/submit";
 import { createGeneralTxCreator } from "./lib/general-tx-creator";
 import { PEOPLE_IDENTIFIER } from "./lib/constants";
@@ -29,7 +29,8 @@ async function main() {
   const authorized = submitter(createGeneralTxCreator());
 
   try {
-    if (await api.query.People.PeopleCollectionCreated.getValue({ at: "best" })) {
+    await waitForFinality(client);
+    if (await api.query.People.PeopleCollectionCreated.getValue()) {
       console.log("People collection already exists.");
     } else {
       console.log("Creating the people collection (authorized tx) ...");

@@ -11,7 +11,7 @@
  * worker sends paged initial ring roots to the subscriber over XCM,
  * then keeps sending updates as rings change.
  */
-import { connectPeople, devSigner } from "./lib/client";
+import { connectPeople, devSigner, waitForFinality } from "./lib/client";
 import { sudoSubmitter } from "./lib/submit";
 import {
   ASSET_HUB_PARA_ID,
@@ -28,8 +28,9 @@ async function main() {
   const sudo = sudoSubmitter(api, signer);
 
   try {
+    await waitForFinality(client);
     // Parachain already subscribed — nothing to do.
-    const existing = await api.query.MembersNotifier.Subscribers.getValue(ASSET_HUB_PARA_ID, { at: "best" });
+    const existing = await api.query.MembersNotifier.Subscribers.getValue(ASSET_HUB_PARA_ID);
     if (existing) {
       console.log(`Para ${ASSET_HUB_PARA_ID} is already subscribed.`);
       return;

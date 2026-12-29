@@ -20,7 +20,14 @@
  *
  * Idempotent: channels already open are skipped.
  */
-import { connectRelay, connectPeople, connectAssetHub, devSigner, seesEgressTo } from "./lib/client";
+import {
+  connectRelay,
+  connectPeople,
+  connectAssetHub,
+  devSigner,
+  seesEgressTo,
+  waitForFinality,
+} from "./lib/client";
 import { sudoSubmitter } from "./lib/submit";
 import { ASSET_HUB_PARA_ID, PEOPLE_PARA_ID } from "./lib/constants";
 
@@ -43,11 +50,9 @@ async function main() {
   const sudo = sudoSubmitter(relayApi, signer);
 
   try {
+    await waitForFinality(relay.client);
     for (const { sender, recipient } of CHANNELS) {
-      const existing = await relayApi.query.Hrmp.HrmpChannels.getValue(
-        { sender, recipient },
-        { at: "best" },
-      );
+      const existing = await relayApi.query.Hrmp.HrmpChannels.getValue({ sender, recipient });
       if (existing !== undefined) {
         console.log(`HRMP ${sender} -> ${recipient}: already open, skipping.`);
         continue;

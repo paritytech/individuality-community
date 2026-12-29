@@ -14,7 +14,7 @@
  */
 import { AccountId, Binary, Enum } from "polkadot-api";
 import { XcmV5Junctions } from "@polkadot-api/descriptors";
-import { chainNow, connectPeople, devSigner } from "./lib/client";
+import { chainNow, connectPeople, devSigner, waitForFinality } from "./lib/client";
 import { ASSET_HUB_PARA_ID } from "./lib/constants";
 import { submitter, sudoSubmitter } from "./lib/submit";
 
@@ -55,8 +55,9 @@ async function main() {
   const submitAsSudo = sudoSubmitter(api, signer);
 
   try {
+    await waitForFinality(client);
     const eventId = "0x" + "11".repeat(32);
-    if ((await api.query.Airdrop.Events.getValue(eventId, { at: "best" })) !== undefined) {
+    if ((await api.query.Airdrop.Events.getValue(eventId)) !== undefined) {
       console.log("Airdrop event already scheduled, nothing to do.");
       return;
     }
@@ -83,7 +84,7 @@ async function main() {
     // --- test-only scaffolding (a provisioned chain already has this) ------
     console.log("Preparing test asset + pot funding ...");
 
-    const assetExists = await api.query.Assets.Asset.getValue(STABLE_ASSET, { at: "best" });
+    const assetExists = await api.query.Assets.Asset.getValue(STABLE_ASSET);
     if (!assetExists) {
       // force_create is root-gated; owner = us so we can mint as the issuer.
       await submitAsSudo(
@@ -109,7 +110,7 @@ async function main() {
     );
 
     // --- the actual airdrop operations -------------------------------------
-    const alreadyEnabled = await api.query.Airdrop.SupportedAssets.getValue(STABLE_ASSET, { at: "best" });
+    const alreadyEnabled = await api.query.Airdrop.SupportedAssets.getValue(STABLE_ASSET);
     if (!alreadyEnabled) {
       await submitAsSudo(enableTx.decodedCall, "Airdrop.enable_asset");
     } else {
