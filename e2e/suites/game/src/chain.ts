@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { AccountId, createClient, type SS58String } from "polkadot-api";
+import { AccountId, createClient, type PolkadotClient, type SS58String } from "polkadot-api";
 import { getTxCreator, type SignerTxCreator } from "polkadot-api/tx-creator";
 import { getWsProvider } from "polkadot-api/ws";
 
@@ -145,9 +145,17 @@ export function submitters(api: PeopleApi, signer: SignerTxCreator) {
  * Reads the chain's own time in seconds. Every game timestamp is measured against it.
  *
  * The read is at the best block, not the finalized one. Finality lags authoring by about 12
- * seconds. A play time computed from a stale clock loses that lag from a schedule's margin.
+ * seconds. A timestamp computed from a stale clock loses that lag from a schedule's margin.
  */
 export async function chainNow(api: PeopleApi): Promise<number> {
   const millis = (await api.query.Timestamp.Now.getValue({ at: "best" })) as bigint;
   return Number(millis / 1000n);
+}
+
+/** Waits until finality reaches the current best block. */
+export async function waitForFinality(client: PolkadotClient): Promise<void> {
+  const best = (await client.getBestBlocks())[0]?.number ?? 0;
+  while ((await client.getFinalizedBlock()).number < best) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
 }

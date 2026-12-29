@@ -29,6 +29,7 @@ import {
   type Sudo,
   submitters,
   type Untyped,
+  waitForFinality,
 } from "./chain.ts";
 import {
   accountClaimant,
@@ -103,7 +104,8 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("a credit earned in a game mints an NFT on
 
     monitor = startMonitor(people.client, people.api);
 
-    const existing = await people.api.query.Game.Game.getValue({ at: "best" });
+    await waitForFinality(people.client);
+    const existing = await people.api.query.Game.Game.getValue();
     expect(existing, "a game is already running; wait for it to finish or cancel it").toBe(undefined);
 
     await setPhases(people.api, sudo, await readMinStepPhaseDuration(people.api));

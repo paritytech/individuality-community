@@ -18,7 +18,16 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
 import type { SignerTxCreator } from "polkadot-api/tx-creator";
 
-import { addressOf, chainNow, connect, devSigner, type Submit, type Sudo, submitters } from "./chain.ts";
+import {
+  addressOf,
+  chainNow,
+  connect,
+  devSigner,
+  type Submit,
+  type Sudo,
+  submitters,
+  waitForFinality,
+} from "./chain.ts";
 import {
   CLOCK_TICK,
   FIRST_OFFSET,
@@ -124,7 +133,8 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("game offchain worker drives the game stat
     minStepPhaseDuration = await readMinStepPhaseDuration(chain.api);
     console.log(`  MinStepPhaseDuration: ${minStepPhaseDuration}s`);
 
-    const existing = await chain.api.query.Game.Game.getValue({ at: "best" });
+    await waitForFinality(chain.client);
+    const existing = await chain.api.query.Game.Game.getValue();
     expect(existing, "a game is already running; wait for it to finish or cancel it").toBe(undefined);
 
     await setPhases(chain.api, sudo, minStepPhaseDuration);

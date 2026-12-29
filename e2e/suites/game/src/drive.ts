@@ -127,7 +127,7 @@ const liteAlias = (account: SS58String) => Binary.toHex(AccountId().enc(account)
  * `Score.score_context` constant, which the metadata computes from the state it came from.
  */
 async function scoreContext(api: PeopleApi): Promise<string> {
-  const networkSuffix: Uint8Array = await api.query.NetworkSuffix.NetworkSuffix.getValue({ at: "best" });
+  const networkSuffix: Uint8Array = await api.query.NetworkSuffix.NetworkSuffix.getValue();
   const suffix = new Uint8Array(32);
   suffix.set(blake2_256(Binary.fromText("product-account-index")).slice(0, 28), 4);
   const preimage = [
@@ -198,7 +198,7 @@ export async function scheduleGames(
  * which root dispatches with a lite alias origin in the score context.
  */
 export async function signUp(api: PeopleApi, submit: Submit, sudo: Sudo, account: SS58String): Promise<void> {
-  if ((await api.query.Game.Players.getValue(Enum("Account", account), { at: "best" })) !== undefined) {
+  if ((await api.query.Game.Players.getValue(Enum("Account", account))) !== undefined) {
     await submit(
       api.tx.Game.sign_up_with_account({ identifier_key: IDENTIFIER_KEY, airdrops: undefined }),
       "Game.sign_up_with_account",
