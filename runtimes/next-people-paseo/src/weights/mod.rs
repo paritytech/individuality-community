@@ -31,6 +31,7 @@ pub mod indiv_pallet_honour;
 pub mod indiv_pallet_members;
 pub mod indiv_pallet_members_notifier;
 pub mod indiv_pallet_mob_rule;
+pub mod indiv_pallet_network_suffix;
 pub mod indiv_pallet_nft_credits;
 pub mod indiv_pallet_origin_restriction;
 pub mod indiv_pallet_people;
