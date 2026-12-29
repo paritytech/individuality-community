@@ -26,8 +26,8 @@ fn transfer_with_the_held_coin_succeeds() {
 		let dest = 2;
 		CoinsByOwner::<Test>::insert(signer, COIN);
 
-		let ext =
-			build_signed_as_specific_coin_ext(signer, crate::Call::transfer { to: dest }, COIN);
+		let call = crate::Call::transfer { to: dest };
+		let ext = build_signed_as_specific_coin_ext(signer, call, COIN.instance_id, COIN.value);
 		assert_eq!(Executive::apply_extrinsic(ext), Ok(Ok(())));
 
 		assert!(!CoinsByOwner::<Test>::contains_key(signer));
@@ -44,7 +44,7 @@ fn split_with_the_held_coin_succeeds() {
 
 		let split_into = vec![(COIN.value - 1, dests.clone().try_into().unwrap())];
 		let call = crate::Call::split { split_into: split_into.try_into().unwrap() };
-		let ext = build_signed_as_specific_coin_ext(signer, call, COIN);
+		let ext = build_signed_as_specific_coin_ext(signer, call, COIN.instance_id, COIN.value);
 		assert_eq!(Executive::apply_extrinsic(ext), Ok(Ok(())));
 
 		assert!(!CoinsByOwner::<Test>::contains_key(signer));
@@ -58,23 +58,16 @@ fn split_with_the_held_coin_succeeds() {
 }
 
 #[test]
-fn transaction_is_invalid_when_any_field_of_the_coin_differs() {
+fn transaction_is_invalid_when_the_instance_or_the_value_differs() {
 	new_test_ext().execute_with(|| {
 		let signer = 1;
 		let dest = 2;
 		CoinsByOwner::<Test>::insert(signer, COIN);
 
-		let other_coins = [
-			Coin { instance_id: COIN.instance_id + 1, ..COIN },
-			Coin { value: COIN.value - 1, ..COIN },
-			Coin { age: COIN.age + 1, ..COIN },
-		];
-		for other_coin in other_coins {
-			let ext = build_signed_as_specific_coin_ext(
-				signer,
-				crate::Call::transfer { to: dest },
-				other_coin,
-			);
+		let other_coins = [(COIN.instance_id + 1, COIN.value), (COIN.instance_id, COIN.value - 1)];
+		for (instance_id, value) in other_coins {
+			let call = crate::Call::transfer { to: dest };
+			let ext = build_signed_as_specific_coin_ext(signer, call, instance_id, value);
 			assert_invalid(ext, CustomInvalidity::UnexpectedCoin);
 		}
 
@@ -87,7 +80,8 @@ fn transaction_is_invalid_when_any_field_of_the_coin_differs() {
 #[test]
 fn transaction_is_invalid_when_the_account_holds_no_coin() {
 	new_test_ext().execute_with(|| {
-		let ext = build_signed_as_specific_coin_ext(1, crate::Call::transfer { to: 2 }, COIN);
+		let call = crate::Call::transfer { to: 2 };
+		let ext = build_signed_as_specific_coin_ext(1, call, COIN.instance_id, COIN.value);
 		assert_invalid(ext, CustomInvalidity::NoCoin);
 	});
 }
@@ -104,8 +98,12 @@ fn transaction_is_invalid_after_another_key_holder_replaces_the_coin() {
 		CoinsByOwner::<Test>::insert(shared, COIN);
 		CoinsByOwner::<Test>::insert(payer_small, small_coin);
 
-		let claim =
-			build_signed_as_specific_coin_ext(shared, crate::Call::transfer { to: payee }, COIN);
+		let claim = build_signed_as_specific_coin_ext(
+			shared,
+			crate::Call::transfer { to: payee },
+			COIN.instance_id,
+			COIN.value,
+		);
 		let blind_claim =
 			build_signed_as_coin_ext(shared, crate::Call::transfer { to: payee }, true);
 
@@ -134,8 +132,9 @@ fn transaction_is_invalid_after_another_key_holder_replaces_the_coin() {
 #[test]
 fn new_variant_keeps_the_encoding_of_as_coin() {
 	assert_eq!(AsCoinageInfo::<Test>::AsCoin.encode(), vec![0]);
+	let Coin { instance_id, value, .. } = COIN;
 	assert_eq!(
-		AsCoinageInfo::<Test>::AsSpecificCoin { coin: COIN }.encode(),
-		[vec![6], COIN.encode()].concat()
+		AsCoinageInfo::<Test>::AsSpecificCoin { instance_id, value }.encode(),
+		[vec![6], instance_id.encode(), value.encode()].concat()
 	);
 }

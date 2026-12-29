@@ -172,10 +172,12 @@ pub enum AsCoinageInfo<T: Config + Send + Sync> {
 	},
 	/// Same as [`AsCoinageInfo::AsCoin`], but specify the intended coin.
 	///
-	/// The transaction is invalid when the account holds a coin other than `coin`.
+	/// The transaction is invalid when the account holds a coin of another instance or value.
 	AsSpecificCoin {
-		/// The coin that the account must hold.
-		coin: Coin,
+		/// The instance of the coin that the account must hold.
+		instance_id: InstanceId,
+		/// The value of the coin that the account must hold.
+		value: Denomination,
 	},
 }
 
@@ -250,11 +252,12 @@ impl<T: Config + Send + Sync> AsCoinage<T> {
 	/// Validate a call that uses the coin of the signer and transmute the origin into
 	/// [Origin::Coin].
 	///
-	/// With `expected_coin`, the transaction is invalid when the signer holds another coin.
+	/// With `expected_coin`, the transaction is invalid when the signer holds a coin of another
+	/// instance or value.
 	fn validate_as_coin(
 		mut origin: <T as frame_system::Config>::RuntimeOrigin,
 		call: &<T as frame_system::Config>::RuntimeCall,
-		expected_coin: Option<&Coin>,
+		expected_coin: Option<(InstanceId, Denomination)>,
 	) -> ValidateResult<Val<T>, <T as frame_system::Config>::RuntimeCall> {
 		let Some(frame_system::Origin::<T>::Signed(coin_id)) = origin.as_system_ref() else {
 			return Err(CustomInvalidity::OriginToAsCoinMustBeSigned.into());
@@ -268,7 +271,9 @@ impl<T: Config + Send + Sync> AsCoinage<T> {
 		}
 
 		let coin = CoinsByOwner::<T>::get(&coin_id).ok_or(CustomInvalidity::NoCoin)?;
-		if expected_coin.is_some_and(|expected_coin| *expected_coin != coin) {
+		if expected_coin
+			.is_some_and(|expected_coin| expected_coin != (coin.instance_id, coin.value))
+		{
 			return Err(CustomInvalidity::UnexpectedCoin.into());
 		}
 
@@ -472,8 +477,8 @@ impl<T: Config + Send + Sync> TransactionExtension<<T as frame_system::Config>::
 				Ok((ValidTransaction::default(), Val::NotUsing, origin))
 			},
 			Some(AsCoinageInfo::AsCoin) => Self::validate_as_coin(origin, call, None),
-			Some(AsCoinageInfo::AsSpecificCoin { coin }) =>
-				Self::validate_as_coin(origin, call, Some(coin)),
+			Some(AsCoinageInfo::AsSpecificCoin { instance_id, value }) =>
+				Self::validate_as_coin(origin, call, Some((*instance_id, *value))),
 			Some(AsCoinageInfo::AsUnloadTokenPeople { proof, period, counter, alias_proofs }) => {
 				Pallet::<T>::validate_unload_calls(call, UnloadFee::Prepaid)?;
 

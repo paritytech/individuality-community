@@ -753,13 +753,15 @@ pub fn build_signed_as_coin_ext(signer: u64, call: crate::Call<Test>, as_coin: b
 	Extrinsic::new_signed(call.into(), signer, UintAuthorityId(signer), extension)
 }
 
-/// Helper to build an extrinsic that uses `AsCoinageInfo::AsSpecificCoin` with `coin`.
+/// Helper to build an extrinsic that uses `AsCoinageInfo::AsSpecificCoin` for a coin of
+/// `instance_id` and `value`.
 pub fn build_signed_as_specific_coin_ext(
 	signer: u64,
 	call: crate::Call<Test>,
-	coin: crate::pallet::Coin,
+	instance_id: InstanceId,
+	value: Denomination,
 ) -> Extrinsic {
-	let info = Some(AsCoinageInfo::AsSpecificCoin { coin });
+	let info = Some(AsCoinageInfo::AsSpecificCoin { instance_id, value });
 	let extension = (AuthorizeCall::<Test>::new(), AsCoinage::<Test>::new(info));
 	Extrinsic::new_signed(call.into(), signer, UintAuthorityId(signer), extension)
 }
