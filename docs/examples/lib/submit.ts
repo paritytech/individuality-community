@@ -1,24 +1,24 @@
 /**
  * Shared helpers for submitting transactions and reporting their outcome.
  *
- * Both build a small `(tx-or-call, label)` submitter bound to a signer, throw a
- * labelled error on failure.
- *
+ * Both build a `(tx or call, label)` submitter bound to a TxCreator. The submitter
+ * throws a labeled error when the transaction fails.
  */
-import type { PolkadotSigner } from "polkadot-api";
+import type { TxCreator } from "polkadot-api";
 
 // JSON.stringify throws on bigints, which chain values can carry.
 const toJson = (v: unknown) => JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x));
 
 interface SubmitResult {
   ok: boolean;
-  dispatchError?: unknown;
+  events: any;
   block: { hash: string };
+  dispatchError?: unknown;
 }
 
-// Anything with a `signAndSubmit` — i.e. a built transaction from any pallet.
-interface SignedTx {
-  signAndSubmit: (signer: PolkadotSigner, options?: any) => Promise<SubmitResult>;
+// A built transaction from any pallet: anything with a `createAndSubmit`.
+interface BuiltTx {
+  createAndSubmit: (txCreator: TxCreator<any>) => Promise<SubmitResult>;
 }
 
 // The minimal slice of a generated TypedApi we need to dispatch a Sudo.sudo
@@ -29,32 +29,26 @@ interface SudoApi {
   tx: {
     Sudo: {
       sudo: (arg: { call: any }) => {
-        signAndSubmit: (signer: PolkadotSigner, options?: any) => Promise<SudoTxResult>;
+        createAndSubmit: (txCreator: TxCreator<any>) => Promise<SubmitResult>;
       };
     };
   };
   event: {
     Sudo: {
       Sudid: {
-        filter: (events: any) => Array<{ sudo_result: { success: boolean; value: unknown } }>;
+        filter: (events: any) => Array<{ payload: { sudo_result: { success: boolean; value: unknown } } }>;
       };
     };
   };
 }
-interface SudoTxResult extends SubmitResult {
-  events: any;
-}
 
 /**
- * Build a `submit(tx, label)` for plain signed transactions, bound to `signer`.
+ * Build a `submit(tx, label)` for transactions that `txCreator` creates.
  * Throws on dispatch failure; logs `  <label>: ok` and returns the tx result.
- *
- * `signOptions` carries chain-specific signing extras (e.g. the People chain's
- * `customSignedExtensions`); omit it for chains that need none.
  */
-export function signedSubmitter(signer: PolkadotSigner, signOptions?: unknown) {
-  return async <T extends SignedTx>(tx: T, label: string): Promise<Awaited<ReturnType<T["signAndSubmit"]>>> => {
-    const r = (await tx.signAndSubmit(signer, signOptions)) as Awaited<ReturnType<T["signAndSubmit"]>>;
+export function submitter(txCreator: TxCreator<any>) {
+  return async <T extends BuiltTx>(tx: T, label: string): Promise<Awaited<ReturnType<T["createAndSubmit"]>>> => {
+    const r = (await tx.createAndSubmit(txCreator)) as Awaited<ReturnType<T["createAndSubmit"]>>;
     if (!r.ok) throw new Error(`${label} failed: ${toJson(r.dispatchError)}`);
     console.log(`  ${label}: ok`);
     return r;
@@ -62,21 +56,18 @@ export function signedSubmitter(signer: PolkadotSigner, signOptions?: unknown) {
 }
 
 /**
- * Build a `sudo(call, label)` submitter bound to `api`/`signer`. It submits the
- * call via `Sudo.sudo`, throws on either an outer-tx or inner-call failure (see
- * the file header), logs `  <label>: ok` on success, and returns the tx result.
- *
- * `signOptions` carries chain-specific signing extras (e.g. the People chain's
- * `customSignedExtensions`); omit it for chains that need none.
+ * Build a `sudo(call, label)` submitter bound to `api`/`txCreator`. It submits the
+ * call via `Sudo.sudo`, throws when the outer transaction or the inner call fails,
+ * logs `  <label>: ok` on success, and returns the tx result.
  */
-export function sudoSubmitter<A extends SudoApi>(api: A, signer: PolkadotSigner, signOptions?: unknown) {
+export function sudoSubmitter<A extends SudoApi>(api: A, txCreator: TxCreator<any>) {
   type Call = Parameters<A["tx"]["Sudo"]["sudo"]>[0]["call"];
   return async (call: Call, label: string) => {
-    const r = await api.tx.Sudo.sudo({ call }).signAndSubmit(signer, signOptions);
+    const r = await api.tx.Sudo.sudo({ call }).createAndSubmit(txCreator);
     if (!r.ok) throw new Error(`${label}: outer sudo tx failed: ${toJson(r.dispatchError)}`);
     const [sudid] = api.event.Sudo.Sudid.filter(r.events);
-    if (sudid && !sudid.sudo_result.success) {
-      throw new Error(`${label}: inner call failed: ${toJson(sudid.sudo_result.value)}`);
+    if (sudid && !sudid.payload.sudo_result.success) {
+      throw new Error(`${label}: inner call failed: ${toJson(sudid.payload.sudo_result.value)}`);
     }
     console.log(`  ${label}: ok`);
     return r;

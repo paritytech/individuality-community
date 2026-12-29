@@ -1,5 +1,5 @@
 # RPC ports here are intentionally kept in sync with the init-setup scripts'
-# expected endpoints in `scripts/initial-setup/config-local.env`:
+# expected endpoints in `scripts/initial-setup/config-local.env`.
 [settings]
 timeout = 600
 node_spawn_timeout = 240
@@ -60,4 +60,6 @@ args = [
 	"--rpc-max-connections=500",
 	"--rpc-max-response-size=50",
 	"-lparachain=debug,xcm=trace",
+	"--",
+	"--network-backend=libp2p",
 ]

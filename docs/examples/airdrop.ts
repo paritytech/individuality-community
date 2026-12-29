@@ -7,23 +7,23 @@
  *
  *   pnpm run airdrop
  *
- * `schedule_event` needs the airdrop pot pre-funded with the prize
+ * `schedule_event` assumes that the airdrop pot already holds the prize
  * (`max_winners × asset_amount`). On a real chain that funding is an operator
  * step; here we scaffold it ourselves (create a test asset, mint, fund the pot)
  * so the example runs end to end.
  */
-import { AccountId, Binary, Enum, FixedSizeBinary } from "polkadot-api";
+import { AccountId, Binary, Enum } from "polkadot-api";
 import { XcmV5Junctions } from "@polkadot-api/descriptors";
-import { connectPeople, customSignedExtensions, devSigner } from "./lib/client";
-import { signedSubmitter, sudoSubmitter } from "./lib/submit";
+import { chainNow, connectPeople, devSigner, waitForFinality } from "./lib/client";
+import { ASSET_HUB_PARA_ID } from "./lib/constants";
+import { submitter, sudoSubmitter } from "./lib/submit";
 
 // A dedicated stable asset (XCM v5 Location, parents: 1, X3) — a fresh
 // GeneralIndex so we don't collide with real on-chain assets.
-const AH_PARA_ID = 1500;
 const STABLE_ASSET = {
   parents: 1,
   interior: XcmV5Junctions.X3([
-    { type: "Parachain", value: AH_PARA_ID },
+    { type: "Parachain", value: ASSET_HUB_PARA_ID },
     { type: "PalletInstance", value: 50 },
     { type: "GeneralIndex", value: 50_000_999n },
   ]),
@@ -51,13 +51,18 @@ async function main() {
   const { client, api } = connectPeople();
   const signer = devSigner(); // //Alice — sudo key + asset owner/issuer we create below
   const me = AccountId(42).dec(signer.publicKey);
-  // People chain carries a custom signed extension, so every submission needs it.
-  const submitSigned = signedSubmitter(signer, { customSignedExtensions });
-  const submitAsSudo = sudoSubmitter(api, signer, { customSignedExtensions });
+  const submitSigned = submitter(signer);
+  const submitAsSudo = sudoSubmitter(api, signer);
 
   try {
-    const now = Math.floor(Date.now() / 1000);
-    const eventId = FixedSizeBinary.fromHex("0x" + "11".repeat(32));
+    await waitForFinality(client);
+    const eventId = "0x" + "11".repeat(32);
+    if ((await api.query.Airdrop.Events.getValue(eventId)) !== undefined) {
+      console.log("Airdrop event already scheduled, nothing to do.");
+      return;
+    }
+
+    const now = await chainNow(api);
 
     const enableTx = api.tx.Airdrop.enable_asset({ asset_id: STABLE_ASSET, source: me });
     const scheduleTx = api.tx.Airdrop.schedule_event({
@@ -70,7 +75,7 @@ async function main() {
           max_winners: MAX_WINNERS, // u32
           winner_cap: percentToPermill(10), // 10% — max share a single winner can take
         },
-        registration_starts: BigInt(now + 600), // u64 unix seconds
+        registration_starts: BigInt(now + 600), // u64 Unix seconds
         draw_time: BigInt(now + 3600),
         end_time: BigInt(now + 7200),
       },

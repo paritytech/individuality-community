@@ -18,7 +18,7 @@
  * The `value` fields below take a `Denomination`: an `i8` exponent, not a raw
  * token balance.
  */
-import { Enum, FixedSizeBinary } from "polkadot-api";
+import { Binary, Enum } from "polkadot-api";
 import { connectPeople } from "./lib/client";
 
 const ALICE = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
@@ -27,18 +27,18 @@ const DENOMINATION = 3; // i8
 const INSTANCE_ID = 0;
 
 // Placeholder 32-byte ring member key.
-const MEMBER_KEY = FixedSizeBinary.fromHex("0x" + "00".repeat(32));
+const MEMBER_KEY = "0x" + "00".repeat(32);
 // Placeholder 32-byte ring alias to consolidate on unload.
-const ALIAS = FixedSizeBinary.fromHex("0x" + "00".repeat(32));
+const ALIAS = "0x" + "00".repeat(32);
 // Placeholder 64-byte ownership-proof signature.
-const PROOF_OF_OWNERSHIP = FixedSizeBinary.fromHex("0x" + "00".repeat(64));
+const PROOF_OF_OWNERSHIP = "0x" + "00".repeat(64);
 
 async function main() {
   const { client, api } = connectPeople();
 
   try {
     // Coinage only works once an operator has created an instance
-    // (see operations.md → create_sufficient_instance).
+    // (see `create_sufficient_instance` in `docs/operations.md`).
     const instance = await api.query.Coinage.Instances.getValue(INSTANCE_ID);
     console.log("Coinage instance created:", instance ? "yes" : "no");
 
@@ -81,7 +81,7 @@ async function main() {
       ["unload_recycler_into_external_asset", unloadTx],
     ] as const;
     for (const [label, tx] of calls) {
-      console.log(`${label}:`, (await tx.getEncodedData()).asHex());
+      console.log(`${label}:`, Binary.toHex(await tx.getEncodedData()));
     }
 
     console.log(

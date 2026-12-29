@@ -2,7 +2,7 @@
   "name": "individuality-examples",
   "private": true,
   "type": "module",
-  "description": "Runnable TypeScript examples for performing calls against a People chain (PNPM + tsx + PAPI).",
+  "description": "Runnable TypeScript examples for performing calls against the People chain and, where needed, the Asset Hub (pnpm, tsx and PAPI).",
   "scripts": {
     "setup": "pnpm install && pnpm run papi:generate",
     "papi:add": "papi add people -w ${PEOPLE_RPC:-ws://127.0.0.1:10010}",
@@ -19,25 +19,23 @@
     "hrmp": "tsx open-hrmp.ts",
     "chunks": "tsx bootstrap-chunks.ts",
     "subscribe": "tsx subscriptions.ts",
-    "subscribe:assethub": "COLLECTION=people SUBSCRIBER_PARA_ID=1500 pnpm run subscribe",
     "onboarding": "tsx setup-onboarding.ts",
-    "bootstrap": "pnpm run hrmp && pnpm run chunks && pnpm run subscribe && pnpm run onboarding",
-    "bootstrap:assethub": "pnpm run hrmp && pnpm run chunks && pnpm run subscribe:assethub && ONBOARDING_SIZE=1 pnpm run onboarding",
+    "bootstrap:assethub": "pnpm run hrmp && pnpm run chunks && pnpm run subscribe && ONBOARDING_SIZE=1 pnpm run onboarding",
     "game_scheduling": "tsx game_scheduling.ts",
     "airdrop": "tsx airdrop.ts",
     "coinage": "tsx coinage.ts",
     "game_participation": "tsx game_participation.ts",
-    "subscriptions": "tsx subscriptions.ts",
     "dotns": "tsx dotns.ts",
     "nft_minting": "tsx nft_minting.ts",
     "nft_status": "tsx nft_status.ts"
   },
   "dependencies": {
     "@polkadot-api/descriptors": "file:.papi/descriptors",
-    "@polkadot-api/substrate-bindings": "^0.17.0",
-    "@polkadot-labs/hdkd": "^0.0.28",
-    "@polkadot-labs/hdkd-helpers": "^0.0.30",
-    "polkadot-api": "^1.23.3"
+    "@polkadot-api/signers-common": "^0.4.1",
+    "@polkadot-api/substrate-bindings": "^0.21.0",
+    "@polkadot-labs/hdkd": "^0.0.33",
+    "@polkadot-labs/hdkd-helpers": "^0.0.35",
+    "polkadot-api": "^3.3.1"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
