@@ -170,6 +170,15 @@ pub enum AsCoinageInfo<T: Config + Send + Sync> {
 		/// The nonce of the signer's account, used for replay protection.
 		nonce: T::Nonce,
 	},
+	/// Same as [`AsCoinageInfo::AsCoin`], but specify the intended coin.
+	///
+	/// The transaction is invalid when the account holds a coin of another instance or value.
+	AsSpecificCoin {
+		/// The instance of the coin that the account must hold.
+		instance_id: InstanceId,
+		/// The value of the coin that the account must hold.
+		value: Denomination,
+	},
 }
 
 /// The coinage transaction extension. Allows authentication as the origin [Origin::Coin]
@@ -238,6 +247,77 @@ impl<T: Config + Send + Sync> AsCoinage<T> {
 			// Default for unknown/invalid calls - will fail validation anyway
 			_ => (1, 0),
 		}
+	}
+
+	/// Validate a call that uses the coin of the signer and transmute the origin into
+	/// [Origin::Coin].
+	///
+	/// With `expected_coin`, the transaction is invalid when the signer holds a coin of another
+	/// instance or value.
+	fn validate_as_coin(
+		mut origin: <T as frame_system::Config>::RuntimeOrigin,
+		call: &<T as frame_system::Config>::RuntimeCall,
+		expected_coin: Option<(InstanceId, Denomination)>,
+	) -> ValidateResult<Val<T>, <T as frame_system::Config>::RuntimeCall> {
+		let Some(frame_system::Origin::<T>::Signed(coin_id)) = origin.as_system_ref() else {
+			return Err(CustomInvalidity::OriginToAsCoinMustBeSigned.into());
+		};
+		let coin_id = coin_id.clone();
+		let current_time = T::UnixTime::now().as_secs();
+		if let Some(locked_coin) = LockedCoins::<T>::get(&coin_id) {
+			if current_time < locked_coin.until {
+				return Err(CustomInvalidity::CoinTemporarilyLocked.into());
+			}
+		}
+
+		let coin = CoinsByOwner::<T>::get(&coin_id).ok_or(CustomInvalidity::NoCoin)?;
+		if expected_coin
+			.is_some_and(|expected_coin| expected_coin != (coin.instance_id, coin.value))
+		{
+			return Err(CustomInvalidity::UnexpectedCoin.into());
+		}
+
+		match call.is_sub_type() {
+			Some(Call::<T>::split { split_into }) => {
+				Pallet::<T>::validate_split(&coin, split_into)?;
+			},
+			Some(Call::<T>::transfer { to }) => {
+				Pallet::<T>::validate_transfer(&coin, to)?;
+			},
+			Some(Call::<T>::direct_offboard_coin_into_external_asset { to }) => {
+				Pallet::<T>::validate_direct_offboard_coin_into_external_asset(&coin, to)?;
+			},
+			Some(Call::<T>::load_recycler_with_coin { member_key, proof_of_ownership }) => {
+				Pallet::<T>::validate_load_recycler_with_coin(
+					coin.instance_id,
+					&coin_id,
+					member_key,
+					proof_of_ownership,
+				)?;
+			},
+			Some(Call::<T>::pay_for_recycler_unload_fee_token_with_coin {
+				member_key,
+				proof_of_ownership,
+			}) => {
+				Pallet::<T>::validate_pay_for_recycler_unload_fee_token_with_coin(
+					&coin,
+					&coin_id,
+					member_key,
+					proof_of_ownership,
+				)?;
+			},
+			_ => {
+				return Err(CustomInvalidity::InvalidCall.into());
+			},
+		}
+
+		let provides = twox_64(&("operate", &coin_id).encode()[..]);
+		let validity = ValidTransaction::with_tag_prefix("Coinage:coin")
+			.and_provides(provides)
+			.priority(tx_priority::USER_DEFAULT)
+			.into();
+		origin.set_caller_from(Origin::Coin { coin_id: coin_id.clone(), coin });
+		Ok((validity, Val::UsingCoin { coin_id }, origin))
 	}
 }
 
@@ -329,7 +409,9 @@ impl<T: Config + Send + Sync> TransactionExtension<<T as frame_system::Config>::
 					T::WeightInfo::as_none_tx_ext_unload_archived_recycler_into_external_asset(),
 				_ => T::WeightInfo::as_none_tx_ext_others(),
 			},
-			Some(AsCoinageInfo::AsCoin) => match call.is_sub_type() {
+			Some(AsCoinageInfo::AsCoin | AsCoinageInfo::AsSpecificCoin { .. }) => match call
+				.is_sub_type()
+			{
 				Some(Call::<T>::split { split_into }) => {
 					let n =
 						split_into.iter().map(|(_, dests)| dests.len() as u32).sum::<u32>().max(1);
@@ -394,63 +476,9 @@ impl<T: Config + Send + Sync> TransactionExtension<<T as frame_system::Config>::
 				// effective priority comes from whichever extension authorizes the call.
 				Ok((ValidTransaction::default(), Val::NotUsing, origin))
 			},
-			Some(AsCoinageInfo::AsCoin) => {
-				let Some(frame_system::Origin::<T>::Signed(coin_id)) = origin.as_system_ref()
-				else {
-					return Err(CustomInvalidity::OriginToAsCoinMustBeSigned.into());
-				};
-				let coin_id = coin_id.clone();
-				let current_time = T::UnixTime::now().as_secs();
-				if let Some(locked_coin) = LockedCoins::<T>::get(&coin_id) {
-					if current_time < locked_coin.until {
-						return Err(CustomInvalidity::CoinTemporarilyLocked.into());
-					}
-				}
-
-				let coin = CoinsByOwner::<T>::get(&coin_id).ok_or(CustomInvalidity::NoCoin)?;
-
-				match call.is_sub_type() {
-					Some(Call::<T>::split { split_into }) => {
-						Pallet::<T>::validate_split(&coin, split_into)?;
-					},
-					Some(Call::<T>::transfer { to }) => {
-						Pallet::<T>::validate_transfer(&coin, to)?;
-					},
-					Some(Call::<T>::direct_offboard_coin_into_external_asset { to }) => {
-						Pallet::<T>::validate_direct_offboard_coin_into_external_asset(&coin, to)?;
-					},
-					Some(Call::<T>::load_recycler_with_coin { member_key, proof_of_ownership }) => {
-						Pallet::<T>::validate_load_recycler_with_coin(
-							coin.instance_id,
-							&coin_id,
-							member_key,
-							proof_of_ownership,
-						)?;
-					},
-					Some(Call::<T>::pay_for_recycler_unload_fee_token_with_coin {
-						member_key,
-						proof_of_ownership,
-					}) => {
-						Pallet::<T>::validate_pay_for_recycler_unload_fee_token_with_coin(
-							&coin,
-							&coin_id,
-							member_key,
-							proof_of_ownership,
-						)?;
-					},
-					_ => {
-						return Err(CustomInvalidity::InvalidCall.into());
-					},
-				}
-
-				let provides = twox_64(&("operate", &coin_id).encode()[..]);
-				let validity = ValidTransaction::with_tag_prefix("Coinage:coin")
-					.and_provides(provides)
-					.priority(tx_priority::USER_DEFAULT)
-					.into();
-				origin.set_caller_from(Origin::Coin { coin_id: coin_id.clone(), coin });
-				Ok((validity, Val::UsingCoin { coin_id }, origin))
-			},
+			Some(AsCoinageInfo::AsCoin) => Self::validate_as_coin(origin, call, None),
+			Some(AsCoinageInfo::AsSpecificCoin { instance_id, value }) =>
+				Self::validate_as_coin(origin, call, Some((*instance_id, *value))),
 			Some(AsCoinageInfo::AsUnloadTokenPeople { proof, period, counter, alias_proofs }) => {
 				Pallet::<T>::validate_unload_calls(call, UnloadFee::Prepaid)?;
 

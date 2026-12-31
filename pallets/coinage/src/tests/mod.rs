@@ -22,6 +22,7 @@ use frame_support::traits::UnixTime;
 
 mod test_alias_proof_tampering;
 mod test_archive_recycler;
+mod test_as_specific_coin;
 mod test_big_endian_period_ordering;
 mod test_bounded_vec_decoding;
 mod test_coin_lifecycle_weight;

@@ -382,6 +382,8 @@ pub mod pallet {
 		EmptyInputs = 89,
 		/// The value being unloaded does not cover the network unload fee taken out of it.
 		UnloadedValueBelowFee = 90,
+		/// The account holds a coin other than the coin that the transaction expects.
+		UnexpectedCoin = 91,
 	}
 
 	impl From<CustomInvalidity> for TransactionValidityError {
