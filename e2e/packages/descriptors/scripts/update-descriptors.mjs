@@ -17,7 +17,7 @@
 // limitations under the License.
 
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, constants } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -26,9 +26,6 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PKG_DIR = path.resolve(SCRIPT_DIR, "..");
 const E2E_DIR = path.resolve(PKG_DIR, "..", "..");
 const REPO_ROOT = path.resolve(E2E_DIR, "..");
-const DESCRIPTORS_PACKAGE_JSON = path.join(PKG_DIR, ".papi", "descriptors", "package.json");
-const WORKSPACE_PKG = JSON.parse(readFileSync(path.join(E2E_DIR, "package.json"), "utf8"));
-const POLKADOT_API_RANGE = WORKSPACE_PKG.devDependencies["polkadot-api"];
 
 const PEOPLE_RUNTIME_NAME = process.env.PEOPLE_RUNTIME_NAME ?? "next-people-paseo-runtime";
 const AH_RUNTIME_NAME = process.env.AH_RUNTIME_NAME ?? "next-asset-hub-paseo-runtime";
@@ -82,13 +79,6 @@ function commandSucceeds(command, args) {
   return result.status === 0;
 }
 
-function syncDescriptorPeerDependency() {
-  const descriptorPackage = JSON.parse(readFileSync(DESCRIPTORS_PACKAGE_JSON, "utf8"));
-  descriptorPackage.peerDependencies ??= {};
-  descriptorPackage.peerDependencies["polkadot-api"] = POLKADOT_API_RANGE;
-  writeFileSync(DESCRIPTORS_PACKAGE_JSON, `${JSON.stringify(descriptorPackage, null, 2)}\n`);
-}
-
 requireReadable(PEOPLE_WASM);
 requireReadable(AH_WASM);
 
@@ -121,6 +111,5 @@ run("pnpm", [
   "--skip-codegen",
 ]);
 run("pnpm", ["exec", "papi", "generate", "--config", "./polkadot-api.json"]);
-syncDescriptorPeerDependency();
 
 console.log(`Generated @polkadot-api/descriptors (people, assethub) in ${PKG_DIR}/.papi/descriptors`);

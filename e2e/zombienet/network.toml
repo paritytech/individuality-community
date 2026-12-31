@@ -4,7 +4,7 @@
 
 # Zombienet spec for the e2e zombienet suite: a local relay with the
 # next-people-paseo (para 1502) and next-asset-hub-paseo (para 1500) chains.
-# The People<->AH HRMP channels are opened at runtime by the initial-setup
+# The People<->AH HRMP channels are opened at run time by the initial-setup
 # bootstrap (scripts/initial-setup 01b), NOT declared here — see the note below.
 #
 # Para IDs are the canonical paseo values (paseo-runtime-constants):
@@ -79,6 +79,7 @@ args = [
 	"--rpc-max-connections=500",
 	"--rpc-max-response-size=50",
 	"-lxcm=debug",
+	"-lruntime::indiv-pallet-game=trace",
 	"--",
 	"--network-backend=libp2p",
 ]
@@ -115,6 +116,6 @@ args = [
 # "Missing required set_validation_data inherent") and never produces a block
 # (polkadot-sdk#1616).
 #
-# Instead the People<->AH channels are force-opened *at runtime* (after genesis)
+# Instead the People<->AH channels are force-opened *at run time* (after genesis)
 # by the initial-setup bootstrap (scripts/initial-setup 01b), which avoids the
 # genesis DMQ computation entirely. Run `bash scripts/04-bootstrap.sh` after spawn.

@@ -24,7 +24,7 @@
 #   We snapshot all 6 nodes (4 relay validators + People & AH collators) at the SAME stop point.
 #   A parachain DB is coupled to its relay's block history (a People DB at relay-parent #N won't
 #   resume against a fresh relay at #0), and the People<->AH HRMP channels live in RELAY state
-#   (opened at runtime by initial-setup scripts) — so the whole network must be captured together.
+#   (opened at run time by initial-setup scripts) — so the whole network must be captured together.
 #   The collators' embedded relay full-node (the `relay-data/` sibling of `data/`) is intentionally
 #   NOT captured: it re-syncs in seconds from the restored relay validators, and we only snapshot
 #   each node's `data/` anyway.

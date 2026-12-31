@@ -16,10 +16,9 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
-import type { PolkadotSigner } from "polkadot-api";
+import type { SignerTxCreator } from "polkadot-api/tx-creator";
 
 import {
-  ASSET_HUB_SIGN_OPTIONS,
   addressOf,
   chainNow,
   connect,
@@ -30,6 +29,7 @@ import {
   type Sudo,
   submitters,
   type Untyped,
+  waitForFinality,
 } from "./chain.ts";
 import {
   accountClaimant,
@@ -88,9 +88,9 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("a credit earned in a game mints an NFT on
   let submit: Submit;
   /** Alice's Asset Hub submitter. Alice plays, claims and owns the collection. */
   let submitOnAssetHub: Submit;
-  let alice: PolkadotSigner;
+  let alice: SignerTxCreator;
   /** A funded Asset Hub account that holds no credit. */
-  let charlie: PolkadotSigner;
+  let charlie: SignerTxCreator;
   /** The tenure thresholds before the suite, restored afterwards. */
   let previousThresholds: number[] | undefined;
 
@@ -100,10 +100,11 @@ describe.skipIf(!RUN_ZOMBIENET_TESTS)("a credit earned in a game mints an NFT on
     alice = devSigner("//Alice");
     charlie = devSigner("//Charlie");
     ({ sudo, submit } = submitters(people.api, alice));
-    ({ submit: submitOnAssetHub } = submitters(assetHub.api, alice, ASSET_HUB_SIGN_OPTIONS));
+    ({ submit: submitOnAssetHub } = submitters(assetHub.api, alice));
 
     monitor = startMonitor(people.client, people.api);
 
+    await waitForFinality(people.client);
     const existing = await people.api.query.Game.Game.getValue();
     expect(existing, "a game is already running; wait for it to finish or cancel it").toBe(undefined);
 

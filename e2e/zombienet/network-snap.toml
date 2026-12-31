@@ -83,6 +83,7 @@ args = [
 	"--rpc-max-connections=500",
 	"--rpc-max-response-size=50",
 	"-lxcm=debug",
+	"-lruntime::indiv-pallet-game=trace",
 	"--",
 	"--network-backend=libp2p",
 ]
