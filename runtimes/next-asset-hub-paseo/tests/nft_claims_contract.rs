@@ -25,7 +25,7 @@ use frame_support::{
 		fungible, fungibles,
 		fungibles::Inspect,
 		tokens::{Fortitude, Precision, Preservation},
-		Currency,
+		Currency, GetStorageVersion,
 	},
 	weights::Weight,
 	BoundedVec,
@@ -58,6 +58,10 @@ fn new_test_ext() -> sp_io::TestExternalities {
 	ext.execute_with(|| {
 		System::set_block_number(1);
 		pallet_timestamp::Pallet::<Runtime>::set_timestamp(1_000);
+		// Put the in-code storage version of revive, as the genesis of a chain does. Otherwise the
+		// storage version stays at 0 and revive refuses calls below its in-code storage version.
+		pallet_revive::Pallet::<Runtime>::in_code_storage_version()
+			.put::<pallet_revive::Pallet<Runtime>>();
 	});
 	ext
 }

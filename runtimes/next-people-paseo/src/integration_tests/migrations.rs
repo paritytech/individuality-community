@@ -19,9 +19,11 @@
 use crate::{
 	paseo_constants::UNITS,
 	people::{PlayDepositReason, V2PlayDeposit},
-	AccountId, Balance, Balances, Game, Runtime, System,
+	AccountId, Balance, Balances, Game, PolkadotXcm, Runtime, RuntimeGenesisConfig, System,
 };
 use frame_support::{
+	assert_ok,
+	genesis_builder_helper::build_state,
 	migrations::SteppedMigration,
 	traits::{
 		fungible::{InspectHold, Mutate},
@@ -34,6 +36,7 @@ use indiv_pallet_game::{
 	PlayerCredibility, PlayerRegistration, Players,
 };
 use indiv_support::identity::AccountOrPerson;
+use paseo_runtime_constants::system_parachain::PEOPLE_ID;
 use sp_io::TestExternalities;
 use sp_runtime::BuildStorage;
 
@@ -89,6 +92,45 @@ fn development_preset_skips_collection_creation() {
 
 	assert_eq!(value["people"]["createCollection"], serde_json::Value::Bool(false));
 	assert_eq!(value["peopleLite"]["createCollection"], serde_json::Value::Bool(false));
+}
+
+/// `pallet_xcm`'s trap account migration funds the trap account and keeps old traps claimable.
+#[test]
+fn pallet_xcm_trap_account_migration_works() {
+	parachains_runtimes_test_utils::test_cases::pallet_xcm_trap_account_migration_works::<Runtime>(
+		Default::default(),
+		PEOPLE_ID,
+	)
+}
+
+fn merge(base: &mut serde_json::Value, patch: serde_json::Value) {
+	match (base, patch) {
+		(serde_json::Value::Object(base), serde_json::Value::Object(patch)) =>
+			for (k, v) in patch {
+				merge(base.entry(k).or_insert(serde_json::Value::Null), v);
+			},
+		(base, patch) => *base = patch,
+	}
+}
+
+/// `pallet_xcm` requires the trap account to hold the existential deposit before it traps or
+/// claims assets.
+#[test]
+fn genesis_presets_endow_the_xcm_trap_account() {
+	for preset in crate::genesis_config_presets::preset_names() {
+		TestExternalities::default().execute_with(|| {
+			let patch = crate::genesis_config_presets::get_preset(&preset).expect("preset exists");
+			let mut config = serde_json::to_value(RuntimeGenesisConfig::default())
+				.expect("the default genesis config serializes");
+			merge(&mut config, serde_json::from_slice(&patch).expect("preset is valid json"));
+
+			build_state::<RuntimeGenesisConfig>(
+				serde_json::to_vec(&config).expect("the genesis config serializes"),
+			)
+			.unwrap_or_else(|e| panic!("preset {preset:?} builds: {e}"));
+			assert_ok!(PolkadotXcm::try_state_trap_account());
+		});
+	}
 }
 
 type GameMigrationV3 = MigrateV2ToV3<Runtime, V2PlayDeposit, Balance>;

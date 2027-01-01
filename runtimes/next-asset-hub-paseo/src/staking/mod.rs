@@ -455,6 +455,7 @@ impl pallet_staking_async::Config for Runtime {
 	type BondingDuration = BondingDuration;
 	type NominatorFastUnbondDuration = NominatorFastUnbondDuration;
 	type SlashDeferDuration = SlashDeferDuration;
+	type SlashRewardDecay = ();
 	type AdminOrigin = EitherOf<EnsureRoot<AccountId>, StakingAdmin>;
 	// Issuance is now driven by `pallet_dap::IssuanceCurve` (see `IssuanceCurve` below).
 	// `EraPayout` is left at the unit type, matching Westend's DAP-driven setup. The legacy
